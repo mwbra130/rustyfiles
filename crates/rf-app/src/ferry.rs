@@ -45,6 +45,8 @@ enum Ev {
     /// A click on one of our toasts: its argument (`ferry:yes:<key>`, `ferry:no:<key>`, `ferry:show:<key>`, `ferry:open:<path>`).
     Toast(String),
     Speed(String, SpeedResult),
+    /// Text a device sent for the clipboard: its name and the text (never logged).
+    ClipboardText(String, String),
 }
 
 struct Listener(mpsc::UnboundedSender<Ev>);
@@ -80,6 +82,9 @@ impl NearbyListener for Listener {
     fn status(&self, status: NetStatus) {
         let _ = self.0.unbounded_send(Ev::Status(status));
     }
+    fn clipboard_text(&self, _from_id: String, from_name: String, text: String) {
+        let _ = self.0.unbounded_send(Ev::ClipboardText(from_name, text));
+    }
 }
 
 /// A transfer's news for its Status Center card's worker thread.
@@ -110,6 +115,9 @@ struct Started {
     name: String,
     inbox: String,
     auto_accept_trusted: bool,
+    localsend: bool,
+    clipboard: bool,
+    localsend_pin: String,
 }
 
 #[derive(Default)]
@@ -176,7 +184,7 @@ pub fn apply(cx: &mut App) {
         return;
     }
     let s = cx.global::<Settings>();
-    let want = s.ferry_enabled.then(|| Started { name: name_of(s), inbox: inbox_of(s).to_string_lossy().into_owned(), auto_accept_trusted: s.ferry_auto_accept_trusted });
+    let want = s.ferry_enabled.then(|| Started { name: name_of(s), inbox: inbox_of(s).to_string_lossy().into_owned(), auto_accept_trusted: s.ferry_auto_accept_trusted, localsend: s.ferry_localsend, clipboard: s.ferry_clipboard, localsend_pin: s.ferry_localsend_pin.clone() });
     let vis = match s.ferry_visibility {
         FerryVisibility::Off => Visibility::Off,
         FerryVisibility::Trusted => Visibility::Trusted,
@@ -205,6 +213,9 @@ fn start(w: Started, cx: &mut App) {
         state_dir: dir.to_string_lossy().into_owned(),
         inbox: w.inbox.clone(),
         auto_accept_trusted: w.auto_accept_trusted,
+        localsend: w.localsend,
+        clipboard: w.clipboard,
+        localsend_pin: w.localsend_pin.clone(),
         port: 0,
         discovery: true,
         everyone_minutes: EVERYONE_MINUTES,
@@ -276,6 +287,13 @@ fn on_event(ev: Ev, cx: &mut App) {
             cx.refresh_windows();
         }
         Ev::Offer(offer) => ask(Question::Offer(offer), cx),
+        Ev::ClipboardText(from_name, text) => copy_received_text(&from_name, text, cx),
+        Ev::Receiving(offer) if offer.text.is_some() => {
+            // text taken without a question (a trusted device): no file card for it
+            if let Some(text) = offer.text.clone() {
+                copy_received_text(&offer.from_name, text, cx);
+            }
+        }
         Ev::Receiving(offer) => {
             let dest = inbox_of(cx.global::<Settings>());
             cx.global_mut::<Ferry>().incoming.insert(offer.transfer, offer.from_name.clone());
@@ -435,6 +453,12 @@ fn answer(q: &Question, yes: bool, cx: &mut App) {
     forget_question(&q.key(), cx);
     let Some(n) = cx.global::<Ferry>().nearby.clone() else { return };
     match q {
+        Question::Offer(o) if yes && o.text.is_some() => {
+            n.accept(o.id, inbox_of(cx.global::<Settings>()).to_string_lossy().into_owned());
+            if let Some(text) = o.text.clone() {
+                copy_received_text(&o.from_name, text, cx);
+            }
+        }
         Question::Offer(o) if yes => {
             let dest = inbox_of(cx.global::<Settings>());
             n.accept(o.id, dest.to_string_lossy().into_owned());
@@ -463,6 +487,14 @@ fn forget_question(key: &str, cx: &mut App) {
 /// What a question says: its title, its lines, a pairing's code, and its two answers.
 fn texts(q: &Question) -> (String, Vec<String>, Option<String>, &'static str, &'static str) {
     match q {
+        Question::Offer(o) if o.text.is_some() => {
+            let preview = text_preview(o.text.as_deref().unwrap_or_default());
+            let mut lines = vec![preview];
+            if !o.trusted {
+                lines.push(t!("Eşleşmemiş cihaz: adı doğrulanamaz").to_string());
+            }
+            (format!("{} {}", o.from_name, t!("wants to send you text")), lines, None, t!("Reddet"), t!("Kabul et"))
+        }
         Question::Offer(o) => {
             // "photo.jpg", or "photo.jpg and 3 items" (the top-level names: a folder counts once)
             let what = match o.names.len() {
@@ -484,6 +516,41 @@ fn texts(q: &Question) -> (String, Vec<String>, Option<String>, &'static str, &'
             t!("İptal"),
             t!("Eşleştir"),
         ),
+    }
+}
+
+/// The first part of a text offer, on one line, for its question (the whole text is never logged).
+fn text_preview(text: &str) -> String {
+    let one_line: String = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let trimmed = one_line.trim();
+    if trimmed.chars().count() > 200 {
+        format!("{}…", trimmed.chars().take(200).collect::<String>().trim_end())
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Text a device sent: onto the clipboard when the switch is on, and said in a toast naming only the device.
+fn copy_received_text(from_name: &str, text: String, cx: &mut App) {
+    if !cx.global::<Settings>().ferry_clipboard {
+        return;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    notify(&format!("{} {from_name}", t!("Copied text from")), cx);
+}
+
+/// A short word to the user: a toast for the installed app, else Windows' notification sound.
+fn notify(title: &str, cx: &mut App) {
+    let shown = toasts_usable()
+        && cx.global::<Ferry>().events.clone().is_some_and(|tx| {
+            let toast = rf_win::toast_post::Toast { tag: "ferry-note", title, lines: &[], launch: "ferry:none:", buttons: &[], stays: false };
+            rf_win::toast_post::show(crate::installer::APP_ID, &toast, move |arg| {
+                let _ = tx.unbounded_send(Ev::Toast(arg));
+            })
+            .is_ok()
+        });
+    if !shown {
+        rf_win::sound::notify();
     }
 }
 
@@ -824,6 +891,25 @@ pub(crate) fn menu_items(paths: &[PathBuf], cx: &App) -> Vec<Item> {
     v
 }
 
+/// Whether a device seen now takes clipboard text (the menus offer sending it only then).
+pub(crate) fn has_clipboard_peer(cx: &App) -> bool {
+    cx.try_global::<Ferry>().is_some_and(|f| f.peers.iter().any(|p| p.clipboard))
+}
+
+/// The "Send clipboard with Ferry" submenu: the devices seen now that take clipboard text, by their own names.
+pub(crate) fn clipboard_menu_items(cx: &App) -> Vec<Item> {
+    cx.try_global::<Ferry>()
+        .map(|f| f.peers.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|peer| peer.clipboard)
+        .map(|peer| {
+            let icon = MenuIcon::Lucide(if peer.trusted { L::ShieldCheck } else { L::Monitor });
+            Item::action(peer.name.clone(), icon, move |_, cx| send_clipboard(&peer, cx))
+        })
+        .collect()
+}
+
 pub(crate) fn open_settings(cx: &mut App) {
     crate::settings_view::open_page(crate::settings_view::Page::Ferry, cx);
     crate::workspace::show_settings(cx);
@@ -832,6 +918,22 @@ pub(crate) fn open_settings(cx: &mut App) {
 /// The devices seen nearby right now, for the classic menu's second menu (`FolderView::ferry_menu`).
 pub(crate) fn peers(cx: &App) -> Vec<Peer> {
     cx.try_global::<Ferry>().map(|f| f.peers.clone()).unwrap_or_default()
+}
+
+/// The clipboard's text to a device that takes it (a Ferry device, or a LocalSend one as a text message).
+pub(crate) fn send_clipboard(peer: &Peer, cx: &mut App) {
+    let Some(n) = cx.global::<Ferry>().nearby.clone() else { return };
+    let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()).filter(|t| !t.is_empty()) else {
+        notify(t!("The clipboard has no text to send"), cx);
+        return;
+    };
+    match n.send_clipboard(peer.id.clone(), text) {
+        Ok(transfer) => track(cx, transfer, format!("{}: {}", t!("Sending clipboard"), peer.name), None),
+        Err(e) => {
+            log::warn!("ferry: cannot send the clipboard to {}: {e}", peer.name);
+            notify(&format!("{} {}", t!("Couldn't send the clipboard to"), peer.name), cx);
+        }
+    }
 }
 
 pub(crate) fn send(peer: &Peer, paths: Vec<PathBuf>, cx: &mut App) {
@@ -939,6 +1041,53 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         switch("ferry-auto", p, auto, move |_, cx| settings::update(cx, |s| s.ferry_auto_accept_trusted = !auto)),
     ));
 
+    let localsend = s.ferry_localsend;
+    v.push(card(
+        p,
+        L::Wifi,
+        t!("LocalSend devices"),
+        Some(t!("Devices running LocalSend on the same network show up with the Ferry devices, under their own names, and files can go to and from them.")),
+        switch("ferry-localsend", p, localsend, move |_, cx| settings::update(cx, |s| s.ferry_localsend = !localsend)),
+    ));
+    if localsend {
+        let pin = s.ferry_localsend_pin.clone();
+        let shown = if pin.is_empty() { t!("No PIN").to_string() } else { pin.clone() };
+        v.push(card(
+            p,
+            L::Lock,
+            t!("LocalSend PIN"),
+            Some(shown.as_str()),
+            h_flex()
+                .gap_2()
+                .children((!pin.is_empty()).then(|| button("ferry-pin-clear", p, t!("Temizle"), |_, cx| settings::update(cx, |s| s.ferry_localsend_pin.clear()))))
+                .child(button("ferry-pin", p, t!("Değiştir…"), move |window, cx| {
+                    let ok = crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
+                        let text = text.unwrap_or_default().trim().to_string();
+                        settings::update(cx, |s| s.ferry_localsend_pin = text);
+                        Ok(())
+                    });
+                    let current = cx.global::<Settings>().ferry_localsend_pin.clone();
+                    crate::prompt::show(
+                        t!("LocalSend PIN"),
+                        Some(t!("A LocalSend device sending files here must give this PIN. Leave it empty for no PIN.").to_string()),
+                        Some((current, String::new())),
+                        vec![ok, crate::prompt::Button::cancel()],
+                        window,
+                        cx,
+                    );
+                }))
+                .into_any_element(),
+        ));
+    }
+    let clipboard = s.ferry_clipboard;
+    v.push(card(
+        p,
+        L::ClipboardCopy,
+        t!("Copy received text to the clipboard"),
+        Some(t!("Text a Ferry or LocalSend device sends is copied to the clipboard, and the clipboard can be sent to a device that takes text.")),
+        switch("ferry-clipboard", p, clipboard, move |_, cx| settings::update(cx, |s| s.ferry_clipboard = !clipboard)),
+    ));
+
     v.push(section(p, t!("Yakındaki cihazlar")));
     let everyone = s.ferry_visibility == FerryVisibility::Everyone;
     v.push(card(
@@ -961,13 +1110,20 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             p,
             L::Wifi,
             t!("Henüz cihaz yok"),
-            Some(t!("Diğer cihazda rustyfiles açık ve Ferry'si açık olmalı. İki cihaz henüz eşleşmediyse en az birinin görünürlüğü Herkes olmalı.")),
+            Some(if s.ferry_localsend {
+                t!("The other device must have rustyfiles with Ferry on, or LocalSend open, on the same network. If two Ferry devices haven't paired yet, at least one must be visible to Everyone.")
+            } else {
+                t!("Diğer cihazda rustyfiles açık ve Ferry'si açık olmalı. İki cihaz henüz eşleşmediyse en az birinin görünürlüğü Herkes olmalı.")
+            }),
             div().into_any_element(),
         ));
     }
     for (i, peer) in peers.iter().enumerate() {
         let (measuring, last) = cx.try_global::<Ferry>().map(|f| (f.measuring.contains(&peer.id), f.speeds.get(&peer.id).cloned())).unwrap_or_default();
         let mut desc = os_name(&peer.os).to_string();
+        if peer.protocol == "localsend" {
+            desc = format!("{desc} · LocalSend");
+        }
         if peer.trusted {
             desc = format!("{desc} · {}", t!("Güvenilir"));
         }
@@ -975,10 +1131,18 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             desc = format!("{desc} · {speed}");
         }
         let id = peer.id.clone();
+        let ferry_peer = peer.protocol != "localsend";
         let control = h_flex()
             .gap_2()
-            .child(button(("ferry-speed", i), p, if measuring { t!("Ölçülüyor…") } else { t!("Hızı ölç") }, move |_, cx| measure(id.clone(), cx)))
-            .children((!peer.trusted).then(|| {
+            .children(peer.clipboard.then(|| {
+                let peer = peer.clone();
+                button(("ferry-clipboard-send", i), p, t!("Send clipboard"), move |_, cx| send_clipboard(&peer, cx))
+            }))
+            .children(ferry_peer.then(|| {
+                let id = id.clone();
+                button(("ferry-speed", i), p, if measuring { t!("Ölçülüyor…") } else { t!("Hızı ölç") }, move |_, cx| measure(id.clone(), cx))
+            }))
+            .children((ferry_peer && !peer.trusted).then(|| {
                 let id = peer.id.clone();
                 button(("ferry-pair", i), p, t!("Eşleştir"), move |_, cx| pair(id.clone(), cx))
             }))
@@ -1171,6 +1335,7 @@ mod tests {
             names: names.iter().map(|n| n.to_string()).collect(),
             file_count: 3,
             total_bytes: 2048,
+            text: None,
         }
     }
 
@@ -1183,6 +1348,17 @@ mod tests {
         let (_, lines, _, _, _) = texts(&Question::Offer(offer(true, &["photo.jpg", "docs"])));
         assert_eq!(lines.len(), 1, "a paired device needs no warning: {lines:?}");
         assert!(lines[0].starts_with("photo.jpg "), "{lines:?}");
+    }
+
+    #[test]
+    fn a_text_offer_shows_its_sender_and_a_preview() {
+        let mut o = offer(false, &[]);
+        o.text = Some(format!("hello\n{}", "x".repeat(300)));
+        let (title, lines, code, _, _) = texts(&Question::Offer(o));
+        assert!(title.starts_with("Mac "), "{title}");
+        assert!(lines[0].starts_with("hello x"), "{lines:?}");
+        assert!(lines[0].ends_with('…') && lines[0].chars().count() <= 201, "{lines:?}");
+        assert!(code.is_none());
     }
 
     #[test]

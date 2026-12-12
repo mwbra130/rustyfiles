@@ -1685,6 +1685,12 @@ pub struct Settings {
     pub hd_downloads: String,
     /// Files from a trusted device are taken without asking, into the folder above (on).
     pub ferry_auto_accept_trusted: bool,
+    /// LocalSend devices on the network are found and can send and be sent files, beside Ferry's own (off).
+    pub ferry_localsend: bool,
+    /// Text a device sends is copied to the clipboard, and the clipboard can be sent to a device that takes it (off).
+    pub ferry_clipboard: bool,
+    /// The PIN a LocalSend sender must give, when it asks for one; empty: none.
+    pub ferry_localsend_pin: String,
 }
 
 /// Settings -> General: closing the window's only tab.
@@ -2100,6 +2106,9 @@ impl Default for Settings {
             ferry_inbox: String::new(),
             hd_downloads: String::new(),
             ferry_auto_accept_trusted: true,
+            ferry_localsend: false,
+            ferry_clipboard: false,
+            ferry_localsend_pin: String::new(),
         }
     }
 }

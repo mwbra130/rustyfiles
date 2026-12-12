@@ -40,6 +40,7 @@ const MENU_EXTRACT_PICK: u32 = 22;
 const MENU_TERMINAL_ADMIN: u32 = 23;
 const MENU_HYPERDOWNLOAD: u32 = 24;
 const MENU_FERRY: u32 = 25;
+const MENU_FERRY_CLIPBOARD: u32 = 26;
 /// The rows of the classic menu's second menu for Ferry: a device nearby each, then the settings.
 const MENU_FERRY_BASE: u32 = 10_000;
 
@@ -1276,6 +1277,9 @@ impl FolderView {
             // Windows menu" on); here it opens a second menu with the devices, as "Tag…" does
             if crate::ferry::running(cx) && !items.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
                 v.push(item(MENU_FERRY, t!("Ferry ile gönder")));
+                if crate::ferry::has_clipboard_peer(cx) {
+                    v.push(item(MENU_FERRY_CLIPBOARD, t!("Send clipboard with Ferry")));
+                }
             }
             if self.dual {
                 if single_dir {
@@ -1401,6 +1405,7 @@ impl FolderView {
                 }
                 MenuOutcome::Custom(MENU_TAGS) => v.tag_menu(tag_items.clone(), cx),
                 MenuOutcome::Custom(MENU_FERRY) => v.ferry_menu(tag_items.clone(), cx),
+                MenuOutcome::Custom(MENU_FERRY_CLIPBOARD) => v.ferry_clipboard_menu(cx),
                 MenuOutcome::Custom(MENU_SHELF) => cx.emit(crate::folder_view::FolderEvent::AddToShelf(tag_items.clone())),
                 MenuOutcome::Custom(MENU_OTHER_OPEN) => {
                     cx.emit(crate::folder_view::FolderEvent::OpenInOtherPane(rf_core::Location::Path(target_dir.clone())))
@@ -1617,6 +1622,30 @@ impl FolderView {
                         crate::ferry::open_settings(cx);
                     } else if let Some(peer) = id.checked_sub(MENU_FERRY_BASE).and_then(|i| peers.get(i as usize)) {
                         crate::ferry::send(peer, paths.clone(), cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Second popup of the classic menu's "Send clipboard with Ferry": the devices nearby that take clipboard text.
+    pub fn ferry_clipboard_menu(&mut self, cx: &mut Context<Self>) {
+        let peers: Vec<_> = crate::ferry::peers(cx).into_iter().filter(|p| p.clipboard).collect();
+        let items: Vec<ExtraItem> = peers.iter().enumerate().map(|(i, p)| ExtraItem { id: MENU_FERRY_BASE + i as u32, label: p.name.clone(), enabled: true }).collect();
+        let (tx, rx) = oneshot::channel::<Option<u32>>();
+        rf_win::sta::run(move |owner| {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let _ = tx.send(rf_win::ctxmenu::show_simple(owner, (pt.x, pt.y), &items));
+        });
+        cx.spawn(async move |_, cx| {
+            if let Ok(Some(id)) = rx.await {
+                cx.update(|cx| {
+                    if let Some(peer) = id.checked_sub(MENU_FERRY_BASE).and_then(|i| peers.get(i as usize)) {
+                        crate::ferry::send_clipboard(peer, cx);
                     }
                 });
             }
