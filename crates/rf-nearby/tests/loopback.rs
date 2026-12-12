@@ -17,6 +17,7 @@ enum Ev {
     Finished(u64, TransferResult),
     Code(String, String),
     Paired(#[allow(dead_code)] String, bool),
+    Clipboard(String, String, String),
 }
 
 struct Listener(Mutex<Sender<Ev>>);
@@ -46,6 +47,9 @@ impl NearbyListener for Listener {
         let _ = self.0.lock().unwrap().send(Ev::Speed(peer, result));
     }
     fn status(&self, _: NetStatus) {}
+    fn clipboard_text(&self, from_id: String, from_name: String, text: String) {
+        let _ = self.0.lock().unwrap().send(Ev::Clipboard(from_id, from_name, text));
+    }
 }
 
 struct Device {
@@ -56,6 +60,10 @@ struct Device {
 }
 
 fn device(name: &str, auto_accept_trusted: bool) -> Device {
+    device_clipboard(name, auto_accept_trusted, false)
+}
+
+fn device_clipboard(name: &str, auto_accept_trusted: bool, clipboard: bool) -> Device {
     let state = tempfile::tempdir().unwrap();
     let inbox = tempfile::tempdir().unwrap();
     let (tx, rx) = channel();
@@ -69,6 +77,9 @@ fn device(name: &str, auto_accept_trusted: bool) -> Device {
         discovery: false,
         everyone_minutes: 0,
         local_only: true,
+        localsend: false,
+        clipboard,
+        localsend_pin: String::new(),
     };
     let nearby = Nearby::start(config, Arc::new(Listener(Mutex::new(tx)))).unwrap();
     Device { nearby, events: rx, inbox, _state: state }
@@ -344,4 +355,59 @@ fn pairing_started_on_both_devices_at_once_asks_once_and_pairs() {
     assert!(b.events.recv_timeout(Duration::from_millis(800)).is_err(), "B heard more");
     assert_eq!(a.nearby.trusted().len(), 1);
     assert_eq!(b.nearby.trusted().len(), 1);
+}
+
+/// Pairs two devices (both users say yes), leaving them trusted.
+fn pair(a: &Device, b: &Device) {
+    b.nearby.set_visibility(Visibility::Everyone);
+    a.nearby.pair_with_address(addr(b), b.nearby.id()).unwrap();
+    let Ev::Code(..) = next(&b.events) else { panic!("B shows no code") };
+    let Ev::Code(..) = next(&a.events) else { panic!("A shows no code") };
+    a.nearby.confirm_pairing(b.nearby.id(), true);
+    b.nearby.confirm_pairing(a.nearby.id(), true);
+    assert!(matches!(next(&a.events), Ev::Paired(_, true)));
+    assert!(matches!(next(&b.events), Ev::Paired(_, true)));
+}
+
+#[test]
+fn clipboard_text_from_a_trusted_device_arrives() {
+    let a = device_clipboard("A", true, true);
+    let b = device_clipboard("B", true, true);
+    pair(&a, &b);
+    // even with "trusted devices only" the trusted device's clipboard text is taken, unasked
+    b.nearby.set_visibility(Visibility::Trusted);
+    let t = a.nearby.send_clipboard_to_address(addr(&b), b.nearby.id(), "copied on A".into()).unwrap();
+    let Ev::Clipboard(from_id, from_name, text) = next(&b.events) else { panic!("B got no clipboard text") };
+    assert_eq!((from_id, from_name.as_str(), text.as_str()), (a.nearby.id(), "A", "copied on A"));
+    let Ev::Finished(at, ar) = next(&a.events) else { panic!("A did not finish") };
+    assert_eq!(at, t);
+    assert!(ar.ok, "{ar:?}");
+}
+
+#[test]
+fn clipboard_text_from_a_stranger_is_refused() {
+    let a = device_clipboard("A", true, true);
+    let b = device_clipboard("B", true, true);
+    // visible to everyone, but not paired: clipboard text is trusted-devices-only all the same
+    b.nearby.set_visibility(Visibility::Everyone);
+    a.nearby.send_clipboard_to_address(addr(&b), b.nearby.id(), "trust me".into()).unwrap();
+    let Ev::Finished(_, r) = next(&a.events) else { panic!("A did not finish") };
+    assert!(!r.ok && r.error.as_deref().is_some_and(|e| e.contains("trusted")), "{r:?}");
+    assert!(b.events.recv_timeout(Duration::from_millis(500)).is_err(), "B was given a stranger's clipboard text");
+}
+
+#[test]
+fn clipboard_text_is_refused_when_receiving_is_off_and_when_too_large() {
+    let a = device_clipboard("A", true, true);
+    let b = device_clipboard("B", true, false);
+    pair(&a, &b);
+    a.nearby.send_clipboard_to_address(addr(&b), b.nearby.id(), "hello".into()).unwrap();
+    let Ev::Finished(_, r) = next(&a.events) else { panic!("A did not finish") };
+    assert!(!r.ok && r.error.as_deref().is_some_and(|e| e.contains("turned off")), "{r:?}");
+    assert!(b.events.recv_timeout(Duration::from_millis(500)).is_err(), "B took clipboard text while it was off");
+    // over the 256 KiB cap: refused by the sender before anything travels
+    let big = "x".repeat((256 << 10) + 1);
+    assert!(a.nearby.send_clipboard_to_address(addr(&b), b.nearby.id(), big).is_err());
+    assert!(a.nearby.send_clipboard_to_address(addr(&b), b.nearby.id(), String::new()).is_err());
+    assert!(b.events.recv_timeout(Duration::from_millis(300)).is_err(), "B heard about the oversized text");
 }

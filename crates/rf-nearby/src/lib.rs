@@ -9,9 +9,14 @@
 //! Security: every connection is encrypted and both sides prove a certificate; a device's id is derived from its certificate. A
 //! device becomes trusted only by pairing (both users confirm the same six-digit code, drawn from the TLS session). An offer from a
 //! device that is not trusted is always asked; with the visibility "trusted devices only", such offers are refused outright.
+//!
+//! Two opt-in extras, both off unless the app turns them on in [`Config`]: clipboard text between trusted Ferry devices
+//! ([`Nearby::send_clipboard`], [`NearbyListener::clipboard_text`]), and LocalSend, so a phone running LocalSend shows in the same
+//! device list under its own name and can swap files and text with this device (see `localsend.rs`).
 
 mod discovery;
 mod identity;
+mod localsend;
 mod proto;
 mod tls;
 mod transfer;
@@ -58,6 +63,13 @@ pub struct Config {
     pub everyone_minutes: u32,
     /// Listen on 127.0.0.1 only: for tests (nothing from the network can reach it, and Windows' firewall does not ask about it).
     pub local_only: bool,
+    /// Also speak LocalSend: announce this device to LocalSend apps, list theirs beside the Ferry devices and swap files and text
+    /// with them. Off by default; nothing LocalSend runs or is announced while it is off.
+    pub localsend: bool,
+    /// Take clipboard text from trusted Ferry devices (and say so in the advertisement, `caps=clipboard`). Off by default.
+    pub clipboard: bool,
+    /// The PIN a LocalSend sender must present to offer this device anything; empty asks for none. Only read with `localsend`.
+    pub localsend_pin: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +82,7 @@ pub enum Visibility {
     Everyone,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
     pub id: String,
     pub name: String,
@@ -84,6 +96,40 @@ pub struct Peer {
     pub estimate_source: EstimateSource,
     /// The round trip seen on the last connection with it, ms (0: none yet).
     pub rtt_ms: u32,
+    /// How this device is reached: "ferry" (rustyfiles) or "localsend" (a LocalSend app). A LocalSend device is never trusted
+    /// and cannot pair; its offers are always asked.
+    pub protocol: String,
+    /// It takes clipboard text ([`Nearby::send_clipboard`]): a Ferry device with clipboard receiving on, or any LocalSend device
+    /// (there the text arrives as a message its user is asked about).
+    pub clipboard: bool,
+}
+
+impl Default for Peer {
+    fn default() -> Peer {
+        Peer {
+            id: String::new(),
+            name: String::new(),
+            os: String::new(),
+            trusted: false,
+            link_kind: LinkKind::Unknown,
+            link_mbps: 0,
+            estimate_bps: 0,
+            estimate_source: EstimateSource::Unknown,
+            rtt_ms: 0,
+            protocol: "ferry".to_string(),
+            clipboard: false,
+        }
+    }
+}
+
+/// A LocalSend device's id in the shared list: its fingerprint, marked so routing never mixes the two protocols up. The name shown
+/// is the device's own alias, never the protocol's.
+fn localsend_peer_id(fingerprint: &str) -> String {
+    format!("localsend:{fingerprint}")
+}
+
+fn localsend_fingerprint(peer_id: &str) -> Option<&str> {
+    peer_id.strip_prefix("localsend:")
 }
 
 /// A device's network link, as its app tells the crate ([`Nearby::set_link`]).
@@ -130,6 +176,9 @@ pub struct Offer {
     pub names: Vec<String>,
     pub file_count: u64,
     pub total_bytes: u64,
+    /// A text message instead of files (a LocalSend text): the text itself, handed to
+    /// [`NearbyListener::clipboard_text`] once the offer is accepted. `names` then holds one entry naming it.
+    pub text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +216,9 @@ pub trait NearbyListener: Send + Sync {
     /// A speed test with `peer` ended ([`Nearby::measure_speed`]); `peers_changed` follows with the new estimate.
     fn speed_measured(&self, peer: String, result: SpeedResult);
     fn status(&self, status: NetStatus);
+    /// Clipboard text arrived: from a trusted Ferry device (only with [`Config::clipboard`] on), or a LocalSend text message the
+    /// user accepted. The app puts it on the clipboard (or shows it); the crate never logs it.
+    fn clipboard_text(&self, _from_id: String, _from_name: String, _text: String) {}
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -211,6 +263,8 @@ impl Nearby {
             speed_tests: Mutex::new(SpeedTests::default()),
             conns: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
+            localsend: Mutex::new(None),
+            localsend_peers: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
             discovery: Mutex::new(None),
             cfg: config,
@@ -253,6 +307,25 @@ impl Nearby {
             }
         } else {
             inner.listener.status(NetStatus::Ready);
+        }
+        if inner.cfg.localsend {
+            // the same identity files as Ferry's, so the fingerprint a LocalSend phone sees is this device's own
+            let ls_config = localsend::LsConfig {
+                alias: inner.cfg.name.clone(),
+                device_model: inner.cfg.os.clone(),
+                device_type: "desktop".to_string(),
+                state_dir: inner.cfg.state_dir.clone(),
+                inbox: inner.cfg.inbox.clone(),
+                port: 53317,
+                discovery: inner.cfg.discovery,
+                pin: inner.cfg.localsend_pin.clone(),
+                local_only: inner.cfg.local_only,
+            };
+            match localsend::Engine::start(ls_config, Arc::new(LocalsendBridge { inner: Arc::downgrade(&inner) })) {
+                Ok(engine) => *inner.localsend.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine),
+                // Ferry itself is up; a LocalSend that cannot start (its port and identity are the usual causes) must not take it down
+                Err(e) => log::warn!("nearby: LocalSend could not start: {e}"),
+            }
         }
         Ok(Arc::new(Nearby { inner, rt: Mutex::new(Some(rt)) }))
     }
@@ -306,9 +379,13 @@ impl Nearby {
             log::warn!("nearby: cannot look again: {e:#}");
         }
         self.inner.advertise();
+        if let Some(engine) = self.inner.localsend_engine() {
+            engine.refresh();
+        }
     }
 
-    /// The devices seen on the network now, the trusted ones first.
+    /// The devices seen on the network now, the trusted ones first. LocalSend devices (with [`Config::localsend`] on) are in the
+    /// same list, under their own names, marked by [`Peer::protocol`].
     pub fn peers(&self) -> Vec<Peer> {
         self.inner.peer_list()
     }
@@ -335,8 +412,51 @@ impl Nearby {
 
     /// Sends files and folders to a device seen on the network. Returns the transfer id at once; the rest comes to the listener.
     pub fn send(&self, peer_id: String, paths: Vec<String>) -> Result<u64, NearbyError> {
+        if let Some(fingerprint) = localsend_fingerprint(&peer_id) {
+            let engine = self.inner.localsend_engine().ok_or_else(|| NearbyError::UnknownPeer(peer_id.clone()))?;
+            return engine.send(fingerprint.to_string(), paths).map_err(NearbyError::Io);
+        }
         let addrs = self.inner.addrs_of(&peer_id).ok_or_else(|| NearbyError::UnknownPeer(peer_id.clone()))?;
         Ok(self.spawn_send(addrs, peer_id, paths))
+    }
+
+    /// Sends clipboard text to a device seen on the network; the transfer id's [`NearbyListener::finished`] says whether it was
+    /// taken. A Ferry device takes it only when it is trusted there and has clipboard receiving on (its [`Peer::clipboard`] says
+    /// so; a device that does not is refused here at once). A LocalSend device gets it as a text message its user is asked about.
+    /// At most 256 KiB.
+    pub fn send_clipboard(&self, peer_id: String, text: String) -> Result<u64, NearbyError> {
+        check_clipboard_text(&text)?;
+        if let Some(fingerprint) = localsend_fingerprint(&peer_id) {
+            let engine = self.inner.localsend_engine().ok_or_else(|| NearbyError::UnknownPeer(peer_id.clone()))?;
+            return engine.send_text(fingerprint.to_string(), text).map_err(NearbyError::Io);
+        }
+        let capable = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner()).get(&peer_id).map(|s| s.clipboard);
+        match capable {
+            None => Err(NearbyError::UnknownPeer(peer_id)),
+            Some(false) => Err(NearbyError::Io("the device does not take clipboard text (clipboard receiving is off there, or it is an older version)".into())),
+            Some(true) => {
+                let addrs = self.inner.addrs_of(&peer_id).ok_or_else(|| NearbyError::UnknownPeer(peer_id.clone()))?;
+                Ok(self.spawn_clipboard(addrs, peer_id, text))
+            }
+        }
+    }
+
+    /// [`send_clipboard`](Self::send_clipboard) to a Ferry device at an address (`host:port`): for a device the network does not
+    /// list, and for tests. Whether it takes clipboard text is then only known from its answer.
+    pub fn send_clipboard_to_address(&self, address: String, peer_id: String, text: String) -> Result<u64, NearbyError> {
+        check_clipboard_text(&text)?;
+        let addr: SocketAddr = address.parse().map_err(|_| NearbyError::UnknownPeer(address.clone()))?;
+        Ok(self.spawn_clipboard(vec![addr], peer_id, text))
+    }
+
+    fn spawn_clipboard(&self, addrs: Vec<SocketAddr>, peer_id: String, text: String) -> u64 {
+        let tid = self.inner.next_id();
+        let inner = self.inner.clone();
+        self.spawn(async move {
+            let result = transfer::clipboard_send(inner.clone(), tid, addrs, peer_id, text).await;
+            inner.listener.finished(tid, result);
+        });
+        tid
     }
 
     /// [`send`](Self::send) to an address (`host:port`) instead of a discovered device: for a device the network does not list, and
@@ -359,10 +479,22 @@ impl Nearby {
 
     /// Takes an offer, into `dest_dir`.
     pub fn accept(&self, offer_id: u64, dest_dir: String) {
+        if offer_id >= localsend::ID_OFFSET {
+            if let Some(engine) = self.inner.localsend_engine() {
+                engine.accept(offer_id, (!dest_dir.is_empty()).then(|| PathBuf::from(dest_dir)));
+            }
+            return;
+        }
         self.inner.decide(offer_id, Some(PathBuf::from(dest_dir)));
     }
 
     pub fn reject(&self, offer_id: u64) {
+        if offer_id >= localsend::ID_OFFSET {
+            if let Some(engine) = self.inner.localsend_engine() {
+                engine.reject(offer_id);
+            }
+            return;
+        }
         self.inner.decide(offer_id, None);
     }
 
@@ -444,6 +576,12 @@ impl Nearby {
 
     /// Stops a transfer (either side). Its end is still reported, with `cancelled`.
     pub fn cancel(&self, transfer: u64) {
+        if transfer >= localsend::ID_OFFSET {
+            if let Some(engine) = self.inner.localsend_engine() {
+                engine.cancel(transfer);
+            }
+            return;
+        }
         self.inner.cancelled.lock().unwrap_or_else(|e| e.into_inner()).insert(transfer);
         if let Some(c) = self.inner.conns.lock().unwrap_or_else(|e| e.into_inner()).get(&transfer) {
             c.close(3u32.into(), b"cancelled");
@@ -452,6 +590,10 @@ impl Nearby {
 
     /// Stops advertising, listening and every transfer. The handle is of no use afterwards.
     pub fn stop(&self) {
+        if let Some(engine) = self.inner.localsend.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            engine.stop();
+        }
+        self.inner.localsend_peers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(d) = self.inner.discovery.lock().unwrap_or_else(|e| e.into_inner()).take() {
             d.shutdown();
         }
@@ -530,6 +672,10 @@ pub(crate) struct Inner {
     speed_tests: Mutex<SpeedTests>,
     conns: Mutex<HashMap<u64, quinn::Connection>>,
     cancelled: Mutex<HashSet<u64>>,
+    /// The LocalSend engine, when [`Config::localsend`] turned it on and it started.
+    localsend: Mutex<Option<Arc<localsend::Engine>>>,
+    /// The LocalSend devices it sees now, mirrored for [`Inner::peer_list`].
+    localsend_peers: Mutex<Vec<localsend::LsPeer>>,
     next: AtomicU64,
     discovery: Mutex<Option<discovery::Discovery>>,
 }
@@ -548,6 +694,10 @@ impl Inner {
     }
 
     fn advertise(&self) {
+        // visibility "off" hides the LocalSend announcement too (and its offers are refused there)
+        if let Some(engine) = self.localsend_engine() {
+            engine.set_visible(self.visibility() != Visibility::Off);
+        }
         let vis = match self.visibility() {
             Visibility::Off => None,
             Visibility::Trusted => Some("trusted"),
@@ -557,7 +707,7 @@ impl Inner {
         let (kind, mbps) = *self.link.lock().unwrap_or_else(|e| e.into_inner());
         let link = discovery::link_text(kind, mbps);
         if let Some(d) = self.discovery.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-            && let Err(e) = d.advertise(&self.me.id, &self.cfg.name, &self.cfg.os, port, vis, link.as_deref())
+            && let Err(e) = d.advertise(&self.me.id, &self.cfg.name, &self.cfg.os, port, vis, link.as_deref(), self.cfg.clipboard)
         {
             log::warn!("nearby: cannot advertise: {e:#}");
         }
@@ -683,13 +833,36 @@ impl Inner {
                     estimate_bps,
                     estimate_source,
                     rtt_ms,
+                    protocol: "ferry".to_string(),
+                    clipboard: s.clipboard,
                 }
             })
             // (a device that shows itself to its trusted devices only is listed by those alone)
             .filter(|p| p.trusted || peers.get(&p.id).is_some_and(|s| s.vis != "trusted"))
             .collect();
-        list.sort_by(|a, b| b.trusted.cmp(&a.trusted).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        drop(peers);
+        drop(trust);
+        // LocalSend devices beside the Ferry ones, under their own alias; the same machine running both shows twice, once per
+        // protocol, because what can be done with each entry differs (pairing and trust are Ferry-only)
+        for p in self.localsend_peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            list.push(Peer {
+                id: localsend_peer_id(&p.fingerprint),
+                name: p.alias.clone(),
+                os: p.device_type.clone().or_else(|| p.device_model.clone()).unwrap_or_default(),
+                trusted: false,
+                protocol: "localsend".to_string(),
+                clipboard: true,
+                ..Default::default()
+            });
+        }
+        list.sort_by(|a, b| {
+            b.trusted.cmp(&a.trusted).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.protocol.cmp(&b.protocol)).then_with(|| a.id.cmp(&b.id))
+        });
         list
+    }
+
+    pub(crate) fn localsend_engine(&self) -> Option<Arc<localsend::Engine>> {
+        self.localsend.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// A device's speed estimate: this run's speed test or transfer, else the one kept for a trusted device, else the slower of the
@@ -768,6 +941,66 @@ impl Inner {
 
     fn notify_peers(&self) {
         self.listener.peers_changed(self.peer_list());
+    }
+}
+
+fn check_clipboard_text(text: &str) -> Result<(), NearbyError> {
+    if text.is_empty() {
+        return Err(NearbyError::Io("clipboard text is empty".into()));
+    }
+    if text.len() > transfer::CLIPBOARD_MAX {
+        return Err(NearbyError::Io("clipboard text is too large".into()));
+    }
+    Ok(())
+}
+
+/// The LocalSend engine's listener, forwarding to the app's one in the shared shapes: its devices join the peer list, its offers
+/// are asked like Ferry's (always; there is no LocalSend trust), and an accepted text arrives as clipboard text.
+struct LocalsendBridge {
+    inner: std::sync::Weak<Inner>,
+}
+
+impl localsend::LsListener for LocalsendBridge {
+    fn peers_changed(&self, peers: Vec<localsend::LsPeer>) {
+        if let Some(inner) = self.inner.upgrade() {
+            *inner.localsend_peers.lock().unwrap_or_else(|e| e.into_inner()) = peers;
+            inner.notify_peers();
+        }
+    }
+
+    fn offer(&self, offer: localsend::LsOffer) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.listener.offer(Offer {
+                id: offer.id,
+                transfer: offer.transfer,
+                from_id: localsend_peer_id(&offer.from_fingerprint),
+                from_name: offer.from_name,
+                from_os: offer.from_os,
+                trusted: false,
+                names: offer.names,
+                file_count: offer.file_count,
+                total_bytes: offer.total_bytes,
+                text: offer.text,
+            });
+        }
+    }
+
+    fn progress(&self, transfer: u64, done: u64, total: u64) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.listener.progress(transfer, done, total);
+        }
+    }
+
+    fn finished(&self, transfer: u64, result: localsend::LsResult) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.listener.finished(transfer, TransferResult { ok: result.ok, cancelled: result.cancelled, error: result.error, paths: result.paths });
+        }
+    }
+
+    fn text_received(&self, from_fingerprint: String, from_name: String, text: String) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.listener.clipboard_text(localsend_peer_id(&from_fingerprint), from_name, text);
+        }
     }
 }
 

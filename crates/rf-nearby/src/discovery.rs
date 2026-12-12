@@ -26,6 +26,8 @@ pub struct Seen {
     /// Its network link, as its app said (`link=wifi:866`).
     pub link_kind: LinkKind,
     pub link_mbps: u32,
+    /// It takes clipboard text (`caps=clipboard` in its TXT records).
+    pub clipboard: bool,
 }
 
 pub struct Discovery {
@@ -53,7 +55,7 @@ impl Discovery {
     /// Advertises this device (or stops, with `vis` None). An earlier advertisement is updated in place: unregistering it first sent
     /// a goodbye that the other devices act on a second later (RFC 6762's one-second grace), after the new announcement had arrived,
     /// and they dropped this device from their lists at every refresh and every change of visibility (seen on Windows and Mac).
-    pub fn advertise(&self, id: &str, name: &str, os: &str, port: u16, vis: Option<&str>, link: Option<&str>) -> anyhow::Result<()> {
+    pub fn advertise(&self, id: &str, name: &str, os: &str, port: u16, vis: Option<&str>, link: Option<&str>, clipboard: bool) -> anyhow::Result<()> {
         let mut reg = self.registered.lock().unwrap_or_else(|e| e.into_inner());
         let Some(vis) = vis else {
             if let Some(full) = reg.take() {
@@ -70,6 +72,9 @@ impl Discovery {
         if let Some(link) = link {
             props.insert("link".to_string(), link.to_string());
         }
+        if clipboard {
+            props.insert("caps".to_string(), "clipboard".to_string());
+        }
         let info = ServiceInfo::new(SERVICE, id, &format!("{id}.local."), "", port, props)?.enable_addr_auto();
         let full = info.get_fullname().to_string();
         self.daemon.register(info)?;
@@ -78,7 +83,7 @@ impl Discovery {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.advertise("", "", "", 0, None, None);
+        let _ = self.advertise("", "", "", 0, None, None, false);
         let _ = self.daemon.shutdown();
     }
 }
@@ -128,6 +133,11 @@ pub fn link_text(kind: LinkKind, mbps: u32) -> Option<String> {
     (mbps > 0).then(|| format!("{k}:{mbps}"))
 }
 
+/// Whether a `caps` TXT value (`clipboard`, later maybe `clipboard,other`) names clipboard text.
+pub fn has_clipboard(caps: Option<&str>) -> bool {
+    caps.is_some_and(|c| c.split(',').any(|cap| cap.trim() == "clipboard"))
+}
+
 fn parse(info: &ServiceInfo) -> Option<Seen> {
     let get = |k: &str| info.get_property_val_str(k).map(str::to_string);
     let id = get("id")?;
@@ -137,10 +147,25 @@ fn parse(info: &ServiceInfo) -> Option<Seen> {
         os: get("os").unwrap_or_default(),
         proto: get("proto").and_then(|p| p.parse().ok()).unwrap_or(0),
         vis: get("vis").unwrap_or_else(|| "everyone".into()),
+        clipboard: has_clipboard(get("caps").as_deref()),
         link_kind: link.0,
         link_mbps: link.1,
         addrs: info.get_addresses().iter().copied().collect(),
         port: info.get_port(),
         id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_clipboard;
+
+    #[test]
+    fn caps_names_clipboard() {
+        assert!(has_clipboard(Some("clipboard")));
+        assert!(has_clipboard(Some("other,clipboard")));
+        assert!(!has_clipboard(Some("other")));
+        assert!(!has_clipboard(Some("clipboards")));
+        assert!(!has_clipboard(None));
+    }
 }

@@ -19,6 +19,7 @@ DNS-SD over mDNS. Every device that is visible registers:
 | `proto` | protocol version, `1` |
 | `vis` | `trusted` (lists only for its trusted devices) or `everyone` |
 | `link` | optional: its network link and rate in Mbit/s, `wifi:866`, `ethernet:1000`, `other:100` (for a first speed estimate) |
+| `caps` | optional: comma-separated extras it takes; `clipboard` means clipboard text (below). Absent means none |
 
 A device with visibility "off" does not register and refuses incoming connections. A browser lists a device whose `vis` is
 `trusted` only if that device is in its own trusted list. Devices with another `proto` are ignored.
@@ -47,8 +48,10 @@ on the control stream are **frames**: a 4-byte big-endian length, then that many
     { "path": "App.app/Contents/Frameworks/Lib", "size": 0, "dir": false, "link": "Versions/Current/Lib" } ] } }
 ```
 
-`purpose.kind` is `send` (with `items`) or `pair`. The server closes the connection when `proto` differs or when `id` does not
-match the client certificate.
+`purpose.kind` is `send` (with `items`), `pair`, `speed` or `clipboard` (with `text`). The server closes the connection when
+`proto` differs or when `id` does not match the client certificate. A `kind` it does not know is answered with an `Answer` refusal
+(`accept: false`, "the device does not know that kind of request") rather than a dropped connection, so a newer device can tell
+its user what happened.
 
 `items` lists every regular file, every **empty** folder (`dir: true`, `size: 0`) and every symbolic link (`link`: its target as
 it is, no bytes sent). Paths are relative to the offer, parts separated by `/`, in Unicode **NFC**. Optional fields: `mode` (Unix
@@ -100,6 +103,21 @@ A transfer of at least 4 MiB also gives a speed (bytes moved / time). The refere
 for trusted devices) and, with nothing of the kind, estimates from the two `link` values: the slower of own and peer rate times
 0.5 for Wi-Fi, 0.9 for Ethernet, 0.6 otherwise, divided by 8, and shown 15% lower than that (real transfers came out lower).
 
+### Clipboard text
+
+Opt-in on the receiving device (off by default; a device that takes it advertises `caps=clipboard`). One connection, one hello:
+
+```json
+{ "proto": 1, "id": "<device id>", "name": "<name>", "os": "windows",
+  "purpose": { "kind": "clipboard", "text": "copied on the other device" } }
+```
+
+The server answers `Answer` (`accept`, `reason`; `resume` empty) and nothing else travels. It accepts only when clipboard
+receiving is on, the sender is in its trusted list, and the text is at most 256 KiB; otherwise it refuses with the reason
+("clipboard receiving is turned off on the device", "the device only takes clipboard text from its trusted devices", or
+"clipboard text is too large"). Clipboard text is never asked about — it lands on the receiver's clipboard — which is why an
+untrusted device is refused even when the receiver is visible to everyone. The text is not logged by either side.
+
 ### Pairing
 
 After a `pair` hello, both sides compute the same six-digit code from the TLS session: 8 bytes from the RFC 5705 exporter with label
@@ -122,3 +140,20 @@ A receiver asks about one offer per device at a time and about four at most in a
 `accept: false` and the reason "the device is busy with other offers". Clients match the reasons by these words, so they do not
 change: "only takes files from its trusted devices", "declined", "busy with other offers", "busy with another speed test",
 "arrived damaged".
+
+## LocalSend devices
+
+Also opt-in and off by default. With it on, the crate additionally speaks the LocalSend protocol (v2) so a phone running
+LocalSend can swap files and text with this device: it announces itself under the same device name (alias) with device type
+`desktop` on the protocol's multicast group and port 53317 (an ephemeral port when 53317 is taken; the announced port is the one
+in use), and it lists LocalSend devices in the same device list as Ferry devices, under their own alias, marked
+`protocol: "localsend"`. The same machine running both shows once per protocol. The identity certificate is the Ferry one, so
+the fingerprint LocalSend devices check is this device's own.
+
+LocalSend has no pairing or trust: a LocalSend device is never trusted, its offers are always asked, and a text message from one
+is an offer carrying the text, handed to the app as clipboard text only once the user accepts it. Sending clipboard text to a
+LocalSend device sends a LocalSend text message, which its user is asked about there. Folders keep their shape in both directions
+(file names carry their relative path; empty folders cannot travel). Visibility "off" also stops the LocalSend announcement and
+refuses its offers; there is no goodbye in that protocol, so other devices drop this one when it stops answering. A PIN can be
+required of LocalSend senders (`?pin=` on prepare-upload, answered 401 without it); sending to a device that asks for a PIN is
+not supported yet and fails with that explanation.

@@ -23,6 +23,8 @@ const CONNECT: Duration = Duration::from_secs(6);
 pub const PART: &str = ".ferrying";
 /// A transfer that moved less than this tells nothing about the speed.
 const SPEED_FROM_TRANSFER_MIN: u64 = 4 << 20;
+/// The most clipboard text that travels (256 KiB); more is refused by both sides.
+pub const CLIPBOARD_MAX: usize = 256 << 10;
 
 // ------------------------------------------------------------------------------------------------------------------------- sending
 
@@ -253,7 +255,19 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
     let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("no certificate"))?;
     let (mut ctl_send, mut ctl_recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await??;
     // the hello within a time too (a private security report: a peer that opened a stream and sent nothing kept the connection forever)
-    let hello: Hello = tokio::time::timeout(Duration::from_secs(30), proto::read_frame(&mut ctl_recv)).await??;
+    let raw: serde_json::Value = tokio::time::timeout(Duration::from_secs(30), proto::read_frame(&mut ctl_recv)).await??;
+    let hello: Hello = match serde_json::from_value(raw) {
+        Ok(hello) => hello,
+        // a purpose this build does not know (a newer device): say no cleanly, so the other side
+        // can tell its user instead of reporting a dropped connection
+        Err(_) => {
+            let answer = Answer { accept: false, reason: Some("the device does not know that kind of request".into()), resume: Vec::new() };
+            proto::write_frame(&mut ctl_send, &answer).await?;
+            let _ = ctl_send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            return Ok(());
+        }
+    };
     // one of the few connections that may be waiting for their hello at once (`lib.rs`): this one is past it
     drop(before_hello);
     if hello.proto != proto::PROTOCOL || hello.id != crate::identity::id_of(&fp) {
@@ -274,6 +288,7 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
         }
         Purpose::Pair => pair(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &hello.name, &fp, false).await,
         Purpose::Speed => speed_serve(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &fp).await,
+        Purpose::Clipboard { text } => clipboard_serve(&inner, &conn, &mut ctl_send, &hello, &fp, text).await,
     }
 }
 
@@ -333,6 +348,7 @@ async fn receive(
             names,
             file_count: items.iter().filter(|i| i.is_file()).count() as u64,
             total_bytes: total,
+            text: None,
         };
         inner.listener.receiving(offer);
         Some(PathBuf::from(&inner.cfg.inbox))
@@ -347,6 +363,7 @@ async fn receive(
             names,
             file_count: items.iter().filter(|i| i.is_file()).count() as u64,
             total_bytes: total,
+            text: None,
         };
         if !inner.begin_asking(&hello.id) {
             proto::write_frame(ctl_send, &decline("the device is busy with other offers")).await?;
@@ -931,9 +948,78 @@ async fn pair(
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------------------------------------- clipboard
+
+/// Why clipboard text from a device is refused, or none when it may be taken. Trusted devices
+/// only, and only with clipboard receiving on: clipboard text lands on the user's clipboard
+/// without being asked about, so an untrusted device must never be able to put it there.
+pub fn clipboard_refusal(receiving_on: bool, trusted: bool, bytes: usize) -> Option<&'static str> {
+    if !receiving_on {
+        Some("clipboard receiving is turned off on the device")
+    } else if !trusted {
+        Some("the device only takes clipboard text from its trusted devices")
+    } else if bytes > CLIPBOARD_MAX {
+        Some("clipboard text is too large")
+    } else {
+        None
+    }
+}
+
+/// Sends clipboard text to a Ferry device; the answer (taken or refused, and why) is the result.
+pub async fn clipboard_send(inner: Arc<Inner>, tid: u64, addrs: Vec<SocketAddr>, peer_id: String, text: String) -> TransferResult {
+    let r = clipboard_client(&inner, &addrs, &peer_id, text).await;
+    // (the text itself is never logged; `result_of` logs only the error)
+    result_of(&inner, tid, r.map(|_| Vec::new()))
+}
+
+async fn clipboard_client(inner: &Arc<Inner>, addrs: &[SocketAddr], peer_id: &str, text: String) -> anyhow::Result<()> {
+    anyhow::ensure!(text.len() <= CLIPBOARD_MAX, "clipboard text is too large");
+    let conn = connect(inner, addrs).await?;
+    let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("the device showed no certificate"))?;
+    if !peer_id.is_empty() && crate::identity::id_of(&fp) != peer_id {
+        conn.close(0u32.into(), b"wrong device");
+        bail!("another device answered at that address");
+    }
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let hello = Hello { proto: proto::PROTOCOL, id: inner.me.id.clone(), name: inner.cfg.name.clone(), os: inner.cfg.os.clone(), purpose: Purpose::Clipboard { text } };
+    proto::write_frame(&mut send, &hello).await?;
+    let answer: Answer = tokio::time::timeout(CONNECT, proto::read_frame(&mut recv)).await.map_err(|_| anyhow!("no answer from the device"))??;
+    if !answer.accept {
+        bail!("{}", answer.reason.unwrap_or_else(|| "the device declined".into()));
+    }
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    Ok(())
+}
+
+async fn clipboard_serve(inner: &Arc<Inner>, conn: &quinn::Connection, send: &mut quinn::SendStream, hello: &Hello, fp: &str, text: String) -> anyhow::Result<()> {
+    let refusal = clipboard_refusal(inner.cfg.clipboard, inner.trusts(fp), text.len());
+    if let Some(reason) = refusal {
+        proto::write_frame(send, &Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new() }).await?;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        return Ok(());
+    }
+    inner.listener.clipboard_text(hello.id.clone(), hello.name.clone(), text);
+    proto::write_frame(send, &Answer { accept: true, reason: None, resume: Vec::new() }).await?;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_is_taken_only_from_trusted_devices_with_it_on() {
+        assert_eq!(clipboard_refusal(true, true, 5), None);
+        assert_eq!(clipboard_refusal(true, true, CLIPBOARD_MAX), None);
+        assert!(clipboard_refusal(false, true, 5).is_some_and(|r| r.contains("turned off")));
+        assert!(clipboard_refusal(true, false, 5).is_some_and(|r| r.contains("trusted")));
+        assert!(clipboard_refusal(false, false, 5).is_some_and(|r| r.contains("turned off")));
+        assert!(clipboard_refusal(true, true, CLIPBOARD_MAX + 1).is_some_and(|r| r.contains("too large")));
+    }
 
     #[test]
     fn taken_names_get_a_number_and_folders_keep_their_inside() {
