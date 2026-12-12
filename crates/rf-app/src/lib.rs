@@ -474,7 +474,10 @@ fn open_main_window_handle(
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
         ..TitleBar::window_options()
     };
-    match gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Workspace::new(start, ipc, window, cx))) {
+    match gpui_kit::open_window(options, cx, move |window, cx| {
+        window.set_window_title("rustyfiles (test build)");
+        cx.new(|cx| Workspace::new(start, ipc, window, cx))
+    }) {
         Ok((handle, ws)) => Some((handle, ws)),
         Err(e) => {
             log::error!("open window: {e:#}");
