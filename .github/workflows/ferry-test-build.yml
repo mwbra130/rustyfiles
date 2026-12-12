@@ -1,0 +1,15 @@
+name: Ferry test build
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p rf-app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-ferry-test
+          path: target/release/rustyfiles.exe
