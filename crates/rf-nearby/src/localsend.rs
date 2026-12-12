@@ -1447,7 +1447,7 @@ fn handle_prepare(inner: &Inner, conn: &mut Conn, request: &Request, _source_ip:
     }
     if !inner.pin.is_empty() {
         let given = request.query.get("pin").map(|p| p.as_str()).unwrap_or("");
-        let ok = given.len() == inner.pin.len() && ring::constant_time::verify_slices_are_equal(given.as_bytes(), inner.pin.as_bytes()).is_ok();
+        let ok = given.len() == inner.pin.len() && given.bytes().zip(inner.pin.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
         if !ok {
             return error_response(401, "pin required");
         }
