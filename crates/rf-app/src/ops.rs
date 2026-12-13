@@ -1629,7 +1629,6 @@ impl FolderView {
         .detach();
     }
 
-    /// Second popup of the classic menu's "Send clipboard with Ferry": the devices nearby that take clipboard text.
     pub fn ferry_clipboard_menu(&mut self, cx: &mut Context<Self>) {
         let peers: Vec<_> = crate::ferry::peers(cx).into_iter().filter(|p| p.clipboard).collect();
         let items: Vec<ExtraItem> = peers.iter().enumerate().map(|(i, p)| ExtraItem { id: MENU_FERRY_BASE + i as u32, label: p.name.clone(), enabled: true }).collect();

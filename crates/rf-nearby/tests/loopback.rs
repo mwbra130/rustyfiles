@@ -357,7 +357,6 @@ fn pairing_started_on_both_devices_at_once_asks_once_and_pairs() {
     assert_eq!(b.nearby.trusted().len(), 1);
 }
 
-/// Pairs two devices (both users say yes), leaving them trusted.
 fn pair(a: &Device, b: &Device) {
     b.nearby.set_visibility(Visibility::Everyone);
     a.nearby.pair_with_address(addr(b), b.nearby.id()).unwrap();
@@ -374,7 +373,6 @@ fn clipboard_text_from_a_trusted_device_arrives() {
     let a = device_clipboard("A", true, true);
     let b = device_clipboard("B", true, true);
     pair(&a, &b);
-    // even with "trusted devices only" the trusted device's clipboard text is taken, unasked
     b.nearby.set_visibility(Visibility::Trusted);
     let t = a.nearby.send_clipboard_to_address(addr(&b), b.nearby.id(), "copied on A".into()).unwrap();
     let Ev::Clipboard(from_id, from_name, text) = next(&b.events) else { panic!("B got no clipboard text") };
@@ -388,7 +386,6 @@ fn clipboard_text_from_a_trusted_device_arrives() {
 fn clipboard_text_from_a_stranger_is_refused() {
     let a = device_clipboard("A", true, true);
     let b = device_clipboard("B", true, true);
-    // visible to everyone, but not paired: clipboard text is trusted-devices-only all the same
     b.nearby.set_visibility(Visibility::Everyone);
     a.nearby.send_clipboard_to_address(addr(&b), b.nearby.id(), "trust me".into()).unwrap();
     let Ev::Finished(_, r) = next(&a.events) else { panic!("A did not finish") };
@@ -405,7 +402,6 @@ fn clipboard_text_is_refused_when_receiving_is_off_and_when_too_large() {
     let Ev::Finished(_, r) = next(&a.events) else { panic!("A did not finish") };
     assert!(!r.ok && r.error.as_deref().is_some_and(|e| e.contains("turned off")), "{r:?}");
     assert!(b.events.recv_timeout(Duration::from_millis(500)).is_err(), "B took clipboard text while it was off");
-    // over the 256 KiB cap: refused by the sender before anything travels
     let big = "x".repeat((256 << 10) + 1);
     assert!(a.nearby.send_clipboard_to_address(addr(&b), b.nearby.id(), big).is_err());
     assert!(a.nearby.send_clipboard_to_address(addr(&b), b.nearby.id(), String::new()).is_err());

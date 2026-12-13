@@ -1,10 +1,4 @@
-//! LocalSend protocol v2 (https://github.com/localsend/protocol), send and receive, so a phone
-//! running LocalSend and this device can swap files and text. Opt-in: `lib.rs` starts this engine
-//! only when `Config::localsend` is set. Discovery is the protocol's own UDP multicast announce /
-//! register on port 53317; transfers are HTTPS with a self-signed certificate whose SHA-256 is the
-//! device fingerprint other devices check. A text message is the protocol's single `text/plain`
-//! file with a `preview`; it is offered like a file and only handed over once accepted.
-//! Transfer and offer ids carry `ID_OFFSET`, so they never collide with Ferry's ids.
+//! LocalSend protocol v2, send and receive, started by `lib.rs` only when `Config::localsend` is set.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
@@ -25,15 +19,12 @@ use serde_json::{json, Map, Value};
 pub(crate) struct LsConfig {
     pub alias: String,
     pub device_model: String,
-    /// "desktop", "mobile", ... as the protocol names it; shown by the other devices.
     pub device_type: String,
     pub state_dir: String,
     pub inbox: String,
     pub port: u16,
     pub discovery: bool,
-    /// When not empty, a sender must present this PIN to offer anything (the protocol's `?pin=`).
     pub pin: String,
-    /// Listen on 127.0.0.1 only and do not discover: for tests.
     pub local_only: bool,
 }
 
@@ -54,7 +45,6 @@ pub(crate) struct LsOffer {
     pub transfer: u64,
     pub from_fingerprint: String,
     pub from_name: String,
-    /// The sender's device type ("mobile", "desktop", ...) or model, as it announced itself.
     pub from_os: String,
     pub names: Vec<String>,
     pub file_count: u64,
@@ -158,8 +148,7 @@ fn sanitize_file_name(name: &str) -> String {
     result
 }
 
-/// A received file name as a safe relative path: folders in it are kept, `.`/`..`/empty parts are
-/// dropped and every part is cleaned the way a single name is, so it cannot leave the destination.
+/// A received file name as a safe relative path that cannot leave the destination.
 fn sanitize_rel_path(name: &str) -> String {
     let parts: Vec<String> = name
         .split(|ch| ch == '/' || ch == '\\')
@@ -169,7 +158,6 @@ fn sanitize_rel_path(name: &str) -> String {
     if parts.is_empty() { "file".to_string() } else { parts.join("/") }
 }
 
-/// Whether `dir`, under `base`, runs through a symbolic link that is already there.
 fn symlink_below(base: &Path, dir: &Path) -> bool {
     let Ok(rel) = dir.strip_prefix(base) else {
         return true;
@@ -872,7 +860,6 @@ struct PeerEntry {
 
 #[derive(Clone)]
 enum Decision {
-    /// Take it, into this folder (none: the inbox).
     Accept(Option<PathBuf>),
     Reject,
 }
@@ -2159,7 +2146,6 @@ fn walk_outgoing(path: &Path, rel: &str, files: &mut Vec<OutgoingFile>) -> Resul
         }
         return Ok(());
     }
-    // a link to a file travels as the file (the protocol has no links); a link to a folder is left out
     let followed = if meta.file_type().is_symlink() { std::fs::metadata(path).ok() } else { Some(meta) };
     let Some(meta) = followed.filter(|m| m.is_file()) else {
         return Ok(());
@@ -2247,12 +2233,12 @@ impl Engine {
         Ok(Arc::new(Engine { inner }))
     }
 
-    #[allow(dead_code)] // tests, and a manual-address entry point later
+    #[allow(dead_code)]
     pub(crate) fn peers(&self) -> Vec<LsPeer> {
         self.inner.peers_vec()
     }
 
-    #[allow(dead_code)] // tests, and a manual-address entry point later
+    #[allow(dead_code)]
     pub(crate) fn add_peer(&self, peer: LsPeer) {
         self.inner.upsert_peer(peer, true);
     }
@@ -2385,12 +2371,12 @@ impl Engine {
         let _ = TcpStream::connect_timeout(&address, Duration::from_millis(500));
     }
 
-    #[allow(dead_code)] // tests, and a manual-address entry point later
+    #[allow(dead_code)]
     pub(crate) fn port(&self) -> u16 {
         self.inner.port
     }
 
-    #[allow(dead_code)] // tests, and a manual-address entry point later
+    #[allow(dead_code)]
     pub(crate) fn fingerprint(&self) -> String {
         self.inner.fingerprint.clone()
     }

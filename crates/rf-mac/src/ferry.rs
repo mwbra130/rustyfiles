@@ -111,9 +111,7 @@ pub struct FerryPeer {
     pub estimate_bps: u64,
     pub estimate_source: FerryEstimate,
     pub rtt_ms: u32,
-    /// "ferry" or "localsend".
     pub protocol: String,
-    /// It takes clipboard text.
     pub clipboard: bool,
 }
 
@@ -279,7 +277,6 @@ impl NearbyListener for Bridge {
     fn speed_measured(&self, peer: String, result: SpeedResult) {
         self.0.speed_measured(peer, result.into())
     }
-    // clipboard text is not forwarded to Swift yet (and cannot arrive: receiving is off above)
     fn clipboard_text(&self, _from_id: String, _from_name: String, _text: String) {}
 }
 
@@ -303,7 +300,6 @@ impl Ferry {
             discovery: config.discovery,
             everyone_minutes: config.everyone_minutes,
             local_only: config.local_only,
-            // not exposed to Swift yet: LocalSend and clipboard receiving stay off on macOS
             localsend: false,
             clipboard: false,
             localsend_pin: String::new(),

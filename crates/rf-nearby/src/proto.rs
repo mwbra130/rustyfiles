@@ -27,8 +27,7 @@ pub enum Purpose {
     Pair,
     /// A speed test: no file, no question; see `transfer::speed_serve`.
     Speed,
-    /// Clipboard text for the other device, at most `transfer::CLIPBOARD_MAX` bytes: taken only
-    /// from a trusted device and only when the receiver has clipboard receiving on.
+    /// Clipboard text, at most `transfer::CLIPBOARD_MAX` bytes, taken only from a trusted device with receiving on.
     Clipboard { text: String },
 }
 
@@ -186,8 +185,6 @@ mod tests {
         let json = serde_json::to_string(&h).unwrap();
         assert!(json.contains("\"kind\":\"clipboard\""), "{json}");
         assert_eq!(serde_json::from_str::<Hello>(&json).unwrap(), h);
-        // a purpose this build does not know does not parse; the receiver answers it with a refusal
-        // instead of dropping the connection (see `transfer::incoming`)
         let future = r#"{"proto":1,"id":"x","name":"n","os":"windows","purpose":{"kind":"teleport"}}"#;
         assert!(serde_json::from_str::<Hello>(future).is_err());
     }

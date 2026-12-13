@@ -258,8 +258,7 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
     let raw: serde_json::Value = tokio::time::timeout(Duration::from_secs(30), proto::read_frame(&mut ctl_recv)).await??;
     let hello: Hello = match serde_json::from_value(raw) {
         Ok(hello) => hello,
-        // a purpose this build does not know (a newer device): say no cleanly, so the other side
-        // can tell its user instead of reporting a dropped connection
+        // an unknown purpose is refused cleanly, not dropped, so the other side can say why
         Err(_) => {
             let answer = Answer { accept: false, reason: Some("the device does not know that kind of request".into()), resume: Vec::new() };
             proto::write_frame(&mut ctl_send, &answer).await?;
@@ -950,9 +949,7 @@ async fn pair(
 
 // ------------------------------------------------------------------------------------------------------------------------- clipboard
 
-/// Why clipboard text from a device is refused, or none when it may be taken. Trusted devices
-/// only, and only with clipboard receiving on: clipboard text lands on the user's clipboard
-/// without being asked about, so an untrusted device must never be able to put it there.
+/// Why clipboard text is refused, or none when it may be taken: trusted devices only, since it lands unasked.
 pub fn clipboard_refusal(receiving_on: bool, trusted: bool, bytes: usize) -> Option<&'static str> {
     if !receiving_on {
         Some("clipboard receiving is turned off on the device")
@@ -968,7 +965,6 @@ pub fn clipboard_refusal(receiving_on: bool, trusted: bool, bytes: usize) -> Opt
 /// Sends clipboard text to a Ferry device; the answer (taken or refused, and why) is the result.
 pub async fn clipboard_send(inner: Arc<Inner>, tid: u64, addrs: Vec<SocketAddr>, peer_id: String, text: String) -> TransferResult {
     let r = clipboard_client(&inner, &addrs, &peer_id, text).await;
-    // (the text itself is never logged; `result_of` logs only the error)
     result_of(&inner, tid, r.map(|_| Vec::new()))
 }
 

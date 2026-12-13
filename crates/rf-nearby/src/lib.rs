@@ -10,9 +10,7 @@
 //! device becomes trusted only by pairing (both users confirm the same six-digit code, drawn from the TLS session). An offer from a
 //! device that is not trusted is always asked; with the visibility "trusted devices only", such offers are refused outright.
 //!
-//! Two opt-in extras, both off unless the app turns them on in [`Config`]: clipboard text between trusted Ferry devices
-//! ([`Nearby::send_clipboard`], [`NearbyListener::clipboard_text`]), and LocalSend, so a phone running LocalSend shows in the same
-//! device list under its own name and can swap files and text with this device (see `localsend.rs`).
+//! Two opt-in extras, both off unless [`Config`] turns them on: clipboard text between trusted Ferry devices, and LocalSend devices in the same list.
 
 mod discovery;
 mod identity;
@@ -63,8 +61,7 @@ pub struct Config {
     pub everyone_minutes: u32,
     /// Listen on 127.0.0.1 only: for tests (nothing from the network can reach it, and Windows' firewall does not ask about it).
     pub local_only: bool,
-    /// Also speak LocalSend: announce this device to LocalSend apps, list theirs beside the Ferry devices and swap files and text
-    /// with them. Off by default; nothing LocalSend runs or is announced while it is off.
+    /// Also speak LocalSend, listing its devices beside the Ferry ones to swap files and text with them (off by default).
     pub localsend: bool,
     /// Take clipboard text from trusted Ferry devices (and say so in the advertisement, `caps=clipboard`). Off by default.
     pub clipboard: bool,
@@ -96,11 +93,9 @@ pub struct Peer {
     pub estimate_source: EstimateSource,
     /// The round trip seen on the last connection with it, ms (0: none yet).
     pub rtt_ms: u32,
-    /// How this device is reached: "ferry" (rustyfiles) or "localsend" (a LocalSend app). A LocalSend device is never trusted
-    /// and cannot pair; its offers are always asked.
+    /// How this device is reached: "ferry" or "localsend" (never trusted; its offers are always asked).
     pub protocol: String,
-    /// It takes clipboard text ([`Nearby::send_clipboard`]): a Ferry device with clipboard receiving on, or any LocalSend device
-    /// (there the text arrives as a message its user is asked about).
+    /// It takes clipboard text ([`Nearby::send_clipboard`]).
     pub clipboard: bool,
 }
 
@@ -122,8 +117,6 @@ impl Default for Peer {
     }
 }
 
-/// A LocalSend device's id in the shared list: its fingerprint, marked so routing never mixes the two protocols up. The name shown
-/// is the device's own alias, never the protocol's.
 fn localsend_peer_id(fingerprint: &str) -> String {
     format!("localsend:{fingerprint}")
 }
@@ -176,8 +169,7 @@ pub struct Offer {
     pub names: Vec<String>,
     pub file_count: u64,
     pub total_bytes: u64,
-    /// A text message instead of files (a LocalSend text): the text itself, handed to
-    /// [`NearbyListener::clipboard_text`] once the offer is accepted. `names` then holds one entry naming it.
+    /// A text message instead of files: handed to [`NearbyListener::clipboard_text`] once accepted.
     pub text: Option<String>,
 }
 
@@ -216,8 +208,7 @@ pub trait NearbyListener: Send + Sync {
     /// A speed test with `peer` ended ([`Nearby::measure_speed`]); `peers_changed` follows with the new estimate.
     fn speed_measured(&self, peer: String, result: SpeedResult);
     fn status(&self, status: NetStatus);
-    /// Clipboard text arrived: from a trusted Ferry device (only with [`Config::clipboard`] on), or a LocalSend text message the
-    /// user accepted. The app puts it on the clipboard (or shows it); the crate never logs it.
+    /// Clipboard text arrived, from a trusted Ferry device or an accepted LocalSend text; never logged.
     fn clipboard_text(&self, _from_id: String, _from_name: String, _text: String) {}
 }
 
@@ -309,7 +300,6 @@ impl Nearby {
             inner.listener.status(NetStatus::Ready);
         }
         if inner.cfg.localsend {
-            // the same identity files as Ferry's, so the fingerprint a LocalSend phone sees is this device's own
             let ls_config = localsend::LsConfig {
                 alias: inner.cfg.name.clone(),
                 device_model: inner.cfg.os.clone(),
@@ -323,7 +313,6 @@ impl Nearby {
             };
             match localsend::Engine::start(ls_config, Arc::new(LocalsendBridge { inner: Arc::downgrade(&inner) })) {
                 Ok(engine) => *inner.localsend.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine),
-                // Ferry itself is up; a LocalSend that cannot start (its port and identity are the usual causes) must not take it down
                 Err(e) => log::warn!("nearby: LocalSend could not start: {e}"),
             }
         }
@@ -384,8 +373,7 @@ impl Nearby {
         }
     }
 
-    /// The devices seen on the network now, the trusted ones first. LocalSend devices (with [`Config::localsend`] on) are in the
-    /// same list, under their own names, marked by [`Peer::protocol`].
+    /// The devices seen on the network now, the trusted ones first, LocalSend devices included when [`Config::localsend`] is on.
     pub fn peers(&self) -> Vec<Peer> {
         self.inner.peer_list()
     }
@@ -420,10 +408,7 @@ impl Nearby {
         Ok(self.spawn_send(addrs, peer_id, paths))
     }
 
-    /// Sends clipboard text to a device seen on the network; the transfer id's [`NearbyListener::finished`] says whether it was
-    /// taken. A Ferry device takes it only when it is trusted there and has clipboard receiving on (its [`Peer::clipboard`] says
-    /// so; a device that does not is refused here at once). A LocalSend device gets it as a text message its user is asked about.
-    /// At most 256 KiB.
+    /// Sends clipboard text (at most 256 KiB) to a device seen on the network; [`NearbyListener::finished`] says whether it was taken.
     pub fn send_clipboard(&self, peer_id: String, text: String) -> Result<u64, NearbyError> {
         check_clipboard_text(&text)?;
         if let Some(fingerprint) = localsend_fingerprint(&peer_id) {
@@ -441,8 +426,7 @@ impl Nearby {
         }
     }
 
-    /// [`send_clipboard`](Self::send_clipboard) to a Ferry device at an address (`host:port`): for a device the network does not
-    /// list, and for tests. Whether it takes clipboard text is then only known from its answer.
+    /// [`send_clipboard`](Self::send_clipboard) to a Ferry device at an address (`host:port`), for tests and unlisted devices.
     pub fn send_clipboard_to_address(&self, address: String, peer_id: String, text: String) -> Result<u64, NearbyError> {
         check_clipboard_text(&text)?;
         let addr: SocketAddr = address.parse().map_err(|_| NearbyError::UnknownPeer(address.clone()))?;
@@ -672,9 +656,7 @@ pub(crate) struct Inner {
     speed_tests: Mutex<SpeedTests>,
     conns: Mutex<HashMap<u64, quinn::Connection>>,
     cancelled: Mutex<HashSet<u64>>,
-    /// The LocalSend engine, when [`Config::localsend`] turned it on and it started.
     localsend: Mutex<Option<Arc<localsend::Engine>>>,
-    /// The LocalSend devices it sees now, mirrored for [`Inner::peer_list`].
     localsend_peers: Mutex<Vec<localsend::LsPeer>>,
     next: AtomicU64,
     discovery: Mutex<Option<discovery::Discovery>>,
@@ -694,7 +676,6 @@ impl Inner {
     }
 
     fn advertise(&self) {
-        // visibility "off" hides the LocalSend announcement too (and its offers are refused there)
         if let Some(engine) = self.localsend_engine() {
             engine.set_visible(self.visibility() != Visibility::Off);
         }
@@ -842,8 +823,6 @@ impl Inner {
             .collect();
         drop(peers);
         drop(trust);
-        // LocalSend devices beside the Ferry ones, under their own alias; the same machine running both shows twice, once per
-        // protocol, because what can be done with each entry differs (pairing and trust are Ferry-only)
         for p in self.localsend_peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             list.push(Peer {
                 id: localsend_peer_id(&p.fingerprint),
@@ -954,8 +933,6 @@ fn check_clipboard_text(text: &str) -> Result<(), NearbyError> {
     Ok(())
 }
 
-/// The LocalSend engine's listener, forwarding to the app's one in the shared shapes: its devices join the peer list, its offers
-/// are asked like Ferry's (always; there is no LocalSend trust), and an accepted text arrives as clipboard text.
 struct LocalsendBridge {
     inner: std::sync::Weak<Inner>,
 }

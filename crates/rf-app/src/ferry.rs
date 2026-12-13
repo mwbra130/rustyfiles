@@ -45,7 +45,6 @@ enum Ev {
     /// A click on one of our toasts: its argument (`ferry:yes:<key>`, `ferry:no:<key>`, `ferry:show:<key>`, `ferry:open:<path>`).
     Toast(String),
     Speed(String, SpeedResult),
-    /// Text a device sent for the clipboard: its name and the text (never logged).
     ClipboardText(String, String),
 }
 
@@ -511,7 +510,6 @@ fn texts(q: &Question) -> (String, Vec<String>, Option<String>, &'static str, &'
     }
 }
 
-/// The first part of a text offer, on one line, for its question (the whole text is never logged).
 fn text_preview(text: &str) -> String {
     let one_line: String = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
     let trimmed = one_line.trim();
@@ -522,7 +520,6 @@ fn text_preview(text: &str) -> String {
     }
 }
 
-/// Text a device sent: onto the clipboard when the switch is on, and said in a toast naming only the device.
 fn copy_received_text(from_name: &str, text: String, cx: &mut App) {
     if !cx.global::<Settings>().ferry_clipboard {
         return;
@@ -531,7 +528,6 @@ fn copy_received_text(from_name: &str, text: String, cx: &mut App) {
     notify(&format!("{} {from_name}", t!("Copied text from")), cx);
 }
 
-/// A short word to the user: a toast for the installed app, else Windows' notification sound.
 fn notify(title: &str, cx: &mut App) {
     let shown = toasts_usable()
         && cx.global::<Ferry>().events.clone().is_some_and(|tx| {
@@ -883,12 +879,10 @@ pub(crate) fn menu_items(paths: &[PathBuf], cx: &App) -> Vec<Item> {
     v
 }
 
-/// Whether a device seen now takes clipboard text (the menus offer sending it only then).
 pub(crate) fn has_clipboard_peer(cx: &App) -> bool {
     cx.try_global::<Ferry>().is_some_and(|f| f.peers.iter().any(|p| p.clipboard))
 }
 
-/// The "Send clipboard with Ferry" submenu: the devices seen now that take clipboard text, by their own names.
 pub(crate) fn clipboard_menu_items(cx: &App) -> Vec<Item> {
     cx.try_global::<Ferry>()
         .map(|f| f.peers.clone())
@@ -912,7 +906,6 @@ pub(crate) fn peers(cx: &App) -> Vec<Peer> {
     cx.try_global::<Ferry>().map(|f| f.peers.clone()).unwrap_or_default()
 }
 
-/// The clipboard's text to a device that takes it (a Ferry device, or a LocalSend one as a text message).
 pub(crate) fn send_clipboard(peer: &Peer, cx: &mut App) {
     let Some(n) = cx.global::<Ferry>().nearby.clone() else { return };
     let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()).filter(|t| !t.is_empty()) else {
