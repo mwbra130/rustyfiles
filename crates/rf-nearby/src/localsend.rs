@@ -544,12 +544,20 @@ enum Framing {
 
 struct Conn {
     stream: Box<dyn ReadWrite + Send>,
+    tcp: Option<TcpStream>,
     buf: Vec<u8>,
 }
 
 impl Conn {
     fn new(stream: Box<dyn ReadWrite + Send>) -> Conn {
-        Conn { stream, buf: Vec::new() }
+        Conn { stream, tcp: None, buf: Vec::new() }
+    }
+
+    fn set_read_timeout(&self, timeout: Duration) -> Result<(), String> {
+        match &self.tcp {
+            Some(tcp) => tcp.set_read_timeout(Some(timeout)).map_err(|err| err.to_string()),
+            None => Ok(()),
+        }
     }
 
     fn read_more(&mut self) -> Result<usize, String> {
@@ -969,6 +977,7 @@ struct Inner {
     udp: Mutex<Option<Arc<UdpSocket>>>,
     discovery_bound: AtomicBool,
     discovery_gen: AtomicU64,
+    active_conns: AtomicU64,
     last_register: Mutex<HashMap<String, Instant>>,
 }
 
@@ -983,9 +992,11 @@ impl Inner {
 
     fn call_peers_changed(&self, peers: Vec<LsPeer>) {
         let listener = self.listener.clone();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            listener.peers_changed(peers);
-        }));
+        std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                listener.peers_changed(peers);
+            }));
+        });
     }
 
     fn call_offer(&self, offer: LsOffer) {
@@ -1145,7 +1156,7 @@ impl Inner {
                                     let mut last = lock(&self.last_register);
                                     let key = peer_key(&peer.fingerprint);
                                     match last.get(&key) {
-                                        Some(when) if when.elapsed() < Duration::from_secs(5) => false,
+                                        Some(when) if when.elapsed() < Duration::from_secs(15) => false,
                                         _ => {
                                             last.insert(key, Instant::now());
                                             true
@@ -1242,10 +1253,10 @@ impl Inner {
                 self.prune_peers();
                 self.watchdog();
             }
-            if tick % 10 == 0 {
-                if !self.discovery_bound.load(Ordering::SeqCst) {
-                    self.ensure_discovery();
-                }
+            if tick % 10 == 0 && !self.discovery_bound.load(Ordering::SeqCst) {
+                self.ensure_discovery();
+            }
+            if tick % 30 == 0 {
                 self.announce(true);
             }
         }
@@ -1311,8 +1322,15 @@ fn serve_loop(inner: Arc<Inner>, listener: TcpListener) {
                 if !inner.running.load(Ordering::SeqCst) {
                     break;
                 }
+                if inner.active_conns.fetch_add(1, Ordering::SeqCst) >= 64 {
+                    inner.active_conns.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
                 let inner = inner.clone();
-                std::thread::spawn(move || handle_conn(inner, tcp));
+                std::thread::spawn(move || {
+                    handle_conn(inner.clone(), tcp);
+                    inner.active_conns.fetch_sub(1, Ordering::SeqCst);
+                });
             }
             Err(_) => {
                 if inner.running.load(Ordering::SeqCst) {
@@ -1325,15 +1343,17 @@ fn serve_loop(inner: Arc<Inner>, listener: TcpListener) {
 
 fn handle_conn(inner: Arc<Inner>, tcp: TcpStream) {
     let source_ip = tcp.peer_addr().map(|addr| addr.ip().to_string()).unwrap_or_default();
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
     let _ = tcp.set_nodelay(true);
     let connection = match ServerConnection::new(inner.server_config.clone()) {
         Ok(connection) => connection,
         Err(_) => return,
     };
+    let tcp_clone = tcp.try_clone().ok();
     let tls = StreamOwned::new(connection, tcp);
     let mut conn = Conn::new(Box::new(tls));
+    conn.tcp = tcp_clone;
     let head = match conn.read_head() {
         Ok(head) => head,
         Err(_) => return,
@@ -1350,6 +1370,9 @@ fn handle_conn(inner: Arc<Inner>, tcp: TcpStream) {
             let _ = conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
             let _ = conn.flush();
         }
+    }
+    if request.path == "/api/localsend/v2/upload" || request.path == "/api/localsend/v2/prepare-upload" {
+        let _ = conn.set_read_timeout(Duration::from_secs(120));
     }
     let response = dispatch(&inner, &mut conn, &request, &source_ip);
     write_response(&mut conn, &response);
@@ -2254,6 +2277,7 @@ impl Engine {
             udp: Mutex::new(None),
             discovery_bound: AtomicBool::new(false),
             discovery_gen: AtomicU64::new(0),
+            active_conns: AtomicU64::new(0),
             last_register: Mutex::new(HashMap::new()),
         });
         {
