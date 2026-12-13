@@ -82,6 +82,11 @@ const RESPONSE_CAP: u64 = 1024 * 1024;
 const DRAIN_CAP: u64 = 16 * 1024 * 1024;
 const HEADER_CAP: usize = 64 * 1024;
 const CHUNK: usize = 64 * 1024;
+const ANNOUNCE_BURST_MS: [u64; 4] = [0, 100, 500, 2000];
+
+fn peer_key(fingerprint: &str) -> String {
+    fingerprint.trim().to_ascii_lowercase()
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
@@ -275,7 +280,7 @@ fn info_value(alias: &str, device_model: &str, device_type: &str, fingerprint: &
         "version": "2.0",
         "deviceModel": device_model,
         "deviceType": device_type,
-        "fingerprint": fingerprint,
+        "fingerprint": fingerprint.to_ascii_uppercase(),
         "port": port,
         "protocol": "https",
         "download": false
@@ -962,6 +967,8 @@ struct Inner {
     outgoing: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     discovery_enabled: bool,
     udp: Mutex<Option<Arc<UdpSocket>>>,
+    discovery_bound: AtomicBool,
+    discovery_gen: AtomicU64,
     last_register: Mutex<HashMap<String, Instant>>,
 }
 
@@ -1027,7 +1034,7 @@ impl Inner {
         if peer.fingerprint.eq_ignore_ascii_case(&self.fingerprint) {
             return;
         }
-        let key = peer.fingerprint.to_ascii_lowercase();
+        let key = peer_key(&peer.fingerprint);
         let changed = {
             let mut peers = lock(&self.peers);
             match peers.get_mut(&key) {
@@ -1067,21 +1074,43 @@ impl Inner {
         }
     }
 
+    fn announce_burst(self: &Arc<Self>) {
+        let inner = self.clone();
+        std::thread::spawn(move || {
+            let mut waited = 0;
+            for delay in ANNOUNCE_BURST_MS {
+                if delay > waited {
+                    std::thread::sleep(Duration::from_millis(delay - waited));
+                    waited = delay;
+                }
+                if !inner.running.load(Ordering::SeqCst) {
+                    return;
+                }
+                inner.announce(true);
+            }
+        });
+    }
+
     fn ensure_discovery(self: &Arc<Self>) {
         if !self.discovery_enabled || !self.running.load(Ordering::SeqCst) {
             return;
         }
+        if self.discovery_bound.load(Ordering::SeqCst) {
+            return;
+        }
         let socket = {
             let mut slot = lock(&self.udp);
-            if slot.is_some() {
+            if self.discovery_bound.load(Ordering::SeqCst) {
                 return;
             }
-            let created = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, MULTICAST_PORT)) {
+            let bound = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, MULTICAST_PORT));
+            let (created, is_bound) = match bound {
                 Ok(socket) => {
                     let _ = socket.join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED);
-                    Some(socket)
+                    (Some(socket), true)
                 }
-                Err(_) => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok(),
+                Err(_) if slot.is_some() => return,
+                Err(_) => (UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok(), false),
             };
             match created {
                 Some(socket) => {
@@ -1089,18 +1118,20 @@ impl Inner {
                     let _ = socket.set_multicast_loop_v4(true);
                     let socket = Arc::new(socket);
                     *slot = Some(socket.clone());
+                    self.discovery_bound.store(is_bound, Ordering::SeqCst);
                     socket
                 }
                 None => return,
             }
         };
+        let gen = self.discovery_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let inner = self.clone();
-        std::thread::spawn(move || inner.discovery_loop(socket));
+        std::thread::spawn(move || inner.discovery_loop(socket, gen));
     }
 
-    fn discovery_loop(self: Arc<Self>, socket: Arc<UdpSocket>) {
+    fn discovery_loop(self: Arc<Self>, socket: Arc<UdpSocket>, gen: u64) {
         let mut buf = vec![0u8; 65536];
-        while self.running.load(Ordering::SeqCst) {
+        while self.running.load(Ordering::SeqCst) && self.discovery_gen.load(Ordering::SeqCst) == gen {
             match socket.recv_from(&mut buf) {
                 Ok((count, source)) => {
                     let parsed: Result<InfoIn, _> = serde_json::from_slice(&buf[..count]);
@@ -1112,7 +1143,7 @@ impl Inner {
                             if announce && !own && self.visible.load(Ordering::SeqCst) {
                                 let should_register = {
                                     let mut last = lock(&self.last_register);
-                                    let key = peer.fingerprint.to_ascii_lowercase();
+                                    let key = peer_key(&peer.fingerprint);
                                     match last.get(&key) {
                                         Some(when) if when.elapsed() < Duration::from_secs(5) => false,
                                         _ => {
@@ -1211,7 +1242,10 @@ impl Inner {
                 self.prune_peers();
                 self.watchdog();
             }
-            if tick % 30 == 0 {
+            if tick % 10 == 0 {
+                if !self.discovery_bound.load(Ordering::SeqCst) {
+                    self.ensure_discovery();
+                }
                 self.announce(true);
             }
         }
@@ -2218,6 +2252,8 @@ impl Engine {
             outgoing: Mutex::new(HashMap::new()),
             discovery_enabled: config.discovery && !config.local_only,
             udp: Mutex::new(None),
+            discovery_bound: AtomicBool::new(false),
+            discovery_gen: AtomicU64::new(0),
             last_register: Mutex::new(HashMap::new()),
         });
         {
@@ -2225,7 +2261,7 @@ impl Engine {
             std::thread::spawn(move || serve_loop(inner, listener_socket));
         }
         inner.ensure_discovery();
-        inner.announce(true);
+        inner.announce_burst();
         {
             let inner = inner.clone();
             std::thread::spawn(move || inner.periodic_loop());
@@ -2245,14 +2281,14 @@ impl Engine {
 
     pub(crate) fn refresh(&self) {
         self.inner.ensure_discovery();
-        self.inner.announce(true);
+        self.inner.announce_burst();
     }
 
     pub(crate) fn set_visible(&self, visible: bool) {
         self.inner.visible.store(visible, Ordering::SeqCst);
         if visible {
             self.inner.ensure_discovery();
-            self.inner.announce(true);
+            self.inner.announce_burst();
         }
     }
 
@@ -2382,7 +2418,7 @@ impl Engine {
     }
 
     fn lookup_peer(&self, fingerprint: &str) -> Option<LsPeer> {
-        let key = fingerprint.to_ascii_lowercase();
+        let key = peer_key(fingerprint);
         lock(&self.inner.peers).get(&key).map(|entry| entry.peer.clone())
     }
 }
@@ -2541,7 +2577,7 @@ mod tests {
         assert_eq!(announce["version"], json!("2.0"));
         assert_eq!(announce["deviceModel"], json!("Galaxy S25"));
         assert_eq!(announce["deviceType"], json!("mobile"));
-        assert_eq!(announce["fingerprint"], json!("abc123"));
+        assert_eq!(announce["fingerprint"], json!("ABC123"));
         assert_eq!(announce["port"], json!(53317));
         assert_eq!(announce["protocol"], json!("https"));
         assert_eq!(announce["download"], json!(false));
@@ -2566,6 +2602,12 @@ mod tests {
         assert_eq!(prepare["files"]["file-1"]["sha256"], json!("deadbeef"));
         assert_eq!(prepare["files"]["file-1"]["preview"], Value::Null);
         assert_eq!(prepare["files"]["file-1"]["metadata"], Value::Null);
+    }
+
+    #[test]
+    fn peer_identity_ignores_fingerprint_case() {
+        assert_eq!(peer_key("AB12cd"), peer_key("ab12CD"));
+        assert_eq!(ANNOUNCE_BURST_MS, [0, 100, 500, 2000]);
     }
 
     #[test]
