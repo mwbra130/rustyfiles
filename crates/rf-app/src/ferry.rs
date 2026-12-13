@@ -288,12 +288,7 @@ fn on_event(ev: Ev, cx: &mut App) {
         }
         Ev::Offer(offer) => ask(Question::Offer(offer), cx),
         Ev::ClipboardText(from_name, text) => copy_received_text(&from_name, text, cx),
-        Ev::Receiving(offer) if offer.text.is_some() => {
-            // text taken without a question (a trusted device): no file card for it
-            if let Some(text) = offer.text.clone() {
-                copy_received_text(&offer.from_name, text, cx);
-            }
-        }
+        Ev::Receiving(offer) if offer.text.is_some() => {}
         Ev::Receiving(offer) => {
             let dest = inbox_of(cx.global::<Settings>());
             cx.global_mut::<Ferry>().incoming.insert(offer.transfer, offer.from_name.clone());
@@ -455,9 +450,6 @@ fn answer(q: &Question, yes: bool, cx: &mut App) {
     match q {
         Question::Offer(o) if yes && o.text.is_some() => {
             n.accept(o.id, inbox_of(cx.global::<Settings>()).to_string_lossy().into_owned());
-            if let Some(text) = o.text.clone() {
-                copy_received_text(&o.from_name, text, cx);
-            }
         }
         Question::Offer(o) if yes => {
             let dest = inbox_of(cx.global::<Settings>());

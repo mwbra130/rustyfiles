@@ -28,6 +28,7 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "dock_weather_city",
     "ferry_name",
     "ferry_inbox",
+    "ferry_localsend_pin",
     "recent_cleared_ms",
     "window",
 ];
@@ -133,6 +134,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
             s.dock_weather_city = old.dock_weather_city.clone();
             s.ferry_name = old.ferry_name.clone();
             s.ferry_inbox = old.ferry_inbox.clone();
+            s.ferry_localsend_pin = old.ferry_localsend_pin.clone();
             s.recent_cleared_ms = old.recent_cleared_ms;
             if !take_programs {
                 s.git_path = old.git_path.clone();
