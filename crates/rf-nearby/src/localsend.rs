@@ -1135,14 +1135,14 @@ impl Inner {
                 None => return,
             }
         };
-        let gen = self.discovery_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = self.discovery_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let inner = self.clone();
-        std::thread::spawn(move || inner.discovery_loop(socket, gen));
+        std::thread::spawn(move || inner.discovery_loop(socket, generation));
     }
 
-    fn discovery_loop(self: Arc<Self>, socket: Arc<UdpSocket>, gen: u64) {
+    fn discovery_loop(self: Arc<Self>, socket: Arc<UdpSocket>, generation: u64) {
         let mut buf = vec![0u8; 65536];
-        while self.running.load(Ordering::SeqCst) && self.discovery_gen.load(Ordering::SeqCst) == gen {
+        while self.running.load(Ordering::SeqCst) && self.discovery_gen.load(Ordering::SeqCst) == generation {
             match socket.recv_from(&mut buf) {
                 Ok((count, source)) => {
                     let parsed: Result<InfoIn, _> = serde_json::from_slice(&buf[..count]);
