@@ -88,6 +88,20 @@ fn peer_key(fingerprint: &str) -> String {
     fingerprint.trim().to_ascii_lowercase()
 }
 
+fn own_address(ip: &str) -> bool {
+    let Ok(addr) = ip.trim().split('%').next().unwrap_or_default().parse::<IpAddr>() else {
+        return false;
+    };
+    if addr.is_loopback() || addr.is_unspecified() {
+        return true;
+    }
+    let bind: SocketAddr = if addr.is_ipv6() { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() } else { (Ipv4Addr::UNSPECIFIED, 0).into() };
+    let Ok(socket) = UdpSocket::bind(bind) else {
+        return false;
+    };
+    socket.connect((addr, 9)).is_ok() && socket.local_addr().is_ok_and(|local| local.ip() == addr)
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
@@ -1028,7 +1042,7 @@ impl Inner {
     }
 
     fn peers_vec(&self) -> Vec<LsPeer> {
-        let mut peers: Vec<LsPeer> = lock(&self.peers).values().map(|entry| entry.peer.clone()).collect();
+        let mut peers: Vec<LsPeer> = lock(&self.peers).values().map(|entry| entry.peer.clone()).filter(|peer| !peer.fingerprint.trim().eq_ignore_ascii_case(&self.fingerprint)).collect();
         peers.sort_by(|a, b| a.alias.to_ascii_lowercase().cmp(&b.alias.to_ascii_lowercase()).then_with(|| a.fingerprint.cmp(&b.fingerprint)));
         peers
     }
@@ -1038,11 +1052,12 @@ impl Inner {
         self.call_peers_changed(peers);
     }
 
+    fn is_self(&self, peer: &LsPeer, manual: bool) -> bool {
+        peer.fingerprint.trim().eq_ignore_ascii_case(&self.fingerprint) || (!manual && own_address(&peer.ip))
+    }
+
     fn upsert_peer(&self, peer: LsPeer, manual: bool) {
-        if peer.fingerprint.trim().is_empty() {
-            return;
-        }
-        if peer.fingerprint.eq_ignore_ascii_case(&self.fingerprint) {
+        if peer.fingerprint.trim().is_empty() || self.is_self(&peer, manual) {
             return;
         }
         let key = peer_key(&peer.fingerprint);
@@ -1149,7 +1164,7 @@ impl Inner {
                     if let Ok(info) = parsed {
                         let announce = info.announce == Some(true);
                         if let Some(peer) = peer_from_info(&info, source.ip().to_string()) {
-                            let own = peer.fingerprint.eq_ignore_ascii_case(&self.fingerprint);
+                            let own = self.is_self(&peer, false);
                             self.upsert_peer(peer.clone(), false);
                             if announce && !own && self.visible.load(Ordering::SeqCst) {
                                 let should_register = {
@@ -2632,6 +2647,26 @@ mod tests {
     fn peer_identity_ignores_fingerprint_case() {
         assert_eq!(peer_key("AB12cd"), peer_key("ab12CD"));
         assert_eq!(ANNOUNCE_BURST_MS, [0, 100, 500, 2000]);
+    }
+
+    #[test]
+    fn own_device_is_never_listed() {
+        let root = temp_root("self");
+        let (engine, _) = make_instance(&root, "HOME", Auto::Manual);
+        let mut peer = peer_of(&engine, "HOME");
+        peer.fingerprint = engine.fingerprint().to_ascii_uppercase();
+        peer.ip = "192.0.2.10".to_string();
+        engine.inner.upsert_peer(peer.clone(), false);
+        peer.fingerprint = "f".repeat(64);
+        peer.ip = "127.0.0.1".to_string();
+        engine.inner.upsert_peer(peer.clone(), false);
+        assert!(engine.peers().is_empty());
+        peer.ip = "192.0.2.11".to_string();
+        engine.inner.upsert_peer(peer, false);
+        assert_eq!(engine.peers().len(), 1);
+        engine.stop();
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

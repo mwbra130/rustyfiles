@@ -784,7 +784,7 @@ impl Inner {
     }
 
     pub(crate) fn peer_seen(&self, seen: discovery::Seen) {
-        if seen.id == self.me.id || seen.proto != proto::PROTOCOL {
+        if seen.id.eq_ignore_ascii_case(&self.me.id) || seen.proto != proto::PROTOCOL {
             return;
         }
         self.peers.lock().unwrap_or_else(|e| e.into_inner()).insert(seen.id.clone(), seen);
@@ -823,7 +823,7 @@ impl Inner {
             .collect();
         drop(peers);
         drop(trust);
-        for p in self.localsend_peers.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for p in self.localsend_peers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| !p.fingerprint.trim().eq_ignore_ascii_case(&self.me.fingerprint)) {
             list.push(Peer {
                 id: localsend_peer_id(&p.fingerprint),
                 name: p.alias.clone(),
