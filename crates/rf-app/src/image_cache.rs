@@ -279,9 +279,20 @@ impl<T: Hash> HashPart for T {
     }
 }
 
-pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
-    let buf = image::RgbaImage::from_raw(b.width, b.height, b.data.clone())?;
+fn render_pixels(width: u32, height: u32, data: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let buf = image::RgbaImage::from_raw(width, height, data)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
+pub(crate) fn to_render_image(b: &Bgra) -> Option<Arc<RenderImage>> {
+    render_pixels(b.width, b.height, b.data.clone())
+}
+
+/// A worker's completed picture can usually hand its pixels to GPUI without a second allocation.
+/// If the disk-cache writer still holds the same picture, clone exactly as the borrowed path does.
+fn into_render_image(b: Arc<Bgra>) -> Option<Arc<RenderImage>> {
+    let b = Arc::unwrap_or_clone(b);
+    render_pixels(b.width, b.height, b.data)
 }
 
 impl ImageCache {
@@ -323,10 +334,10 @@ impl ImageCache {
                             if !matches!(c.map.get(&r.key), Some(Slot::Pending)) {
                                 continue;
                             }
-                            let slot = match r.image.as_deref().and_then(to_render_image) {
+                            let bytes = r.image.as_ref().map_or(0, |b| b.data.len());
+                            let slot = match r.image.and_then(into_render_image) {
                                 Some(img) => {
                                     if let Some(u) = c.thumb_use.get_mut(&r.key) {
-                                        let bytes = r.image.as_ref().map_or(0, |b| b.data.len());
                                         c.thumb_cost = c.thumb_cost - cost(u.1) + cost(bytes);
                                         u.1 = bytes;
                                         c.thumb_ready += 1;
@@ -1208,6 +1219,22 @@ mod tests {
     // (not `super::*`: the toolkit's glob import brings a `test` attribute of its own that shadows the standard one)
     use super::{FAILED_RETRY_AFTER, cost, failed_retry_due, file_picture_key, folder_icon_is_real, folder_icon_shows_on_pin, folder_keeps_shell_icon, forget_pending, refresh_folder_icons, row_icon_px, set_ui_scale, shell_own_picture};
     use crate::settings::IconThemePref;
+
+    #[test]
+    fn moving_or_sharing_a_worker_picture_keeps_the_pixels() {
+        use std::sync::Arc;
+        use super::{Bgra, into_render_image, to_render_image};
+
+        let picture = Bgra { width: 2, height: 1, data: vec![10, 20, 30, 40, 50, 60, 70, 80] };
+        let expected = to_render_image(&picture).unwrap();
+        let moved = into_render_image(Arc::new(picture.clone())).unwrap();
+        let shared = Arc::new(picture);
+        let copied = into_render_image(shared.clone()).unwrap();
+        assert_eq!(moved.as_bytes(0), expected.as_bytes(0));
+        assert_eq!(copied.as_bytes(0), expected.as_bytes(0));
+        assert_eq!(shared.data, vec![10, 20, 30, 40, 50, 60, 70, 80]);
+        assert!(into_render_image(Arc::new(Bgra { width: 2, height: 1, data: vec![1] })).is_none());
+    }
 
     /// Native mode keeps per-folder keys for any READONLY/SYSTEM folder so `Music`, `Videos` and custom folders
     /// never share or poison the plain folder slot (`"dir"` / `"dirL"`).
