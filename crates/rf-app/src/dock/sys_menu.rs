@@ -94,6 +94,41 @@ pub fn rows() -> Vec<Row> {
     ]
 }
 
+/// The row Windows' own Win+X menu reaches with this letter (its English access keys, which people type blind: Win+X, U, U shuts
+/// the PC down). The rows Windows has no letter for (Services, the Control Panel, rustyfiles' own) have none here either.
+fn letter_act(key: &str) -> Option<Act> {
+    Some(match key {
+        "f" => Act::Uri("ms-settings:appsfeatures"),
+        "o" => Act::Uri("ms-settings:powersleep"),
+        "y" => Act::Uri("ms-settings:about"),
+        "m" => Act::Open("devmgmt.msc"),
+        "w" => Act::Open("ncpa.cpl"),
+        "k" => Act::Open("diskmgmt.msc"),
+        "g" => Act::Open("compmgmt.msc"),
+        "v" => Act::Open("eventvwr.msc"),
+        "i" => Act::Open("wt.exe"),
+        "a" => Act::TerminalAdmin,
+        "t" => Act::TaskManager,
+        "n" => Act::Uri("ms-settings:"),
+        "e" => Act::Files,
+        "r" => Act::Open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
+        "u" => Act::Power,
+        _ => return None,
+    })
+}
+
+/// The power action of the letter in Windows' "Shut down or sign out" submenu.
+fn letter_power(key: &str) -> Option<PowerAction> {
+    Some(match key {
+        "i" => PowerAction::SignOut,
+        "s" => PowerAction::Sleep,
+        "h" => PowerAction::Hibernate,
+        "u" => PowerAction::Shutdown,
+        "r" => PowerAction::Restart,
+        _ => return None,
+    })
+}
+
 /// The menu's height for these rows: the rows, a hairline with its room between two groups, and the padding.
 pub fn height(rows: &[Row], row_h: f32) -> f32 {
     let groups = rows.windows(2).filter(|w| w[0].group != w[1].group).count();
@@ -633,6 +668,27 @@ impl MenuView {
         }
     }
 
+    /// A letter typed in the menu, as in Windows' Win+X menu: a row's access key chooses that row, and in the power submenu an
+    /// action's key chooses that action (its confirmation, when that is on, still asks).
+    fn letter(&mut self, key: &str, window: &Window, cx: &mut Context<Self>) {
+        if !self.live() {
+            return;
+        }
+        match self.power {
+            PowerMenu::Closed => {
+                if let Some(act) = letter_act(key).filter(|a| self.rows.iter().any(|r| r.act == *a)) {
+                    self.choose_main(act, window, cx);
+                }
+            }
+            PowerMenu::Open => {
+                if let Some(action) = letter_power(key).filter(|a| self.power_items.contains(a)) {
+                    self.choose_power(action, window, cx);
+                }
+            }
+            PowerMenu::Confirming(_) => {}
+        }
+    }
+
     fn key(&mut self, key: &str, shift: bool, window: &Window, cx: &mut Context<Self>) {
         if !self.live() {
             return;
@@ -874,6 +930,10 @@ impl Render for MenuView {
                 if matches!(key, "escape" | "enter" | "space" | "down" | "up" | "left" | "right" | "backspace" | "tab" | "home" | "end") {
                     cx.stop_propagation();
                     this.key(key, ev.keystroke.modifiers.shift, window, cx);
+                } else if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt && !ev.keystroke.modifiers.platform {
+                    // (a letter: Windows' access keys, see `letter_act`)
+                    cx.stop_propagation();
+                    this.letter(key, window, cx);
                 }
             }))
             .child(body)
@@ -884,7 +944,27 @@ impl Render for MenuView {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: the toolkit's glob brings a `test` macro that would shadow `#[test]`)
-    use super::{Act, PAD, SEPARATOR_H, height, rows, scroll_child_index, step_index};
+    use super::{Act, PAD, SEPARATOR_H, height, letter_act, letter_power, rows, scroll_child_index, step_index};
+    use rf_win::dock::power::Action as PowerAction;
+
+    #[test]
+    fn windows_access_keys_reach_their_rows_and_u_u_shuts_down() {
+        let acts: Vec<Act> = rows().iter().map(|r| r.act).collect();
+        let letters = "fymwkgvianteru";
+        for k in letters.chars() {
+            let act = letter_act(&k.to_string()).unwrap_or_else(|| panic!("{k} has no row"));
+            assert!(acts.contains(&act), "{k}: {act:?} is not in the menu");
+        }
+        // (no two letters for one row)
+        let all: Vec<Act> = letters.chars().filter_map(|k| letter_act(&k.to_string())).collect();
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[..i].contains(a), "{a:?} twice");
+        }
+        assert_eq!(letter_act("u"), Some(Act::Power));
+        assert_eq!(letter_power("u"), Some(PowerAction::Shutdown));
+        assert_eq!(letter_power("r"), Some(PowerAction::Restart));
+        assert_eq!(letter_act("x"), None);
+    }
 
     #[test]
     fn the_menu_has_windows_own_tools_and_ours_in_groups_and_no_row_twice() {

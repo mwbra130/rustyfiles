@@ -76,7 +76,6 @@ pub const EN: &[(&str, &str)] = &[
     ("Önizleme paneli", "Preview pane"),
     ("Kenar çubuğu", "Sidebar"),
     ("Terminalde aç", "Open in terminal"),
-    ("inalterm'de aç", "Open in inalterm"),
     ("inalterm'de yönetici olarak aç", "Open in inalterm as administrator"),
     ("Dosya Gezgini'nde aç", "Open in File Explorer"),
     ("Tümünü seç", "Select all"),
@@ -3673,3 +3672,16 @@ pub const EN: &[(&str, &str)] = &[
     ("Sağdan sola yerleşim yeni: bazı yerler henüz soldan sağa okunabilir.", "The right-to-left layout is new: some places may still read left to right."),
 ];
 
+
+#[cfg(test)]
+mod tests {
+    /// A text listed twice stops `scripts/i18n_source.py`, and every text added since the last translation run then shows in
+    /// English in all locales (issue 5196).
+    #[test]
+    fn no_text_is_listed_twice() {
+        let mut seen = std::collections::HashSet::new();
+        for (tr, _) in super::EN {
+            assert!(seen.insert(tr), "{tr:?} stands twice");
+        }
+    }
+}

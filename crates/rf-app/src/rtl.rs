@@ -36,8 +36,40 @@ pub fn edit_text(name: &str) -> (String, usize) {
 /// `text` from a rename box with the isolate pair of [`edit_text`] taken out. The pair guides the layout only and
 /// must never reach the file name itself; isolate marks that are part of the name stay.
 pub fn strip_edit_marks(text: &str) -> String {
-    if let Some(name) = text.strip_prefix('\u{2067}').and_then(|rest| rest.strip_suffix('\u{2069}')) {
-        return name.to_owned();
+    let mut name = text.to_owned();
+    for at in box_marks(text).into_iter().rev() {
+        name.remove(at);
+    }
+    name
+}
+
+/// Byte offsets, in order, of the marks in `text` that are the box's own.
+fn box_marks(text: &str) -> Vec<usize> {
+    let last = text.len().saturating_sub('\u{2069}'.len_utf8());
+    if text.starts_with('\u{2067}') && text.ends_with('\u{2069}') {
+        return vec![0, last];
+    }
+    // End or Home puts the caret outside the pair, and what is typed there lands beyond a mark. The pair still is the
+    // box's: it holds a right to left text and one of its marks is still at its edge of the box. Left in, both marks
+    // went into the file name. (issue 4751)
+    let mut open = Vec::new();
+    for (at, c) in text.char_indices() {
+        match c {
+            '\u{2066}' | '\u{2067}' | '\u{2068}' => open.push((at, c)),
+            '\u{2069}' => {
+                let Some((from, mark)) = open.pop() else { continue };
+                if mark != '\u{2067}' || !first_strong_is_rtl(&text[from + mark.len_utf8()..at]) {
+                    continue;
+                }
+                // a name's own pair at its end, such as after "clip ", stands behind a space: nothing typed at Home does
+                let before = &text[..from];
+                let own_tail = before.ends_with(char::is_whitespace) && !before.trim().is_empty();
+                if from == 0 || (at == last && !own_tail) {
+                    return vec![from, at];
+                }
+            }
+            _ => {}
+        }
     }
     // The pair is broken: an edit took one of the box's two marks out (End, then Backspace, deletes the closing one and nothing
     // on the screen changes). The half that is left is still the box's and must not reach the name. It is told from a mark of
@@ -45,17 +77,13 @@ pub fn strip_edit_marks(text: &str) -> String {
     // closing mark at the very end of one with more closers than openers.
     let opens = text.chars().filter(|c| matches!(c, '\u{2066}' | '\u{2067}' | '\u{2068}')).count();
     let closes = text.chars().filter(|c| *c == '\u{2069}').count();
-    if opens > closes
-        && let Some(rest) = text.strip_prefix('\u{2067}')
-    {
-        return rest.to_owned();
+    if opens > closes && text.starts_with('\u{2067}') {
+        return vec![0];
     }
-    if closes > opens
-        && let Some(rest) = text.strip_suffix('\u{2069}')
-    {
-        return rest.to_owned();
+    if closes > opens && text.ends_with('\u{2069}') {
+        return vec![last];
     }
-    text.to_owned()
+    Vec::new()
 }
 
 /// Puts the isolate of [`edit_text`] back around a rename box text that an edit left without it. Typing a Persian name
@@ -69,8 +97,12 @@ pub fn keep_edit_isolate<M: InputModeKind>(state: &Entity<InputBaseState<M>>, wi
     }
     let range = state.read(cx).selected_range();
     let reversed = state.read(cx).is_selection_reversed();
-    let had = if val.starts_with('\u{2067}') { '\u{2067}'.len_utf8() } else { 0 };
-    let at = |i: usize| (i + offset).saturating_sub(had).min(shown.len());
+    // the caret keeps its place in the name, so one that stood outside the pair comes back inside it
+    let marks = box_marks(&val);
+    let at = |i: usize| {
+        let gone: usize = marks.iter().filter(|&&m| m < i).count() * '\u{2069}'.len_utf8();
+        (i.saturating_sub(gone) + offset).min(shown.len())
+    };
     let range = at(range.start)..at(range.end);
     state.update(cx, |s, cx| {
         s.set_value(shown, window, cx);
@@ -536,6 +568,17 @@ mod tests {
         // and a text the box never wrapped is left as it is
         assert_eq!(strip_edit_marks("clip.mp4"), "clip.mp4");
         assert_eq!(strip_edit_marks("clip \u{2067}سلام\u{2069}.mp4"), "clip \u{2067}سلام\u{2069}.mp4");
+    }
+
+    #[test]
+    fn text_typed_outside_the_boxes_pair_does_not_save_the_marks() {
+        // F2, End, "1" (issue 4751)
+        assert_eq!(strip_edit_marks("\u{2067}ملف.txt\u{2069}1"), "ملف.txt1");
+        // F2, Home, "x" and Home, space
+        assert_eq!(strip_edit_marks("x\u{2067}ملف.txt\u{2069}"), "xملف.txt");
+        assert_eq!(strip_edit_marks(" \u{2067}ملف.txt\u{2069}"), " ملف.txt");
+        // a name that ends in a pair of its own keeps it
+        assert_eq!(strip_edit_marks("clip \u{2067}سلام\u{2069}"), "clip \u{2067}سلام\u{2069}");
     }
 
     #[test]

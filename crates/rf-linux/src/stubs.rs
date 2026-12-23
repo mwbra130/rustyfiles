@@ -903,7 +903,9 @@ pub mod pkgverbs {
         pub icon: Option<IconSpec>,
         pub enabled: bool,
         pub sub: Vec<Shown>,
+        pub family: String,
     }
+    pub fn is_windows_terminal_family(_family: &str) -> bool { false }
     pub fn for_items(_paths: &[PathBuf], _background: bool) -> Vec<Shown> { Vec::new() }
     pub fn invoke(_id: usize) -> anyhow::Result<()> { Ok(()) }
     pub fn load_icon(_spec: &IconSpec, _size: u32) -> Option<crate::thumbs::Bgra> { None }

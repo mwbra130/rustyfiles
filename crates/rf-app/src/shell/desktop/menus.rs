@@ -278,6 +278,8 @@ impl DesktopView {
             has_folder: self.backend.as_ref().and_then(|b| b.target_dir()).is_some(),
             icons_forced_hidden: super::choices::hidden_by_settings(),
             slideshow: self.slideshow_running(),
+            hide_refresh: !cx.global::<crate::settings::Settings>().menu.refresh,
+            hide_terminal: !cx.global::<crate::settings::Settings>().menu.terminal,
         };
         let p = crate::theme::Palette::for_window(window);
         // the chosen one of a group is marked with a dot in front (a check mark is for switches)
