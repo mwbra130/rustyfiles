@@ -1056,8 +1056,8 @@ impl Index {
             }
         });
         let mut hits = found.into_inner().unwrap();
-        hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        Some(hits.into_iter().take(max).map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
+        keep_best_hits(&mut hits, max);
+        Some(hits.into_iter().map(|(sc, _, i)| (sc, self.path(i), self.flags[i as usize] & DIR != 0)).collect())
     }
 
     fn depth(&self, mut i: u32) -> u32 {
@@ -1510,6 +1510,35 @@ impl Index {
     }
 }
 
+/// Keep only the requested ranked hits. The score, depth and node id give a total order.
+fn keep_best_hits(hits: &mut Vec<(i32, u32, u32)>, max: usize) {
+    let compare = |a: &(i32, u32, u32), b: &(i32, u32, u32)| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2));
+    if max == 0 {
+        hits.clear();
+        return;
+    }
+    // A small result limit need not sort thousands of hits that will be thrown away.
+    // Keep the normal sort for small lists or when most of the hits are wanted.
+    if hits.len() >= 256 && max <= hits.len() / 4 {
+        // The plain sort is already linear on ordered input. Keep that advantage.
+        if hits.is_sorted_by(|a, b| compare(a, b).is_le()) {
+            hits.truncate(max);
+            return;
+        }
+        if hits.is_sorted_by(|a, b| compare(a, b).is_ge()) {
+            let start = hits.len() - max;
+            hits.copy_within(start.., 0);
+            hits.truncate(max);
+            hits.reverse();
+            return;
+        }
+        hits.select_nth_unstable_by(max, compare);
+        hits.truncate(max);
+    }
+    hits.sort_unstable_by(compare);
+    hits.truncate(max);
+}
+
 /// FNV-1a over the position file's first 48 bytes: a torn write fails it.
 fn pos_checksum(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x0100_0000_01b3))
@@ -1739,6 +1768,26 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn keeping_the_best_hits_matches_a_full_sort() {
+        for len in [0u32, 1, 59, 60, 61, 255, 256, 257, 600, 2000] {
+            let mut mixed: Vec<(i32, u32, u32)> = (0..len).map(|i| (((i * 17) % 7) as i32 - 3, (i * 13) % 11, i)).collect();
+            mixed.reverse();
+            let ordered: Vec<_> = (0..len).map(|i| (1, 2, i)).collect();
+            let reversed: Vec<_> = ordered.iter().rev().copied().collect();
+            for hits in [&mixed, &ordered, &reversed] {
+                for max in [0, 1, 7, 60, len as usize / 4, len as usize / 4 + 1, len as usize, len as usize + 1, usize::MAX] {
+                    let mut expected = hits.clone();
+                    expected.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                    expected.truncate(max);
+                    let mut got = hits.clone();
+                    keep_best_hits(&mut got, max);
+                    assert_eq!(got, expected, "len {len}, max {max}");
+                }
+            }
+        }
+    }
+
     /// The ranked search as it ran with its names scored on one thread.
     fn ranked_on_one_thread(ix: &Index, pattern: &str, max: usize, rank: &(dyn Fn(&str) -> Option<i32> + Sync)) -> Vec<(i32, PathBuf, bool)> {
         let (matched, _) = ix.name_matches(pattern);
@@ -1777,7 +1826,7 @@ mod tests {
         }
         let ix = Index::build(&root, &AtomicBool::new(false));
         let rank = |name: &str| name.contains('a').then(|| (name.len() % 3) as i32);
-        for max in [10, 700, 5000] {
+        for max in [0, 10, 60, 150, 151, 700, 5000] {
             let got = ix.search_ranked_entries("a", None, false, false, max, &rank).unwrap();
             assert_eq!(got, ranked_on_one_thread(&ix, "a", max, &rank), "max {max}");
         }
