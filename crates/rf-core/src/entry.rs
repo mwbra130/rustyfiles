@@ -368,6 +368,17 @@ pub fn fold_search_chars(s: &str) -> Vec<char> {
     fold_case(s).chars().map(plain_letter).collect()
 }
 
+/// The same search folding into scratch buffers, for a search worker visiting many names.
+pub fn fold_search_chars_into(s: &str, text: &mut String, out: &mut Vec<char>) {
+    out.clear();
+    if s.is_ascii() {
+        out.extend(s.bytes().map(|b| b.to_ascii_lowercase() as char));
+    } else {
+        fold_case_into(s, text);
+        out.extend(text.chars().map(plain_letter));
+    }
+}
+
 /// A folded letter as the plain one a search accepts for it.
 fn plain_letter(c: char) -> char {
     match c {
@@ -439,6 +450,16 @@ fn regex_query(text: &str) -> Option<regex::Regex> {
 #[cfg(test)]
 mod fold_tests {
     use super::*;
+
+    #[test]
+    fn scratch_search_folding_matches_allocating_folding() {
+        let mut text = String::from("old text");
+        let mut chars = vec!['x'; 100];
+        for name in ["Şarkı", "IŞIK", "تَقْرِير ٢٠٢٦", "cafe\u{0301}.PDF", "plain.TXT", "", "İ", "文件"] {
+            fold_search_chars_into(name, &mut text, &mut chars);
+            assert_eq!(chars, fold_search_chars(name), "{name:?}");
+        }
+    }
 
     #[test]
     fn turkish_matching() {
