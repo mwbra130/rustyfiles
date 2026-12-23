@@ -188,10 +188,31 @@ struct Read1 {
 /// Hard links of one file made one entry: the first name met stays, the others become its `links`.
 fn merge_links(group: Vec<Read1>) -> Vec<(Read1, Vec<PathBuf>)> {
     let mut out: Vec<(Read1, Vec<PathBuf>)> = Vec::new();
-    for r in group {
+    let mut group = group.into_iter();
+    // A linear scan is cheap when there are few distinct files, including groups of many links
+    // to one file. For a large group of distinct files, index the identities once instead.
+    while let Some(r) = group.next() {
         match out.iter_mut().find(|(o, _)| o.id == r.id) {
             Some((_, links)) => links.push(r.path),
-            None => out.push((r, Vec::new())),
+            None => {
+                out.push((r, Vec::new()));
+                if out.len() == 128 && group.len() >= 128 {
+                    break;
+                }
+            }
+        }
+    }
+    if group.len() == 0 {
+        return out;
+    }
+    let mut at: HashMap<_, usize> = out.iter().enumerate().map(|(i, (r, _))| (r.id, i)).collect();
+    for r in group {
+        let next = out.len();
+        let i = *at.entry(r.id).or_insert(next);
+        if i == next {
+            out.push((r, Vec::new()));
+        } else {
+            out[i].1.push(r.path);
         }
     }
     out
@@ -471,6 +492,33 @@ mod tests {
 
     fn names(g: &Group) -> Vec<String> {
         g.files.iter().map(|d| d.path.file_name().unwrap().to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn hard_link_merging_keeps_the_first_file_and_link_order() {
+        for distinct in [1usize, 8, 127, 128, 129, 300, 1000] {
+            let make = |i: usize, round: usize| Read1 {
+                path: PathBuf::from(format!("file-{i}-{round}")),
+                size: 8192,
+                modified: round as u64,
+                protected: round == 0,
+                id: ((i % 2) as _, (i / 2) as u64),
+                head: [round as u8; 32],
+            };
+            let group = (0..3).flat_map(|round| (0..distinct).map(move |i| make(i, round))).collect();
+            let merged = merge_links(group);
+            assert_eq!(merged.len(), distinct);
+            for (i, (first, links)) in merged.iter().enumerate() {
+                let expected = make(i, 0);
+                assert_eq!(first.id, expected.id);
+                assert_eq!(first.path, expected.path);
+                assert_eq!(first.size, expected.size);
+                assert_eq!(first.modified, expected.modified);
+                assert_eq!(first.protected, expected.protected);
+                assert_eq!(first.head, expected.head);
+                assert_eq!(links, &vec![make(i, 1).path, make(i, 2).path]);
+            }
+        }
     }
 
     #[test]

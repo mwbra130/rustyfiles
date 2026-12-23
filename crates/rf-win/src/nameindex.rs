@@ -936,7 +936,7 @@ impl Index {
                             }
                             let name = self.names.get(k as u32);
                             let hit = if fast && name.is_ascii() {
-                                name.len() >= needle.len() && name.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+                                name.windows(needle.len()).any(|w| w[w.len() - 1].to_ascii_lowercase() == needle[needle.len() - 1] && w.eq_ignore_ascii_case(needle))
                             } else {
                                 m.is_match(std::str::from_utf8(name).unwrap_or(""))
                             };
@@ -1714,6 +1714,33 @@ mod tests {
             let n = ix.search(q, None, false, 3000).map_or(0, |v| v.len());
             println!("search {q:?}: {n} hits in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+
+    #[test]
+    fn indexed_ascii_substring_checks_preserve_the_matching_names() {
+        let root = tree("ascii-substring");
+        for name in ["aaaaaaaaaz.txt", "AAAAAAAAAA.txt", "z.txt", "Report.PDF", "document-12345.txt", "café.txt", "Şarkı.mp3"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let ix = Index::build(&root, &AtomicBool::new(false));
+        for query in ["a", "z", "aaaaaaz", "aaaaaa", "RePorT", "12345", "sarki", "cafe", "missing"] {
+            let (matched, any) = ix.name_matches(query);
+            let needle = query.to_ascii_lowercase();
+            let m = Matcher::new(query);
+            let mut expected_any = false;
+            for k in 0..ix.names.len() {
+                let name = ix.names.get(k as u32);
+                let expected = if name.is_ascii() {
+                    name.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+                } else {
+                    m.is_match(std::str::from_utf8(name).unwrap_or(""))
+                };
+                assert_eq!(matched[k / 64] >> (k % 64) & 1 != 0, expected, "{query:?} name {name:?}");
+                expected_any |= expected;
+            }
+            assert_eq!(any, expected_any);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The ranked search returns the best names first, whatever their place in the index, and

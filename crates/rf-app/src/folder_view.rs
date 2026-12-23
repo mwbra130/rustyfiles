@@ -732,9 +732,11 @@ fn size_group(size: u64) -> (u32, &'static str) {
 struct GroupTable {
     groups: Vec<(u32, std::borrow::Cow<'static, str>)>,
     by_rank: std::collections::HashMap<u32, Vec<u32>>,
+    large_labels: HashMap<u32, HashMap<std::borrow::Cow<'static, str>, u32>>,
 }
 
 impl GroupTable {
+    const PROMOTE_AT: usize = 16;
     /// The index of the group `(rank, label)`. When the rank alone tells the group (`unique`) the label is made only for the first
     /// entry of it: a list of 100,000 files has a few dozen days, not 100,000 labels.
     fn id(&mut self, rank: u32, unique: bool, label: impl FnOnce() -> std::borrow::Cow<'static, str>) -> u32 {
@@ -743,7 +745,15 @@ impl GroupTable {
                 return ids[0];
             }
             let label = label();
-            if let Some(&id) = ids.iter().find(|&&id| self.groups[id as usize].1 == label) {
+            // Most ranks contain only a few groups, where the small vector is cheaper. Once
+            // many different labels share one rank (e.g. search results grouped by folder),
+            // use the label lookup instead of scanning hundreds or thousands of groups.
+            let found = if ids.len() < Self::PROMOTE_AT {
+                ids.iter().copied().find(|&id| self.groups[id as usize].1 == label)
+            } else {
+                self.large_labels.get(&rank).and_then(|labels| labels.get(label.as_ref()).copied())
+            };
+            if let Some(id) = found {
                 return id;
             }
             return self.push(rank, label);
@@ -754,8 +764,42 @@ impl GroupTable {
     fn push(&mut self, rank: u32, label: std::borrow::Cow<'static, str>) -> u32 {
         let id = self.groups.len() as u32;
         self.groups.push((rank, label));
-        self.by_rank.entry(rank).or_default().push(id);
+        let ids = self.by_rank.entry(rank).or_default();
+        ids.push(id);
+        if ids.len() == Self::PROMOTE_AT {
+            let labels = ids.iter().map(|&i| (self.groups[i as usize].1.clone(), i)).collect();
+            self.large_labels.insert(rank, labels);
+        } else if ids.len() > Self::PROMOTE_AT {
+            if let Some(labels) = self.large_labels.get_mut(&rank) {
+                labels.insert(self.groups[id as usize].1.clone(), id);
+            }
+        }
         id
+    }
+}
+
+#[cfg(test)]
+mod group_table_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    #[test]
+    fn group_ids_do_not_change_when_a_rank_switches_to_a_label_lookup() {
+        let mut table = GroupTable { groups: Vec::new(), by_rank: Default::default(), large_labels: Default::default() };
+        let first = table.id(10, false, || Cow::Borrowed("first"));
+        let other = table.id(20, true, || Cow::Borrowed("other"));
+        assert_eq!((first, other), (0, 1));
+        for i in 0..300 {
+            let id = table.id(10, false, || Cow::Owned(format!("label {i}")));
+            assert_eq!(id, i + 2);
+        }
+        for i in (0..300).rev() {
+            assert_eq!(table.id(10, false, || Cow::Owned(format!("label {i}"))), i + 2);
+        }
+        assert_eq!(table.id(10, false, || Cow::Borrowed("first")), first);
+        assert_eq!(table.id(10, true, || panic!("unique rank does not build an unused label")), first);
+        assert_eq!(table.id(20, true, || panic!("unique rank does not build an unused label")), other);
+        assert_eq!(table.groups.len(), 302);
     }
 }
 
@@ -1318,7 +1362,7 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
         let ctx = DayCtx::new(chrono::Local::now());
-        let mut table = GroupTable { groups: Vec::new(), by_rank: Default::default() };
+        let mut table = GroupTable { groups: Vec::new(), by_rank: Default::default(), large_labels: Default::default() };
         // the group of every visible entry, in `v`'s order
         let ids: Vec<u32> = v
             .iter()
@@ -1571,6 +1615,69 @@ fn remapped_place(at: Option<(usize, Option<u32>)>, visible: &[u32]) -> Option<u
     let (index, entry) = at?;
     let last = visible.len().checked_sub(1)?;
     Some(entry.and_then(|ei| visible.iter().position(|&i| i == ei)).unwrap_or_else(|| index.min(last)))
+}
+
+/// Keep only selected indices that remain visible when a filter, group or sort is installed.
+/// A small selection needs no table; a dense listing needs only one bit per entry. If the visible
+/// slice is much smaller than the selection, intersect from that side instead of walking a huge set.
+fn retain_visible_selection(selected: &mut HashSet<u32>, visible: &[u32], entries: usize) {
+    if selected.is_empty() {
+        return;
+    }
+    if visible.len() < selected.len() / 4 {
+        *selected = visible.iter().copied().filter(|i| selected.contains(i)).collect();
+        return;
+    }
+    if selected.len() <= 4 {
+        selected.retain(|i| visible.contains(i));
+        return;
+    }
+    let words = entries.div_ceil(64);
+    if words <= visible.len() {
+        let mut bits = vec![0u64; words];
+        // The visible indices refer to the current listing. If an inconsistent view ever reaches
+        // here, keep the exact old intersection behavior instead of indexing past the bits.
+        let mut complete = true;
+        for &i in visible {
+            if let Some(word) = bits.get_mut(i as usize / 64) {
+                *word |= 1u64 << (i % 64);
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        if complete {
+            selected.retain(|&i| bits.get(i as usize / 64).is_some_and(|w| w & (1u64 << (i % 64)) != 0));
+            return;
+        }
+    }
+    // Sparse view of a very large listing: don't allocate a bitset for the entire listing.
+    let vis: HashSet<u32> = visible.iter().copied().collect();
+    selected.retain(|i| vis.contains(i));
+}
+
+#[cfg(test)]
+mod visible_selection_tests {
+    use super::*;
+
+    #[test]
+    fn selection_remains_identical_for_dense_and_sparse_views() {
+        for entries in [0usize, 1, 63, 64, 65, 1000, 10_000] {
+            for step in [1usize, 3, 19, 1000] {
+                let visible: Vec<u32> = (0..entries as u32).step_by(step).rev().collect();
+                for stride in [1usize, 2, 17, 1000] {
+                    let mut selection: HashSet<u32> = (0..entries as u32).step_by(stride).collect();
+                    selection.insert(u32::MAX); // stale entry must be removed
+                    let expected: HashSet<u32> = visible.iter().copied().filter(|i| selection.contains(i)).collect();
+                    retain_visible_selection(&mut selection, &visible, entries);
+                    assert_eq!(selection, expected);
+                }
+            }
+        }
+        let mut selection = HashSet::from([1, 2, 3, 4, 5, 130, u32::MAX]);
+        retain_visible_selection(&mut selection, &[130, 1, 1, 5, 9], 64);
+        assert_eq!(selection, HashSet::from([1, 5, 130]));
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5039,10 +5146,7 @@ impl FolderView {
             (self.rows, self.row_of_vi, self.visible) = (rows, row_of_vi, visible);
         }
         // Never act on items the user can't see (filtered out / hidden).
-        if !self.selected.is_empty() {
-            let vis: HashSet<u32> = self.visible.iter().copied().collect();
-            self.selected.retain(|e| vis.contains(e));
-        }
+        retain_visible_selection(&mut self.selected, &self.visible, self.entries.len());
         self.cursor = remapped_place(cursor_at, &self.visible);
         self.anchor = remapped_place(anchor_at, &self.visible);
         if self.cursor.is_none() {

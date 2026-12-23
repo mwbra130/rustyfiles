@@ -343,7 +343,9 @@ fn decode(bytes: &[u8], key: &Key) -> Option<Bgra> {
     }
     let format = if codec == Codec::Jpeg { image::ImageFormat::Jpeg } else { image::ImageFormat::Qoi };
     let img = image::load_from_memory_with_format(payload, format).ok()?;
-    let rgba = img.to_rgba8();
+    // QOI already decodes to RGBA; take its pixels instead of allocating a second copy.
+    // For other formats into_rgba8 makes exactly the same conversion as to_rgba8.
+    let rgba = img.into_rgba8();
     if rgba.width() != w || rgba.height() != h {
         return None;
     }
