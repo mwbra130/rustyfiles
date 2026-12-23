@@ -1637,6 +1637,69 @@ fn remapped_place(at: Option<(usize, Option<u32>)>, visible: &[u32]) -> Option<u
     Some(entry.and_then(|ei| visible.iter().position(|&i| i == ei)).unwrap_or_else(|| index.min(last)))
 }
 
+/// Keep only selected indices that remain visible when a filter, group or sort is installed.
+/// A small selection needs no table; a dense listing needs only one bit per entry. If the visible
+/// slice is much smaller than the selection, intersect from that side instead of walking a huge set.
+fn retain_visible_selection(selected: &mut HashSet<u32>, visible: &[u32], entries: usize) {
+    if selected.is_empty() {
+        return;
+    }
+    if visible.len() < selected.len() / 4 {
+        *selected = visible.iter().copied().filter(|i| selected.contains(i)).collect();
+        return;
+    }
+    if selected.len() <= 4 {
+        selected.retain(|i| visible.contains(i));
+        return;
+    }
+    let words = entries.div_ceil(64);
+    if words <= visible.len() {
+        let mut bits = vec![0u64; words];
+        // The visible indices refer to the current listing. If an inconsistent view ever reaches
+        // here, keep the exact old intersection behavior instead of indexing past the bits.
+        let mut complete = true;
+        for &i in visible {
+            if let Some(word) = bits.get_mut(i as usize / 64) {
+                *word |= 1u64 << (i % 64);
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        if complete {
+            selected.retain(|&i| bits.get(i as usize / 64).is_some_and(|w| w & (1u64 << (i % 64)) != 0));
+            return;
+        }
+    }
+    // Sparse view of a very large listing: don't allocate a bitset for the entire listing.
+    let vis: HashSet<u32> = visible.iter().copied().collect();
+    selected.retain(|i| vis.contains(i));
+}
+
+#[cfg(test)]
+mod visible_selection_tests {
+    use super::*;
+
+    #[test]
+    fn selection_remains_identical_for_dense_and_sparse_views() {
+        for entries in [0usize, 1, 63, 64, 65, 1000, 10_000] {
+            for step in [1usize, 3, 19, 1000] {
+                let visible: Vec<u32> = (0..entries as u32).step_by(step).rev().collect();
+                for stride in [1usize, 2, 17, 1000] {
+                    let mut selection: HashSet<u32> = (0..entries as u32).step_by(stride).collect();
+                    selection.insert(u32::MAX); // stale entry must be removed
+                    let expected: HashSet<u32> = visible.iter().copied().filter(|i| selection.contains(i)).collect();
+                    retain_visible_selection(&mut selection, &visible, entries);
+                    assert_eq!(selection, expected);
+                }
+            }
+        }
+        let mut selection = HashSet::from([1, 2, 3, 4, 5, 130, u32::MAX]);
+        retain_visible_selection(&mut selection, &[130, 1, 1, 5, 9], 64);
+        assert_eq!(selection, HashSet::from([1, 5, 130]));
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum FilterEnter {
     SelectFirst,
@@ -5026,10 +5089,7 @@ impl FolderView {
             (self.rows, self.row_of_vi, self.visible) = (rows, row_of_vi, visible);
         }
         // Never act on items the user can't see (filtered out / hidden).
-        if !self.selected.is_empty() {
-            let vis: HashSet<u32> = self.visible.iter().copied().collect();
-            self.selected.retain(|e| vis.contains(e));
-        }
+        retain_visible_selection(&mut self.selected, &self.visible, self.entries.len());
         self.cursor = remapped_place(cursor_at, &self.visible);
         self.anchor = remapped_place(anchor_at, &self.visible);
         if self.cursor.is_none() {
