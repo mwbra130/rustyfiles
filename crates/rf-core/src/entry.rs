@@ -51,7 +51,7 @@ impl Entry {
     pub fn new(name: &str, kind: EntryKind, size: u64, modified_ms: i64, created_ms: i64, attrs: u32) -> Self {
         let ext = match name.rfind('.') {
             Some(i) if kind == EntryKind::File && i > 0 && i + 1 < name.len() => shared_ext(&name[i + 1..]),
-            _ => shared_ext(""),
+            _ => empty_ext(),
         };
         Self { name: name.into(), ext, kind, size, modified_ms, created_ms, attrs, label: None, link: false, cloud: false }
     }
@@ -729,6 +729,13 @@ mod regex_filter_tests {
 
 /// One `Arc` per extension and listing thread instead of one per entry: a folder of 100,000
 /// photos holds a handful of different extensions, each then counted, not copied.
+fn empty_ext() -> Arc<str> {
+    thread_local! {
+        static EMPTY: Arc<str> = Arc::from("");
+    }
+    EMPTY.with(Arc::clone)
+}
+
 fn shared_ext(raw: &str) -> Arc<str> {
     use std::cell::RefCell;
     use std::collections::HashMap;
