@@ -206,17 +206,17 @@ fn matches_folded(patterns: &[String], name: &str) -> bool {
         return true;
     }
     if name.is_ascii() && patterns.iter().all(|p| p.is_ascii()) {
-        return patterns.iter().any(|p| glob_ascii(p.as_bytes(), name.as_bytes()));
+        return patterns.iter().any(|p| glob_ascii::<true>(p.as_bytes(), name.as_bytes()));
     }
     let name: Vec<char> = fold_case(name).chars().collect();
     patterns.iter().any(|p| glob(&p.chars().collect::<Vec<_>>(), &name))
 }
 
-/// [`glob`] on an ASCII name against a lowercase ASCII pattern, without case.
-fn glob_ascii(p: &[u8], s: &[u8]) -> bool {
+/// [`glob`] on an ASCII name against an ASCII pattern, without case.
+fn glob_ascii<const FOLDED: bool>(p: &[u8], s: &[u8]) -> bool {
     let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
     while si < s.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si].to_ascii_lowercase()) {
+        if pi < p.len() && (p[pi] == b'?' || (if FOLDED { p[pi] == s[si].to_ascii_lowercase() } else { p[pi].eq_ignore_ascii_case(&s[si]) })) {
             pi += 1;
             si += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -240,6 +240,9 @@ fn glob_ascii(p: &[u8], s: &[u8]) -> bool {
 /// Does `name` match one of the patterns of `spec` ("*.txt;*.md", "*.*", "rapor-??.pdf")?
 /// Case-insensitive, like Windows.
 pub fn matches_patterns(spec: &str, name: &str) -> bool {
+    if spec.is_ascii() && name.is_ascii() {
+        return spec.split(';').map(str::trim).filter(|p| !p.is_empty()).any(|p| p == "*" || p == "*.*" || glob_ascii::<false>(p.as_bytes(), name.as_bytes()));
+    }
     let name: Vec<char> = fold_case(name).chars().collect();
     spec.split(';').map(|p| fold_case(p.trim())).filter(|p| !p.is_empty()).any(|p| p == "*" || p == "*.*" || glob(&p.chars().collect::<Vec<_>>(), &name))
 }
@@ -403,7 +406,18 @@ pub fn typeahead_row(names: &[impl AsRef<str>], typed: &str, from: usize) -> Opt
         return None;
     }
     let start = from % n;
-    (0..n).map(|k| (start + k) % n).find(|&i| fold_case(names[i].as_ref()).starts_with(&needle))
+    let mut folded = String::new();
+    (start..n).chain(0..start).find(|&i| {
+        let name = names[i].as_ref();
+        // Plain ASCII needs neither a folded copy nor a heap allocation. A non-ASCII name
+        // still needs the full Unicode fold (even an ASCII prefix may compose with its next character).
+        if name.is_ascii() {
+            name.as_bytes().get(..needle.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
+        } else {
+            fold_case_into(name, &mut folded);
+            folded.starts_with(&needle)
+        }
+    })
 }
 
 /// The regular expression of a filter text written as `re:<pattern>` (the prefix in any case),
@@ -493,6 +507,34 @@ mod fold_tests {
         assert!(!contains_ignore_case("أحمد.pdf", "احمد"));
         assert!(!contains_ignore_case("مؤمن.pdf", "مومن"));
         assert!(!matches_patterns("فاتوره*", "فاتورة.pdf"));
+    }
+
+    #[test]
+    fn ascii_globs_match_the_character_matcher() {
+        // Compare against the original Unicode path, including punctuation, empty patterns,
+        // multiple patterns, literal wildcard characters in the name and case differences.
+        for spec in ["", "; ", "*", "*.*", "*.TXT; *.md", "A??.TxT", "a**b", "a*b?*", "; *.png ;", "a b"] {
+            let folded: Vec<_> = spec.split(';').map(|p| fold_case(p.trim())).filter(|p| !p.is_empty()).collect();
+            for name in ["", "A.txt", "aBC.TXT", "abc.md", "a*b", "a?b", "a b", ".PNG", "folder", "ABC", "İşlem.TXT", "cafe\u{0301}.md"] {
+                let chars: Vec<char> = fold_case(name).chars().collect();
+                let expected = folded.iter().any(|p| p == "*" || p == "*.*" || glob(&p.chars().collect::<Vec<_>>(), &chars));
+                assert_eq!(matches_patterns(spec, name), expected, "{spec:?}, {name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn typeahead_mixed_scripts_keep_the_same_wrapping_and_prefixes() {
+        let names = [".orbstack", "OrbStack", "e\u{0301}clair", "École", "e-mail", "İşlem", "ILIK", "ملف"];
+        for typed in ["O", ".O", "e", "é", "İ", "ı", "iş", "م", "missing", ""] {
+            let needle = fold_case(typed);
+            for from in 0..(names.len() * 2) {
+                let expected = if needle.is_empty() { None } else {
+                    (0..names.len()).map(|k| (from % names.len() + k) % names.len()).find(|&i| fold_case(names[i]).starts_with(&needle))
+                };
+                assert_eq!(typeahead_row(&names, typed, from), expected, "{typed:?}, {from}");
+            }
+        }
     }
 
     #[test]
