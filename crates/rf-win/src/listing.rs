@@ -281,7 +281,23 @@ pub fn stat_entry(dir: &Path, name: &str) -> Result<Option<Entry>, ListError> {
 }
 
 pub(crate) fn to_entry(d: &WIN32_FIND_DATAW) -> Option<Entry> {
-    let name = from_wide(&d.cFileName);
+    let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
+    let units = &d.cFileName[..len];
+    // A typical Windows name is ASCII. Entry::new copies it into the entry's shared name,
+    // so avoid first allocating an intermediate String. Preserve the lossy UTF-16 conversion
+    // exactly for every other name, including an unpaired surrogate.
+    let mut ascii;
+    let decoded;
+    let name = if units.iter().all(|&u| u <= 0x7f) {
+        ascii = [0u8; 260];
+        for (src, dst) in units.iter().zip(&mut ascii[..len]) {
+            *dst = *src as u8;
+        }
+        std::str::from_utf8(&ascii[..len]).expect("ASCII file name")
+    } else {
+        decoded = String::from_utf16_lossy(units);
+        &decoded
+    };
     if name == "." || name == ".." {
         return None;
     }
@@ -290,7 +306,7 @@ pub(crate) fn to_entry(d: &WIN32_FIND_DATAW) -> Option<Entry> {
     let size = ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64;
     let ft = |f: windows::Win32::Foundation::FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
     let mut e = Entry::new(
-        &name,
+        name,
         kind,
         if kind == EntryKind::Dir { 0 } else { size },
         filetime_to_unix_ms(ft(d.ftLastWriteTime)),
@@ -431,6 +447,36 @@ mod tests {
 
     /// Issue 1834: a blank disc's root lists as empty, not as "List error (code 1)"; only a drive's root, since the same code
     /// elsewhere is a real error.
+    #[test]
+    fn find_record_name_conversion_matches_the_original_utf16_decoder() {
+        let make = |units: &[u16]| {
+            let mut d = WIN32_FIND_DATAW::default();
+            d.cFileName[..units.len()].copy_from_slice(units);
+            d.nFileSizeLow = 123;
+            d
+        };
+        let names = ["Normal.TXT", "x", "Folder.with.dot", "Şarkı.mp3", "文件📷.pdf", "cafe\u{0301}.png"];
+        for name in names {
+            let data = make(&name.encode_utf16().collect::<Vec<_>>());
+            let entry = to_entry(&data).unwrap();
+            assert_eq!(entry.name.as_ref(), from_wide(&data.cFileName));
+            assert_eq!(entry.size, 123);
+        }
+        let data = make(&[b'x' as u16, 0xd800, b'.' as u16, b't' as u16, b'x' as u16, b't' as u16]);
+        assert_eq!(to_entry(&data).unwrap().name.as_ref(), from_wide(&data.cFileName));
+        let mut folder = make(&"folder.txt".encode_utf16().collect::<Vec<_>>());
+        folder.dwFileAttributes = attrs::DIRECTORY;
+        let entry = to_entry(&folder).unwrap();
+        assert!(entry.is_dir());
+        assert!(entry.ext.is_empty());
+        assert_eq!(entry.size, 0);
+        for name in [".", ".."] {
+            assert!(to_entry(&make(&name.encode_utf16().collect::<Vec<_>>())).is_none());
+        }
+        let full = make(&[b'a' as u16; 260]);
+        assert_eq!(to_entry(&full).unwrap().name.len(), 260);
+    }
+
     #[test]
     fn a_blank_disc_is_an_empty_drive() {
         assert_eq!(find_failure(1, true, false).ok(), Some(0));
