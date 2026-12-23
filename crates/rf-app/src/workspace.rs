@@ -10523,28 +10523,57 @@ fn tab_path_shown(path: &str, max_w: f32, measure: &dyn Fn(&str) -> f32) -> Stri
 /// two "Programs" tabs, one under ProgramData and one under the user's AppData): the nearest level whose name differs, up to five
 /// levels; `None` for a tab whose folder name no other tab has, and for places that are no folder.
 pub(crate) fn tab_hints(paths: &[Option<PathBuf>]) -> Vec<Option<String>> {
+    use std::collections::HashMap;
+    let mut hints = vec![None; paths.len()];
+    if paths.len() < 2 {
+        return hints;
+    }
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
     let level = |p: &Path, up: usize| -> Option<String> { p.ancestors().nth(up).and_then(|a| a.file_name().or_else(|| a.to_str().map(std::ffi::OsStr::new))).map(|n| n.to_string_lossy().trim_end_matches('\\').to_string()) };
-    paths
-        .iter()
-        .map(|me| {
-            let me = me.as_deref()?;
-            let mine = name(me)?;
-            let others: Vec<&Path> = paths
-                .iter()
-                .flatten()
-                .map(PathBuf::as_path)
-                .filter(|o| name(o).as_deref() == Some(mine.as_str()) && !o.as_os_str().eq_ignore_ascii_case(me.as_os_str()))
-                .collect();
-            if others.is_empty() {
-                return None;
+    // Group same-named folders once instead of folding every other name for every tab on every render.
+    let mut groups: HashMap<String, Vec<(usize, &Path)>> = HashMap::new();
+    for (i, path) in paths.iter().enumerate() {
+        if let Some(path) = path.as_deref() {
+            if let Some(key) = name(path) {
+                groups.entry(key).or_default().push((i, path));
             }
-            (1..=5).find_map(|up| {
-                let here = level(me, up)?;
-                others.iter().all(|o| level(o, up).is_none_or(|t| !t.eq_ignore_ascii_case(&here))).then_some(here)
-            })
-        })
-        .collect()
+        }
+    }
+    for group in groups.into_values().filter(|g| g.len() > 1) {
+        // Repeated tabs of the same path do not need to distinguish one another.
+        // The original path comparison ignores ASCII case only; the encoded byte key does too.
+        let mut distinct: HashMap<Vec<u8>, Vec<(usize, &Path)>> = HashMap::new();
+        for (i, path) in group {
+            distinct.entry(path.as_os_str().as_encoded_bytes().to_ascii_lowercase()).or_default().push((i, path));
+        }
+        if distinct.len() < 2 {
+            continue;
+        }
+        let mut unresolved = distinct.len();
+        for up in 1..=5 {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let levels: Vec<_> = distinct.values().map(|tabs| {
+                let key = level(tabs[0].1, up).map(|s| s.to_ascii_lowercase());
+                if let Some(key) = &key {
+                    *counts.entry(key.clone()).or_default() += 1;
+                }
+                (tabs, key)
+            }).collect();
+            for (tabs, key) in levels {
+                if hints[tabs[0].0].is_none() && key.as_ref().is_some_and(|key| counts.get(key) == Some(&1)) {
+                    // Keep each tab's own spelling, even if another tab of the same path has different case.
+                    for &(i, path) in tabs {
+                        hints[i] = level(path, up);
+                    }
+                    unresolved -= 1;
+                }
+            }
+            if unresolved == 0 {
+                break;
+            }
+        }
+    }
+    hints
 }
 
 /// What a screen reader says for an icon-only button: its tooltip without the key ("Geri  (Alt+←)" is "Geri"), the same words a
@@ -12825,6 +12854,26 @@ mod tests {
         assert_eq!(tab_terminal_dir(&Location::Path(dir.clone())), Some(dir));
         assert!(tab_terminal_dir(&Location::Path(PathBuf::from(r"C:\Downloads\photos.zip\2024"))).is_none());
         assert!(tab_terminal_dir(&Location::Path(PathBuf::from("ftp://example.com/pub"))).is_none());
+    }
+
+    #[test]
+    fn tab_hints_keep_duplicate_paths_and_original_parent_spelling() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let hints = tab_hints(&[
+            p("C:/A/Shared/Reports"),
+            p("c:/a/shared/reports"),
+            p("D:/B/Shared/REPORTS"),
+            p("D:/B/Other/Reports"),
+            p("C:/Unique"),
+            None,
+        ]);
+        assert_eq!(hints[0].as_deref(), Some("A"));
+        assert_eq!(hints[1].as_deref(), Some("a"));
+        assert_eq!(hints[2], None, "each ancestor is shared by another different path");
+        assert_eq!(hints[3].as_deref(), Some("Other"));
+        assert_eq!(hints[4], None);
+        assert_eq!(hints[5], None);
+        assert_eq!(tab_hints(&[p("C:/A/Reports"), p("c:/a/reports")]), vec![None, None]);
     }
 
     #[test]
