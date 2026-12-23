@@ -445,8 +445,6 @@ fn is_link_tag(tag: u32) -> bool {
 mod tests {
     use super::*;
 
-    /// Issue 1834: a blank disc's root lists as empty, not as "List error (code 1)"; only a drive's root, since the same code
-    /// elsewhere is a real error.
     #[test]
     fn find_record_name_conversion_matches_the_original_utf16_decoder() {
         let make = |units: &[u16]| {
@@ -477,6 +475,8 @@ mod tests {
         assert_eq!(to_entry(&full).unwrap().name.len(), 260);
     }
 
+    /// Issue 1834: a blank disc's root lists as empty, not as "List error (code 1)"; only a drive's root, since the same code
+    /// elsewhere is a real error.
     #[test]
     fn a_blank_disc_is_an_empty_drive() {
         assert_eq!(find_failure(1, true, false).ok(), Some(0));
