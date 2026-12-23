@@ -40,6 +40,15 @@ jobs:
           save-if: false
       - name: Release build
         run: cargo build --release -p rf-app -p rf-dialog
+      - name: Upload Windows x64 validation build
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-hypersearch-x64
+          path: |
+            target/release/rustyfiles.exe
+            target/release/rustyfiles_dialog.dll
+            LICENSE
+          if-no-files-found: error
 
   build-arm64:
     # Windows on ARM: cross-compiled on the x64 runner, so it is built but not tested (the tests above cover the shared code).
