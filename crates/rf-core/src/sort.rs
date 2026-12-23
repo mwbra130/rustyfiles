@@ -730,7 +730,31 @@ fn title_with(s: &str, turkish: bool) -> String {
 ///   ([`set_char_collator`]), in the collation's order among themselves. These are the characters
 ///   whose place in the alphabet a code point cannot name (Han, kana, accented Latin).
 #[inline]
+fn ascii_rank(c: u8) -> u32 {
+    const WEIGHTS: [u16; 128] = {
+        let mut weights = [0; 128];
+        let mut i = 0;
+        while i < 128 {
+            let l = (i as u8).to_ascii_lowercase();
+            weights[i] = match l {
+                b'a'..=b'z' => 0x1000 + (l - b'a') as u16 * 4,
+                b'0'..=b'9' => 0x100 + l as u16,
+                _ => l as u16,
+            };
+            i += 1;
+        }
+        weights
+    };
+    if c == b'I' && TURKISH.load(AtomicOrdering::Relaxed) {
+        0x1000 + (b'i' - b'a') as u32 * 4 - 2
+    } else {
+        WEIGHTS[c as usize] as u32
+    }
+}
 fn rank(c: char) -> u32 {
+    if c.is_ascii() {
+        return ascii_rank(c as u8);
+    }
     const LETTERS: u32 = 0x1000;
     const DIGITS: u32 = 0x100;
     let r = |b: char| LETTERS + (b as u32 - 'a' as u32) * 4;
@@ -800,6 +824,25 @@ fn latin_base(l: char) -> Option<char> {
 mod tests {
     use super::*;
     use crate::entry::EntryKind;
+
+    #[test]
+    fn ascii_rank_table_preserves_punctuation_digits_and_letter_weights() {
+        for b in 0..=127u8 {
+            let l = b.to_ascii_lowercase();
+            let expected = match l {
+                b'a'..=b'z' => 0x1000 + u32::from(l - b'a') * 4,
+                b'0'..=b'9' => 0x100 + u32::from(l),
+                _ => u32::from(l),
+            };
+            // Capital I is the one locale-dependent ASCII character.
+            if b != b'I' {
+                assert_eq!(ascii_rank(b), expected);
+            }
+        }
+        assert_eq!(natural_cmp("file9", "file10"), Ordering::Less);
+        assert_eq!(natural_cmp("file1", "file01"), Ordering::Less);
+        assert_eq!(natural_cmp("A", "a"), Ordering::Less);
+    }
 
     #[test]
     fn an_accented_latin_letter_sorts_by_its_letter_not_after_z() {
