@@ -63,7 +63,7 @@ pub fn before_app(main_window: bool) {
 /// opened on the card (the device is made before the first window), and a few seconds in, for the device the fast start makes
 /// meanwhile. WHY AT ONCE: 0.8.6 only looked after five seconds, so a run that ended sooner never remembered anything. The speed
 /// test's runs last about a second each: there the fast start never came on, and its numbers did not show it.
-pub fn remember(cx: &mut gpui_kit::App) {
+pub fn remember(cx: &mut gpui::App) {
     cx.spawn(async move |cx| {
         for wait in [std::time::Duration::ZERO, std::time::Duration::from_secs(5)] {
             if !wait.is_zero() {

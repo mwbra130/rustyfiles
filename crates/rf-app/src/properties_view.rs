@@ -21,12 +21,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::InputState;
-use gpui_kit::component::{Icon, TitleBar, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::{caption, icon, space, typography}};
+use rf_ui::input::InputState;
+use gpui::*;
 use rf_core::{Entry, EntryKind, format};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::compat::Compat;
 use rf_win::fileinfo::{ARCHIVE, COMPRESSED, ENCRYPTED, Info, NOT_INDEXED};
 
@@ -142,14 +141,14 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
     let screen = display.and_then(|id| cx.find_display(id)).or_else(|| cx.primary_display()).map(|d| d.bounds().size);
     let wanted = cx.global::<crate::settings::Settings>().props_size.unwrap_or(DEFAULT_SIZE);
     let [w, h] = fit_size(wanted, screen.map(|s| [f32::from(s.width), f32::from(s.height)]));
-    let options = WindowOptions {
+    let options = gpui::WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(display, size(px(w), px(h)), cx))),
         display_id: display,
         window_min_size: Some(size(px(MIN_SIZE[0]), px(MIN_SIZE[1]))),
         window_background: crate::theme::properties_material(),
-        ..TitleBar::window_options()
+        ..rf_ui::title_bar::window_options()
     };
-    match crate::look::window::open_root_window_now(options, cx, move |window, cx| {
+    match rf_ui::root::open(options, cx, move |window, cx| {
         // it often lies over a main window: with glass behind it, the glass must not bend its picture
         crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
         cx.new(|cx| {
@@ -1387,7 +1386,7 @@ impl PropsView {
                 .text_color(p.accent)
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.8))
-                .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(px(14.)))
+                .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(icon::SM))
                 .child(t!("Gelişmiş öznitelikler"))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.advanced_open = !open;
@@ -1773,7 +1772,7 @@ impl PropsView {
                     .cursor_pointer()
                     .when(on, |d| d.bg(p.hover))
                     .hover(|d| d.bg(p.hover))
-                    .child(Icon::new(if group { L::Users } else { L::User }).size(px(14.)).text_color(p.text_secondary))
+                    .child(Icon::new(if group { L::Users } else { L::User }).size(icon::SM).text_color(p.text_secondary))
                     .child(div().flex_1().min_w_0().truncate().child(e.name.clone()))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.sec_sel = k;
@@ -1791,7 +1790,7 @@ impl PropsView {
                     .w(px(70.))
                     .flex()
                     .justify_center()
-                    .children(on.then(|| Icon::new(L::Check).size(px(14.)).text_color(p.accent)))
+                    .children(on.then(|| Icon::new(L::Check).size(icon::SM).text_color(p.accent)))
             };
             let mut rows = vec![
                 h_flex()
@@ -1951,7 +1950,7 @@ impl PropsView {
                 .border_color(p.border)
                 .items_center()
                 .text_sm()
-                .child(Icon::new(ok_icon).size(px(20.)).text_color(color))
+                .child(Icon::new(ok_icon).size(icon::XL).text_color(color))
                 .child(div().flex_1().child(text))
                 .into_any_element(),
         );
@@ -2233,7 +2232,7 @@ fn value_cell(p: &Palette, group: SharedString, v: String) -> AnyElement {
                     .invisible()
                     .group_hover(group, |s| s.visible())
                     .hover(|s| s.bg(p.hover))
-                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Kopyala")).build(w, cx))
+                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Kopyala"), cx))
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(unbreakable(&copy))))
                     .child(Icon::new(L::Copy).size(px(13.))),
             )
@@ -2274,11 +2273,14 @@ fn section(p: &Palette, title: &'static str) -> AnyElement {
     div().pt_1().pb(px(2.)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(title).into_any_element()
 }
 
-/// Width budget for the title bar's own content so `gpui_kit::TitleBar` (whose internal `#bar`
-/// never shrinks below its child's width) does not push the window buttons off the right edge.
-fn title_bar_content_width(viewport_w: f32) -> f32 {
-    let reserved = if cfg!(target_os = "macos") { 100. } else { 130. };
-    (viewport_w - reserved).max(80.)
+/// Leave a gap between a long file name and the window buttons.
+fn title_bar_content_width(viewport_w: Pixels, rem: Pixels) -> Pixels {
+    let controls = if cfg!(target_os = "macos") {
+        caption::TRAFFIC_LIGHTS + space::XS.to_pixels(rem)
+    } else {
+        caption::START + caption::BUTTON * 3.
+    };
+    (viewport_w - controls - space::LG.to_pixels(rem)).max(caption::MIN_TITLE)
 }
 
 fn note(p: &Palette, text: &str) -> AnyElement {
@@ -2295,7 +2297,7 @@ fn link_button(p: &Palette, id: &'static str, icon: L, label: &'static str) -> S
         .text_color(p.accent)
         .cursor_pointer()
         .hover(|s| s.opacity(0.8))
-        .child(Icon::new(icon).size(px(14.)))
+        .child(Icon::new(icon).size(icon::SM))
         .child(label)
 }
 
@@ -2352,7 +2354,7 @@ fn check_row(
                 .rounded(px(4.))
                 .when_some(fill, |d, c| d.bg(c))
                 .when(fill.is_none(), |d| d.border_1().border_color(p.text_secondary))
-                .children(mark.map(|m| Icon::new(m).size(px(12.)).text_color(p.accent_text))),
+                .children(mark.map(|m| Icon::new(m).size(icon::XS).text_color(p.accent_text))),
         )
         .child(div().flex_1().min_w_0().child(label))
         .on_click(click)
@@ -2439,7 +2441,7 @@ impl Render for PropsView {
                 .text_sm()
                 .border_b_2()
                 .when(on, |d| d.border_color(p.accent).text_color(p.text).font_weight(FontWeight::SEMIBOLD))
-                .when(!on, |d| d.border_color(gpui_kit::transparent_black()).text_color(p.text_secondary).hover(|s| s.text_color(p.text)))
+                .when(!on, |d| d.border_color(gpui::transparent_black()).text_color(p.text_secondary).hover(|s| s.text_color(p.text)))
                 .child(label)
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.page = pg;
@@ -2505,7 +2507,7 @@ impl Render for PropsView {
                 .child(label)
         };
         let dirty = self.dirty(cx);
-        let bar_w = title_bar_content_width(f32::from(window.viewport_size().width));
+        let bar_w = title_bar_content_width(window.viewport_size().width, window.rem_size());
 
         v_flex()
             .size_full()
@@ -2518,21 +2520,15 @@ impl Render for PropsView {
                 _ => {}
             }))
             .child(
-                TitleBar::new()
-                    .h(theme::TITLEBAR_H)
-                    .bg(p.titlebar_bg)
-                    .border_color(gpui_kit::transparent_black())
-                    .child(
-                        h_flex()
-                            .w(px(bar_w))
-                            .min_w_0()
-                            .overflow_hidden()
-                            .gap_2()
-                            .items_center()
-                            .text_xs()
-                            .child(Icon::new(L::Info).size(px(14.)).flex_shrink_0())
-                            .child(div().flex_1().min_w_0().truncate().child(title.clone())),
-                    ),
+                p.title_bar(theme::TITLEBAR_H, typography::CAPTION.apply(
+                    h_flex()
+                        .w(bar_w)
+                        .min_w_0()
+                        .overflow_hidden()
+                        .gap(space::SM)
+                        .child(Icon::new(L::Info).size(icon::SM))
+                        .child(div().flex_1().min_w_0().truncate().child(title.clone())),
+                )),
             )
             .child(
                 v_flex()
@@ -2622,9 +2618,11 @@ mod tests {
 
     #[test]
     fn title_bar_content_leaves_room_for_window_controls() {
-        assert_eq!(title_bar_content_width(500.0), 370.0);
-        assert_eq!(title_bar_content_width(420.0), 290.0);
-        assert_eq!(title_bar_content_width(150.0), 80.0);
+        use gpui::px;
+        assert_eq!(title_bar_content_width(px(500.), px(16.)), px(370.));
+        assert_eq!(title_bar_content_width(px(420.), px(16.)), px(290.));
+        assert_eq!(title_bar_content_width(px(150.), px(16.)), px(80.));
+        assert_eq!(title_bar_content_width(px(500.), px(20.)), px(366.));
     }
 
     #[test]

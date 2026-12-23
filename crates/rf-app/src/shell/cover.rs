@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::UnboundedReceiver;
-use gpui_kit::*;
+use gpui::*;
 use rf_core::desktop::corners;
 use rf_core::desktop::cover::geometry::{TRIMMED_ROWS, cover_rect};
 use rf_core::desktop::cover::plan::{self, Debounce, Have, Op, Want};
@@ -1275,7 +1275,7 @@ mod tests {
 
     #[test]
     fn live_wallpaper_setting_defaults_off_and_controls_cover_transparency() {
-        use gpui_kit::WindowBackgroundAppearance;
+        use gpui::WindowBackgroundAppearance;
         let def = Settings::default();
         assert!(!def.desktop_live_wallpaper, "off by default so static desktops stay opaque");
         assert_eq!(super::cover_background(false), WindowBackgroundAppearance::Opaque);

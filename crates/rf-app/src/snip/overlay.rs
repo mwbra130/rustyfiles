@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::desktop::geom::Rect;
 use rf_win::snip::geom::{self, Pt};
 use rf_win::snip::model::{self, Outcome};

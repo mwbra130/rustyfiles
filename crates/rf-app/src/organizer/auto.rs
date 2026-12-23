@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui_kit::*;
+use gpui::*;
 use rf_core::organize::safety::norm;
 use rf_core::organize::store::RulesFile;
 use rf_core::organize::{Dest, ProtectedPaths, Rule};

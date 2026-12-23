@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::corners::Corner;
 
 use super::host::{self, MonId};

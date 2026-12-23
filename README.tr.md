@@ -575,7 +575,7 @@ yöneticisi olma yaklaşımı bizimkine yol gösterdi. Files topluluğuna teşek
 
 [GPUI](https://gpui.rs), [Zed](https://github.com/zed-industries/zed) editörünün arayüz çatısı, rustyfiles'ın Windows'ta her
 pikselini GPU üzerinde çizer ve bu kadar hızlı bir pencereyi mümkün kılar. Bunu inşa edip paylaştığı için Zed ekibine ve
-üzerine kurulduğumuz bileşenler için [Longbridge](https://github.com/longbridge/gpui-kit)'a (gpui-kit) teşekkürler.
+önceki sürümlerde kullandığımız bileşenler için [Longbridge](https://github.com/longbridge)'e teşekkürler.
 
 DirectLook, macOS Quick Look fikrini izler ve Windows'a ilk getiren [QuickLook](https://github.com/QL-Win/QuickLook) (Paddy
 Xu). rarchive, RAR biçimini Alexander Roshal'ın UnRAR kaynağından öğrendi.

@@ -667,8 +667,8 @@ rustyfiles مجاني وسيبقى مجانيًا. هؤلاء يدعمون عم�
 
 [GPUI](https://gpui.rs)، إطار الواجهة في محرر [Zed](https://github.com/zed-industries/zed)،
 يرسم كل بكسل من rustyfiles على Windows بوحدة الرسوميات، وهو ما يجعل نافذة بهذه السرعة ممكنة. شكرًا
-لفريق Zed على بنائه ومشاركته، ولـ [Longbridge](https://github.com/longbridge/gpui-kit)
-على gpui-kit، المكوّنات التي نبني عليها.
+لفريق Zed على بنائه ومشاركته، ولـ [Longbridge](https://github.com/longbridge)
+على المكوّنات التي استخدمناها في الإصدارات السابقة.
 
 يتبع DirectLook فكرة Quick Look في macOS، و[QuickLook](https://github.com/QL-Win/QuickLook)
 من Paddy Xu، الذي جلبها إلى Windows أولًا. وتعلّم rarchive صيغة RAR من مصدر UnRAR

@@ -5,7 +5,7 @@
 //! passed in so it is tested without waiting. [`hover`] is what a drop target calls from its drag-move listener: it feeds the machine,
 //! starts the one timer task of a rest, and lets the target's own `open` run when the delay is over.
 
-use gpui_kit::{App, DragMoveEvent, EntityId, ExternalPaths, Global, Hsla, Window};
+use gpui::{App, DragMoveEvent, EntityId, ExternalPaths, Global, Hsla, Window};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 

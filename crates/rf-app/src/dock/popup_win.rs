@@ -3,7 +3,7 @@
 //! right click, a pointer that has rested on an icon), never at the dock's start: a hidden window costs memory and a swap chain for
 //! nothing until someone asks for it.
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::layout::Rect;
 
 /// Makes a hidden pop-up window of `initial` logical px near `near` (device px; the real place is set by `show_at`). `on_close` is

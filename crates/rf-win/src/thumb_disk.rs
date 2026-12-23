@@ -410,9 +410,9 @@ pub fn clear_async(dir: Option<PathBuf>) {
 
 /// A request's place in the cache, or `None` when it is not for the cache (off, an icon, too big, something that is neither a
 /// file nor a folder, a path that cannot be asked about, a folder whose entries cannot all be read, a folder with more than
-/// `MAX_FOLDER_ENTRIES` entries). `kind` is 1 for a thumbnail that falls back to an icon, 2 for one that does not and 5 (3 until
-/// 2026-12-18, see `thumbs::make_or_read`) for a folder's own picture: the shell caches pictures of files only, so a folder of albums was drawn again on every visit,
-/// 43 ms a tile (issue 1342).
+/// `MAX_FOLDER_ENTRIES` entries). `kind` distinguishes thumbnails with and without an icon fallback, per-file icons and folder
+/// pictures (see `thumbs::make_or_read`). The shell caches pictures of files only, so a folder of albums was drawn again on
+/// every visit, 43 ms a tile (issue 1342).
 pub fn key_for(path: &Path, px: u32, fit: u32, kind: u8) -> Option<(Arc<Store>, Key)> {
     if px > MAX_PX || fit > MAX_PX {
         return None;

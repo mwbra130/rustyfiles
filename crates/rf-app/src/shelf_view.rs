@@ -6,11 +6,10 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::shelf::Shelf;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::fileops::Transfer;
 
 use crate::theme::{self, Palette};
@@ -75,7 +74,7 @@ impl ShelfView {
             .cursor_pointer()
             .when(primary, |d| d.bg(p.accent).text_color(p.accent_text))
             .when(!primary, |d| d.bg(p.hover).hover(|s| s.bg(p.pressed)))
-            .child(Icon::new(icon).size(px(12.)))
+            .child(Icon::new(icon).size(icon::XS))
             .child(label)
     }
 }
@@ -93,7 +92,7 @@ impl Render for ShelfView {
                 h_flex()
                     .gap_1p5()
                     .items_center()
-                    .child(Icon::new(L::Inbox).size(px(14.)).text_color(p.accent))
+                    .child(Icon::new(L::Inbox).size(icon::SM).text_color(p.accent))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(crate::t!("Raf")))
                     .when(!empty, |d| d.child(div().text_xs().text_color(p.text_tertiary).child(format!("{}", items.len())))),
             )
@@ -107,7 +106,7 @@ impl Render for ShelfView {
                     .rounded(theme::RADIUS_SM)
                     .cursor_pointer()
                     .hover(|s| s.bg(p.hover))
-                    .child(Icon::new(L::X).size(px(12.)))
+                    .child(Icon::new(L::X).size(icon::XS))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ShelfEvent::Close))),
             );
 
@@ -157,7 +156,7 @@ impl Render for ShelfView {
                         }))
                         .child(
                             Icon::new(if is_dir_guess { L::Folder } else { L::File })
-                                .size(px(16.))
+                                .size(icon::MD)
                                 .text_color(if is_dir_guess { p.accent } else { p.text_secondary }),
                         )
                         .child(
@@ -230,7 +229,7 @@ impl Render for ShelfView {
             .p_3()
             .rounded(theme::RADIUS)
             .border_1()
-            .border_color(gpui_kit::transparent_black())
+            .border_color(gpui::transparent_black())
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).border_color(drop_line))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 let added = this.add(paths.paths().to_vec(), cx);

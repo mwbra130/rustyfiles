@@ -64,7 +64,7 @@ pub fn name_of(dir: &Path) -> Option<String> {
 }
 
 /// "Takma ad ver…": asks for a name for `dir` (pre-filled with its current alias, if any).
-pub fn edit_dialog(dir: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+pub fn edit_dialog(dir: PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
     use crate::prompt::{Button, Kind};
     use crate::t;
     let current = name_of(&dir);

@@ -5,8 +5,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::{h_flex, v_flex};
 
 use crate::look::viewer::{Prepared, Probe, Viewer, looks_like_text};
 use crate::t;

@@ -93,6 +93,14 @@ pub fn band_hits(items: &[Placed], band: Rect) -> BTreeSet<ItemId> {
     items.iter().filter(|p| !p.hit.intersect(&band).is_empty()).map(|p| p.id.clone()).collect()
 }
 
+/// The expanded name can cover another icon. Otherwise the last tile painted wins the tie.
+pub fn item_at<'a>(items: &'a [Placed], pt: (i32, i32), front: Option<&ItemId>, exclude: &[ItemId]) -> Option<&'a ItemId> {
+    items.iter()
+        .filter(|p| p.hit.contains(pt.0, pt.1) && !exclude.contains(&p.id))
+        .max_by_key(|p| Some(&p.id) == front)
+        .map(|p| &p.id)
+}
+
 /// The rectangle between two canvas points, however they are ordered, at least one pixel in each direction.
 pub fn rect_of(a: (i32, i32), b: (i32, i32)) -> Rect {
     Rect::new(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0) + 1, a.1.max(b.1) + 1)
@@ -116,6 +124,11 @@ fn cell_of(items: &[Placed], id: &ItemId) -> Option<Cell> {
 }
 
 impl Selection {
+    /// Clearing the selection leaves the cursor in place for the next arrow key.
+    pub fn focused_selection(&self) -> Option<&ItemId> {
+        self.cursor.as_ref().filter(|id| self.is_selected(id))
+    }
+
     pub fn is_selected(&self, id: &ItemId) -> bool {
         self.selected.contains(id)
     }
@@ -256,6 +269,22 @@ impl Selection {
             }
         }
     }
+
+    /// The items a drag starting on `pressed` carries, in the order `items` shows them.
+    /// Any selected item not in `items` (such as one on another monitor) trails in id order.
+    /// The selection is a `BTreeSet<ItemId>`, whose string order puts `10` and `11` before `2`
+    /// instead of following the desktop's visual order (issue 5139).
+    pub fn drag_ids(&self, pressed: &ItemId, items: &[Placed]) -> Vec<ItemId> {
+        if !self.is_selected(pressed) {
+            return vec![pressed.clone()];
+        }
+        let mut out: Vec<ItemId> = items.iter().filter(|p| self.selected.contains(&p.id)).map(|p| p.id.clone()).collect();
+        if out.len() < self.selected.len() {
+            let shown: BTreeSet<&ItemId> = items.iter().map(|p| &p.id).collect();
+            out.extend(self.selected.iter().filter(|id| !shown.contains(id)).cloned());
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -282,6 +311,25 @@ mod tests {
     // r3  c      .      .      .
     fn sparse() -> Vec<Placed> {
         grid(&[("a", 0, 0), ("b", 0, 1), ("c", 0, 3), ("d", 1, 1), ("e", 2, 0), ("f", 2, 2), ("g", 3, 2)])
+    }
+
+    #[test]
+    fn only_the_selected_cursor_has_a_name_in_front_of_the_other_icons() {
+        let mut items = grid(&[("a", 0, 0), ("b", 0, 1)]);
+        items[0].hit.bottom = 120;
+        let pt = (20, 100);
+        let mut s = Selection::default();
+        s.only(&id("b"));
+        s.press(&id("a"), Mods { ctrl: true, shift: false }, &items);
+        assert_eq!(s.selected.len(), 2);
+        assert_eq!(s.focused_selection(), Some(&id("a")));
+        assert_eq!(item_at(&items, pt, s.focused_selection(), &[]), Some(&id("a")));
+        assert_eq!(item_at(&items, pt, s.focused_selection(), &[id("a")]), Some(&id("b")));
+        s.move_cursor(Dir::Down, true, &items);
+        assert_eq!(s.focused_selection(), Some(&id("b")));
+        s.clear();
+        assert_eq!(s.focused_selection(), None);
+        assert_eq!(item_at(&items, pt, None, &[]), Some(&id("b")));
     }
 
     #[test]
@@ -477,5 +525,33 @@ mod tests {
         s.renamed(&id("a"), &id("a2"));
         assert_eq!(names(&s.selected), ["a2"]);
         assert_eq!((s.cursor, s.anchor), (Some(id("a2")), Some(id("a2"))));
+    }
+
+    #[test]
+    fn numbered_items_drag_in_placed_order_and_rotate_from_grabbed() {
+        // (issue 5139) `BTreeSet<ItemId>` orders these as 1, 10, 11, 2, 3 instead of the view's 1, 2, 3, 10, 11.
+        let it = grid(&[("1.txt", 0, 0), ("2.txt", 0, 1), ("3.txt", 0, 2), ("10.txt", 0, 3), ("11.txt", 0, 4)]);
+        let mut s = Selection::default();
+        s.select_all(&it);
+        assert_eq!(names(&s.selected), ["1.txt", "10.txt", "11.txt", "2.txt", "3.txt"]);
+
+        let base = s.drag_ids(&id("1.txt"), &it);
+        assert_eq!(base, vec![id("1.txt"), id("2.txt"), id("3.txt"), id("10.txt"), id("11.txt")]);
+
+        // Grabbing the 3rd visible file keeps the discussion 4612 / PR #4740 rotation over the view order, not lexicographic order.
+        let rotated = crate::ops::from_grabbed(s.drag_ids(&id("3.txt"), &it), Some(&id("3.txt")));
+        assert_eq!(rotated, vec![id("3.txt"), id("10.txt"), id("11.txt"), id("1.txt"), id("2.txt")]);
+
+        // Dragging an unselected item carries only that item.
+        s.only(&id("2.txt"));
+        assert_eq!(s.drag_ids(&id("10.txt"), &it), vec![id("10.txt")]);
+
+        // A selected item not on this monitor (`items`) trails in id order.
+        s.select_all(&it);
+        s.selected.insert(id("99.txt"));
+        assert_eq!(
+            s.drag_ids(&id("1.txt"), &it),
+            vec![id("1.txt"), id("2.txt"), id("3.txt"), id("10.txt"), id("11.txt"), id("99.txt")]
+        );
     }
 }

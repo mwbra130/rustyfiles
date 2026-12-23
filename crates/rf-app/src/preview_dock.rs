@@ -152,7 +152,7 @@ impl Workspace {
         let h = pp::bottom_layout(area_w, self.preview_dock.area_h(viewport_h), self.preview_dock.height, stacked).pane_h?;
         // (not while a name is edited: see Workspace::render's side pane, issue 653)
         let renaming = self.active_tab().read(cx).renaming.is_some();
-        let target = self.active_tab().read(cx).preview_target();
+        let target = self.pane_target(cx);
         let pair = self.preview_pair(cx);
         self.preview_dock.told_wide = true;
         self.preview.update(cx, |pv, cx| {
@@ -171,7 +171,7 @@ impl Workspace {
                 .relative()
                 .border_t_1()
                 .border_color(p.divider)
-                .child(self.preview.clone())
+                .child(self.pane_content(p, cx))
                 .on_key_down(cx.listener(Self::preview_key))
                 .child(top_resize_handle("preview-resize-h", ResizePreviewBottom))
                 .into_any_element(),

@@ -9,13 +9,14 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui_kit::component::scroll::Scrollbar;
+use rf_ui::scrollbar::Scrollbar;
 use rf_core::format::Relative;
 use rf_win::dock::clock;
 use rf_win::dock::startrecent::{self, Pick, Source, When};
 use rf_win::toasts::{self, Ago};
 
 use super::*;
+use rf_ui::tokens::icon;
 use crate::dock::cc_model::Words;
 
 /// The account picture's size on the screen.
@@ -142,7 +143,7 @@ impl StartView {
 
     /// The search field at the top of the panel: a pill, 36 px high, with the keyboard in it. (While the island's glass has grown into
     /// the panel the field stands in the island's row instead and this room holds the header: `start_row.rs`.)
-    pub(super) fn render_search_field(&mut self, pal: Palette, frost: bool) -> impl IntoElement {
+    pub(super) fn render_search_field(&mut self, pal: Palette, frost: bool, cx: &App) -> impl IntoElement {
         let pill = h_flex()
             .h(px(page::SEARCH_H))
             .w_full()
@@ -156,8 +157,8 @@ impl StartView {
             .relative()
             // the New Year's frost (seasonal.rs)
             .children(frost.then(|| crate::seasonal::frost(page::SEARCH_RADIUS, pal.mix < 0.5)))
-            .child(Icon::new(L::Search).size(px(16.)).text_color(pal.text_secondary().hsla()))
-            .child(div().flex_1().min_w_0().text_size(px(14.)).child(crate::text_menu::input(&self.input).appearance(false)));
+            .child(Icon::new(L::Search).size(icon::MD).text_color(pal.text_secondary().hsla()))
+            .child(div().flex_1().min_w_0().text_size(px(14.)).child(crate::text_menu::input(&self.input).appearance(false).font_family(rf_ui::theme::system_font(cx))));
         div().flex_shrink_0().px(px(page::SIDE_PAD)).pt(px(page::TOP_PAD)).child(pill)
     }
 
@@ -182,9 +183,9 @@ impl StartView {
             .focus_visible(move |s| s.border_color(ring))
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
-            .when(back, |d| d.child(Icon::new(L::ChevronLeft).size(px(12.)).text_color(secondary)))
+            .when(back, |d| d.child(Icon::new(L::ChevronLeft).size(icon::XS).text_color(secondary)))
             .child(div().text_size(px(12.)).child(label))
-            .when(!back, |d| d.child(Icon::new(L::ChevronRight).size(px(12.)).text_color(secondary)))
+            .when(!back, |d| d.child(Icon::new(L::ChevronRight).size(icon::XS).text_color(secondary)))
             .on_click(cx.listener(move |this, _, window, cx| activate(this, window, cx)))
     }
 
@@ -518,7 +519,7 @@ impl StartView {
             .child(v_flex().relative().flex_1().min_h_0()
                 .child(list)
                 .when(cx.global::<crate::settings::Settings>().show_scrollbar, |d| {
-                    d.child(Scrollbar::vertical(&self.list_scroll).id("start-apps-scrollbar").mode(crate::folder_view::scrollbar_mode()))
+                    d.child(Scrollbar::list("start-apps-scrollbar", &self.list_scroll, crate::folder_view::scrollbar_mode()))
                 }))
             .child(div().h(px(12.)).flex_shrink_0())
     }

@@ -11,11 +11,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::filediff::{self, LineDiff, RowKind};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::look::config::LookSettings;
 use crate::look::viewer::{Prepared, Probe, Viewer, looks_like_text};
@@ -474,7 +473,7 @@ fn tool_button(id: &'static str, icon: L, tip: SharedString, enabled: bool, p: &
         .when(enabled, |d| d.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)))
         .when(!enabled, |d| d.opacity(0.4))
         .child(Icon::new(icon).size(px(15.)))
-        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+        .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
 }
 
 fn bar(p: &Palette) -> Div {
@@ -662,7 +661,7 @@ impl CompareView {
         let has = b.at.is_some();
         let top = bar(p)
             .child(div().flex_1().min_w_0().truncate().text_color(p.text_secondary).child(status))
-            .when(b.busy, |d| d.child(Icon::new(L::LoaderCircle).size(px(14.)).text_color(p.text_tertiary)))
+            .when(b.busy, |d| d.child(Icon::new(L::LoaderCircle).size(icon::SM).text_color(p.text_tertiary)))
             .when(b.last, |d| d.child(div().flex_shrink_0().text_xs().text_color(p.text_tertiary).child(t!("Başka fark yok"))))
             .child(tool_button("cmp-first", L::ChevronsUp, t!("İlk fark (↑)").into(), has, p).on_click(cx.listener(|v, _, _, cx| v.first_difference(cx))))
             .child(
@@ -729,7 +728,7 @@ impl Render for CompareView {
                 .justify_center()
                 .gap_2()
                 .bg(p.content_bg)
-                .child(Icon::new(L::LoaderCircle).size(px(20.)).text_color(p.text_secondary))
+                .child(Icon::new(L::LoaderCircle).size(icon::XL).text_color(p.text_secondary))
                 .child(div().text_sm().text_color(p.text_secondary).child(t!("Karşılaştırılıyor…")))
                 .into_any_element(),
             State::Failed(e) => div().size_full().p_4().bg(p.content_bg).text_color(p.danger).child(e.clone()).into_any_element(),

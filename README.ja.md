@@ -480,7 +480,7 @@ rustyfiles は他の人々の仕事の上に立ち、その途中で多くのア
 
 [Files](https://github.com/files-community/Files) は、Windows の現代的なファイルマネージャーがどのようなものになり得るかを示しました。その機能一覧は私たちのチェックリストであり、その設定と配置は私たちのものを形作り、Explorer を既定のファイルマネージャーとして置き換えるという方針は、私たちの方向を導きました。Files コミュニティに感謝します。
 
-[GPUI](https://gpui.rs)、[Zed](https://github.com/zed-industries/zed) エディターの UI フレームワークは、Windows 上で rustyfiles のすべてのピクセルを GPU で描き、このような速さのウィンドウを可能にしています。それを作って共有してくれた Zed チームに、そして私たちが基にしている部品である gpui-kit を作った [Longbridge](https://github.com/longbridge/gpui-kit) に感謝します。
+[GPUI](https://gpui.rs)、[Zed](https://github.com/zed-industries/zed) エディターの UI フレームワークは、Windows 上で rustyfiles のすべてのピクセルを GPU で描き、このような速さのウィンドウを可能にしています。それを作って共有してくれた Zed チームに、そして以前のバージョンで使用したコンポーネントを作ってくれた [Longbridge](https://github.com/longbridge) に感謝します。
 
 DirectLook は macOS の Quick Look の考え方に従い、Windows にそれをまず持ち込んだ Paddy Xu の [QuickLook](https://github.com/QL-Win/QuickLook) に従っています。rarchive は、Alexander Roshal による UnRAR のソースから RAR 形式を学びました。
 

@@ -1,14 +1,10 @@
-//! The owner of the one hook: installs it when a setting goes on, removes it when both are off, keeps the heartbeat, notices a hook
-//! that Windows dropped, and carries the layer's posts to the interface. Runs on the interface thread (the settings and the
-//! heartbeat) plus one small dispatcher thread; the hook callback itself is `layer.rs`.
-//!
-//! WHEN THE HOOK EXISTS. Only inside the shell host, only through this type, and only while `shell_win_key` or `shell_own_switcher`
-//! is on: [`KeyService::set_wanted`] installs it when the first one goes on and removes it when both are off; [`KeyService::stop`]
-//! (called at quit) and `Drop` remove it too. A process that is killed loses its hooks with it: Windows' own behaviour is back at once.
+//! The service installs, checks and removes the keyboard hook and runs the dispatcher.
+//! The Dock or the primary file manager starts it disarmed on a worker. The UI publishes
+//! the current switches and heartbeat through Shared. Other callers use KeyService::set_wanted.
 //!
 //! HOW A DROPPED HOOK IS NOTICED. Windows removes a low-level hook without a word when its callback is too slow; ours never waits, so
 //! the usual causes are a stall of the whole process (it was suspended, the machine slept, the process was starved) - or a bug. Four
-//! checks, all made by [`KeyService::heartbeat`] on the interface thread, none of which sends a key:
+//! checks, all made by [`KeyService::check_hook`], none of which sends a key:
 //! 1. THE THREAD ENDED: the feed says it is not running (the hook thread died, or the hook could not be installed in the first place).
 //! 2. A STALL: the heartbeat itself came more than [`STALL_MS`] after the previous one, so the process was away for a long moment and
 //!    the hook may have been dropped meanwhile.
@@ -65,6 +61,9 @@ pub type Deliver = Arc<dyn Fn(Posted) + Send + Sync>;
 pub trait KeyProbe: Send + Sync {
     /// Whether the key is down right now.
     fn down(&self, vk: u32) -> bool;
+    fn lock_on(&self, _vk: u16) -> bool {
+        false
+    }
     /// Whether the window in front belongs to a program the hook gets no keys from: one that runs elevated while this process does
     /// not, or whose token this process may not read. Its keys reach the keyboard's state and never the hook, so a held key there
     /// is no sign of a lost hook.
@@ -81,6 +80,10 @@ impl KeyProbe for SystemProbe {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         // SAFETY: a plain query of the keyboard state.
         (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+    }
+
+    fn lock_on(&self, vk: u16) -> bool {
+        crate::sysstatus::hyperwatch::lock_on(vk)
     }
 
     fn front_out_of_reach(&self) -> bool {
@@ -179,6 +182,7 @@ pub struct KeyService<F: KeyFeed> {
     combos: bool,
     /// Win+E alone is wanted (see `set_win_e`).
     win_e: bool,
+    emoji: bool,
     /// Win+1 .. Win+9 are wanted (see `set_digits`).
     digits: bool,
     /// Win+S and Win+Q are wanted (see `set_search`).
@@ -226,6 +230,7 @@ impl<F: KeyFeed> KeyService<F> {
             gave_up_at: None,
             combos: false,
             win_e: false,
+            emoji: false,
             digits: false,
             search: false,
             panels: (false, false),
@@ -267,10 +272,20 @@ impl<F: KeyFeed> KeyService<F> {
     /// removes everything when both are off. An error is a hook that could not be installed; the service keeps trying at its beats
     /// (within the limits above) as long as a setting is on.
     pub fn set_wanted(&mut self, win_key: bool, own_switcher: bool) -> anyhow::Result<()> {
-        if !win_key && !own_switcher && !self.win_e && !self.task_manager {
+        if !win_key && !own_switcher && !self.win_e && !self.emoji && !self.task_manager {
             self.stop_because("both settings are off");
             return Ok(());
         }
+        self.start_with(win_key, own_switcher)
+    }
+
+    /// Install on a worker with all shortcuts still disarmed. The UI publishes the
+    /// current permissions through Shared only after the hook reports back.
+    pub fn start_disarmed(&mut self) -> anyhow::Result<()> {
+        self.start_with(false, false)
+    }
+
+    fn start_with(&mut self, win_key: bool, own_switcher: bool) -> anyhow::Result<()> {
         if self.running.is_none() {
             self.gave_up = false;
             self.installs.clear();
@@ -284,13 +299,17 @@ impl<F: KeyFeed> KeyService<F> {
             shared.set_wanted(win_key, own_switcher);
             shared.set_combos(self.combos);
             shared.set_win_e(self.win_e);
+            shared.set_emoji(self.emoji);
             shared.set_digits(self.digits);
             shared.set_search(self.search);
             shared.set_panels(self.panels.0, self.panels.1);
             shared.set_task_manager(self.task_manager);
             shared.set_grave_left(self.grave_left);
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let dispatcher = spawn_dispatcher(shared.clone(), stop.clone(), self.deliver.clone());
+            let dispatcher = spawn_dispatcher(shared.clone(), stop.clone(), self.deliver.clone(), self.mask.clone());
+            if dispatcher.is_none() {
+                shared.delivery_failed();
+            }
             // (the first beat, so that the hook does not start out failing open for a quarter of a second)
             shared.beat(false);
             self.running = Some(Running { shared, dispatcher, stop });
@@ -366,6 +385,13 @@ impl<F: KeyFeed> KeyService<F> {
         }
     }
 
+    pub fn set_emoji(&mut self, on: bool) {
+        self.emoji = on;
+        if let Some(r) = &self.running {
+            r.shared.set_emoji(on);
+        }
+    }
+
     pub fn set_win_e(&mut self, on: bool) {
         self.win_e = on;
         if let Some(r) = &self.running {
@@ -376,11 +402,19 @@ impl<F: KeyFeed> KeyService<F> {
     /// The interface thread is alive: stamps the heartbeat, hands over whether a full-screen program is in front, and checks that the
     /// hook is still being called. Call it every [`HEARTBEAT_EVERY_MS`](super::shared::HEARTBEAT_EVERY_MS).
     pub fn heartbeat(&mut self, fullscreen: bool) -> Beat {
+        if let Some(r) = &self.running { r.shared.beat(fullscreen); }
+        self.check_hook()
+    }
+
+    /// The app stamps Shared on its UI thread and does the potentially blocking reinstall here on a worker.
+    pub fn check_hook(&mut self) -> Beat {
         let Some(shared) = self.running.as_ref().map(|r| r.shared.clone()) else { return Beat::Idle };
         let now = self.clock.now_ms();
         let stalled = self.last_beat.is_some_and(|l| now.saturating_sub(l) > STALL_MS);
         self.last_beat = Some(now);
-        shared.beat(fullscreen);
+        if self.running.as_ref().is_some_and(|r| r.dispatcher.as_ref().is_none_or(|d| d.is_finished())) {
+            shared.delivery_failed();
+        }
         let failures = shared.mask_failures();
         if failures > self.mask_failures_logged {
             self.mask_failures_logged = failures;
@@ -498,6 +532,8 @@ impl<F: KeyFeed> KeyService<F> {
         let (l, r) = (self.probe.down(VK_LWIN), self.probe.down(VK_RWIN));
         let (lalt, ralt) = (self.probe.down(VK_LMENU), self.probe.down(VK_RMENU));
         let mut layer = KeyLayer::new(shared.clone(), self.mask.clone(), l, r).with_alt_held(lalt, ralt).with_probe(self.probe.clone());
+        // Seed once on the message thread. The hook tracks subsequent toggles without layout calls.
+        layer.seed_locks(self.probe.lock_on(0x14), self.probe.lock_on(0x90));
         shared.set_chord_held(false);
         let _ = shared.take_reset();
         let _ = shared.take_forget_alt();
@@ -560,13 +596,13 @@ fn yn(b: bool) -> &'static str {
 }
 
 /// The thread that carries posts from the ring to the interface. Wakes when the hook posts; ends when told.
-fn spawn_dispatcher(shared: Arc<Shared>, stop: Arc<std::sync::atomic::AtomicBool>, deliver: Deliver) -> Option<JoinHandle<()>> {
+fn spawn_dispatcher(shared: Arc<Shared>, stop: Arc<std::sync::atomic::AtomicBool>, deliver: Deliver, mask: Arc<dyn MaskSender>) -> Option<JoinHandle<()>> {
     let for_waker = shared.clone();
     let handle = std::thread::Builder::new()
         .name("rf-keys-post".into())
         .spawn(move || {
             loop {
-                while let Some(p) = shared.pop() {
+                while let Some(p) = shared.dispatch(mask.as_ref()) {
                     deliver(p);
                 }
                 if shared.take_lost() {
@@ -650,6 +686,40 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         got.lock().clone()
+    }
+
+    #[test]
+    fn the_worker_installs_disarmed_and_history_can_become_ready_later() {
+        use crate::winkey::machine::{VK_LWIN, VK_V};
+        let mut r = rig();
+        r.svc.start_disarmed().unwrap();
+        let shared = r.svc.shared().unwrap();
+        assert!(!shared.emoji_on() && !shared.history_on() && !shared.win_on());
+        r.probe.set(VK_LWIN, true);
+        for ready in [false, true, false] {
+            shared.set_history(ready);
+            let feed = r.svc.feed_mut();
+            assert!(!feed.push_raw(VK_LWIN, 0, 0, true));
+            assert_eq!(feed.push_raw(VK_V, 0, 0, true), ready);
+            assert_eq!(feed.push_raw(VK_V, 0, 0, false), ready);
+            assert!(!feed.push_raw(VK_LWIN, 0, 0, false));
+        }
+        wait_for(&r.got, 1);
+        assert_eq!(r.mask.sent(), 1);
+    }
+
+    #[test]
+    fn emoji_can_keep_the_hook_without_taking_start() {
+        let mut r = rig();
+        r.svc.set_emoji(true);
+        r.svc.set_wanted(false, false).unwrap();
+        assert!(r.svc.installed());
+        let shared = r.svc.shared().unwrap();
+        assert!(shared.emoji_on() && !shared.win_on() && !shared.combos_on());
+        r.svc.set_emoji(false);
+        assert!(!shared.emoji_on());
+        r.svc.set_wanted(false, false).unwrap();
+        assert!(!r.svc.installed());
     }
 
     #[test]

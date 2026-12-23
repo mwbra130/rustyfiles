@@ -25,7 +25,7 @@ mod view;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::panel as geo;
 use rf_win::switcher::activate::{self, Outcome, Win32Ops};
 use rf_win::switcher::chord::{Effect, Scope};

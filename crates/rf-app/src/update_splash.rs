@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 
 pub const ARG: &str = "--update-splash";
 
@@ -113,7 +113,8 @@ fn installed_windows() -> Vec<u32> {
 /// Shows the window until the updated rustyfiles has one of its own.
 pub fn run() {
     let before = installed_windows();
-    gpui_kit::application().run(move |cx| {
+    // Only decoded frames and a progress bar. No icon source, controls or shortcuts.
+    gpui_platform::application().run(move |cx| {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(W), px(H)), cx))),
             titlebar: None,

@@ -1,6 +1,6 @@
 //! Settings > Appearance > "App icon": the user's icon on rustyfiles' own shortcuts (the work is `rf_win::app_icon`).
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::t;
 

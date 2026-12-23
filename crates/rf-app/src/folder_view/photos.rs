@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use gpui_kit::SharedString;
+use gpui::SharedString;
 
 /// One unit of the list's height, in px. It is also the gap between rows (and between pictures), so a row's pitch is whole units.
 pub(super) const UNIT: f32 = 4.;

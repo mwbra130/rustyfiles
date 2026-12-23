@@ -134,7 +134,7 @@ pub fn profile() -> String {
 /// [`PROGRAM_KEYS`]: crate::settings_transfer::PROGRAM_KEYS
 /// False when the text could not be read as settings at all so the caller can say so instead of leaving the old settings in
 /// place without a word (issue 2635).
-pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx: &mut gpui_kit::App) -> bool {
+pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx: &mut gpui::App) -> bool {
     let classes = rf_win::dialog_reg::CLASSES;
     // the file's Open / Save dialog choice, when it has one (issue 432); switching them on only when the programs were taken
     if let Some(want) = dialogs

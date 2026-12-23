@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{OnceLock, mpsc};
 
-use gpui_kit::*;
+use gpui::*;
 use serde::{Deserialize, Serialize};
 
 /// In memory a layout holds any sort key. On disk (`FolderLayoutFile`) the keys added later (tag,

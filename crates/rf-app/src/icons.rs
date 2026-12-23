@@ -2,16 +2,58 @@
 //! Native shell icons/thumbnails come later via rf-win; this is the instant, zero-I/O fallback.
 
 use crate::t;
-use gpui_kit::assets::IconName as L;
-#[cfg(not(target_os = "windows"))]
-use gpui_kit::component::Icon;
-use gpui_kit::{AnyElement, IntoElement, ParentElement, Pixels, Styled, div};
+use crate::image_cache::ImageCache;
+use crate::settings::{PlaceholderIconsPref, Settings};
+use gpui::{AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement, Pixels, Styled, div, img};
 use rf_core::Entry;
+use rf_ui::{Icon, IconName as L, LoadingIcon, tokens::icon};
+use std::path::Path;
+
+pub fn loading_icon(side: Pixels, dark: bool, fallback: Option<Category>) -> AnyElement {
+    LoadingIcon::new(side, fallback.map(|cat| (icon_for(cat), crate::theme::kind_color(cat, dark)))).into_any_element()
+}
+
+/// Read the choices once for the visible rows of a list or column.
+pub struct RowIcons {
+    previews: bool,
+    windows: PlaceholderIconsPref,
+    dark: bool,
+}
+
+impl RowIcons {
+    pub fn new(settings: &Settings, dark: bool) -> Self {
+        Self { previews: settings.show_thumbnails, windows: settings.windows_placeholder_icons, dark }
+    }
+
+    fn fallback(&self, is_dir: bool, classify: impl FnOnce() -> Category) -> Option<Category> {
+        (!self.windows.applies(is_dir)).then(classify)
+    }
+
+    pub fn render(&self, images: &Entity<ImageCache>, dir: Option<&Path>, e: &Entry, animated_row: Option<usize>, cx: &mut App) -> AnyElement {
+        let Some(dir) = dir else {
+            return loading_icon(icon::MD, self.dark, self.fallback(e.is_dir(), || category(e)));
+        };
+        images.update(cx, |cache, cx| {
+            // Classifying a .ts file can start a video probe. Only a visible fallback needs it.
+            let Some(im) = cache.row_picture(dir, e, self.previews, cx) else {
+                let fallback = self.fallback(e.is_dir(), || cache.entry_category(dir, e, cx));
+                return loading_icon(icon::MD, self.dark, fallback);
+            };
+            // An animated pack icon keeps its frame under the Details row's id.
+            let id = animated_row.filter(|_| im.frame_count() > 1);
+            let picture = img(im).size(icon::MD).flex_shrink_0();
+            match id {
+                Some(row) => picture.id(("anim-row-icon", row)).into_any_element(),
+                None => picture.into_any_element(),
+            }
+        })
+    }
+}
 
 pub fn windows_home_icon(size: Pixels) -> AnyElement {
     #[cfg(target_os = "windows")]
     {
-        windows_theme_glyph('\u{E80F}', size)
+        windows_theme_glyph("\u{E80F}", size)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -33,7 +75,7 @@ pub fn windows_theme_font_family() -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-pub fn windows_theme_glyph(glyph: char, size: Pixels) -> AnyElement {
+pub fn windows_theme_glyph(glyph: &'static str, size: Pixels) -> AnyElement {
     div()
         .size(size)
         .flex()
@@ -41,44 +83,41 @@ pub fn windows_theme_glyph(glyph: char, size: Pixels) -> AnyElement {
         .justify_center()
         .font_family(windows_theme_font_family())
         .text_size(size)
-        .child(glyph.to_string())
+        .child(glyph)
         .into_any_element()
 }
 
-pub fn windows_theme_icon_glyph(icon: L) -> Option<char> {
-    let path = icon.path();
-    let name = path.strip_prefix("icons/")?.strip_suffix(".svg")?;
-    let glyph = match name {
-        "arrow-left" => 0xE72B,
-        "arrow-right" => 0xE72A,
-        "arrow-down-up" | "arrow-up-down" => 0xE8CB,
-        "chevron-down" => 0xE70D,
-        "circle-plus" | "plus" => 0xE710,
-        "clipboard-copy" => 0xE8C8,
-        "clipboard-paste" => 0xE77F,
-        "copy" => 0xE8C8,
-        "ellipsis" => 0xE712,
-        "eye" => 0xE890,
+// Pass the static UTF-8 directly to GPUI. No string allocation for each toolbar button.
+pub fn windows_theme_icon_glyph(icon: L) -> Option<&'static str> {
+    Some(match icon {
+        L::ArrowLeft => "\u{E72B}",
+        L::ArrowRight => "\u{E72A}",
+        L::ArrowDownUp | L::ArrowUpDown => "\u{E8CB}",
+        L::ChevronDown => "\u{E70D}",
+        L::CirclePlus | L::Plus => "\u{E710}",
+        L::ClipboardCopy | L::Copy => "\u{E8C8}",
+        L::ClipboardPaste => "\u{E77F}",
+        L::Ellipsis => "\u{E712}",
+        L::Eye => "\u{E890}",
         // (Hide: the struck-out eye in the same set as the open one, issue 443)
-        "eye-off" => 0xED1A,
-        "folder-input" | "folder-plus" | "folder-plus-2" => 0xE8F4,
-        "house" => 0xE80F,
-        "layout-grid" => 0xECA5,
-        "list-filter" | "filter" => 0xE71C,
+        L::EyeOff => "\u{ED1A}",
+        L::FolderInput | L::FolderPlus => "\u{E8F4}",
+        L::House => "\u{E80F}",
+        L::LayoutGrid => "\u{ECA5}",
+        L::ListFilter => "\u{E71C}",
         // (the preview pane: a box with a pane on its right, not the eye of "View", issue 400)
-        "panel-right" => 0xEA4C,
-        "scissors" | "cut" => 0xE8C6,
-        "share-2" => 0xE72D,
-        "text-cursor-input" => 0xE8AC,
-        "trash" | "trash-2" => 0xE74D,
-        "wrench" => 0xE946,
-        "rotate-cw" => 0xE72C,
-        "rotate-ccw" => 0xE80D,
-        "undo" | "undo-2" => 0xE7A7,
-        "redo" | "redo-2" => 0xE7A6,
+        L::PanelRight => "\u{EA4C}",
+        L::Scissors => "\u{E8C6}",
+        L::Share2 => "\u{E72D}",
+        L::TextCursorInput => "\u{E8AC}",
+        L::Trash => "\u{E74D}",
+        L::Wrench => "\u{E946}",
+        L::RotateCw => "\u{E72C}",
+        L::RotateCcw => "\u{E80D}",
+        L::Undo2 => "\u{E7A7}",
+        L::Redo2 => "\u{E7A6}",
         _ => return None,
-    };
-    char::from_u32(glyph)
+    })
 }
 
 #[cfg(test)]
@@ -87,23 +126,37 @@ mod windows_theme_tests {
 
     #[test]
     fn standard_actions_use_windows_glyphs_when_available() {
-        use gpui_kit::assets::IconName as L;
+        use rf_ui::IconName as L;
 
         for (icon, glyph) in [
-            (L::ArrowLeft, '\u{E72B}'),
-            (L::ArrowRight, '\u{E72A}'),
-            (L::ClipboardCopy, '\u{E8C8}'),
-            (L::ClipboardPaste, '\u{E77F}'),
-            (L::Copy, '\u{E8C8}'),
-            (L::Eye, '\u{E890}'),
-            (L::EyeOff, '\u{ED1A}'),
-            (L::PanelRight, '\u{EA4C}'),
-            (L::House, '\u{E80F}'),
-            (L::Scissors, '\u{E8C6}'),
-            (L::Share2, '\u{E72D}'),
-            (L::TextCursorInput, '\u{E8AC}'),
-            (L::Trash, '\u{E74D}'),
-            (L::Wrench, '\u{E946}'),
+            (L::ArrowLeft, "\u{E72B}"),
+            (L::ArrowRight, "\u{E72A}"),
+            (L::ArrowDownUp, "\u{E8CB}"),
+            (L::ArrowUpDown, "\u{E8CB}"),
+            (L::ChevronDown, "\u{E70D}"),
+            (L::CirclePlus, "\u{E710}"),
+            (L::Plus, "\u{E710}"),
+            (L::ClipboardCopy, "\u{E8C8}"),
+            (L::ClipboardPaste, "\u{E77F}"),
+            (L::Copy, "\u{E8C8}"),
+            (L::Ellipsis, "\u{E712}"),
+            (L::Eye, "\u{E890}"),
+            (L::EyeOff, "\u{ED1A}"),
+            (L::FolderInput, "\u{E8F4}"),
+            (L::FolderPlus, "\u{E8F4}"),
+            (L::LayoutGrid, "\u{ECA5}"),
+            (L::ListFilter, "\u{E71C}"),
+            (L::PanelRight, "\u{EA4C}"),
+            (L::House, "\u{E80F}"),
+            (L::Scissors, "\u{E8C6}"),
+            (L::Share2, "\u{E72D}"),
+            (L::TextCursorInput, "\u{E8AC}"),
+            (L::Trash, "\u{E74D}"),
+            (L::Wrench, "\u{E946}"),
+            (L::RotateCw, "\u{E72C}"),
+            (L::RotateCcw, "\u{E80D}"),
+            (L::Undo2, "\u{E7A7}"),
+            (L::Redo2, "\u{E7A6}"),
         ] {
             assert_eq!(windows_theme_icon_glyph(icon), Some(glyph), "{}", icon.path());
         }
@@ -111,7 +164,7 @@ mod windows_theme_tests {
 
     #[test]
     fn other_icons_keep_the_program_default() {
-        use gpui_kit::assets::IconName as L;
+        use rf_ui::IconName as L;
 
         for icon in [
             L::Archive,
@@ -304,6 +357,22 @@ pub fn type_label_of(dir: bool, ext: &str) -> String {
 #[cfg(test)]
 mod category_tests {
     use super::{Category, category_for_ext};
+
+    #[test]
+    fn only_rows_showing_a_symbol_need_a_category() {
+        use super::{PlaceholderIconsPref as P, RowIcons};
+
+        for (windows, folder, file) in [
+            (P::Off, Some(Category::Folder), Some(Category::Video)),
+            (P::Folders, None, Some(Category::Video)),
+            (P::Files, Some(Category::Folder), None),
+            (P::All, None, None),
+        ] {
+            let rows = RowIcons { previews: true, windows, dark: false };
+            assert_eq!(rows.fallback(true, || folder.expect("unexpected folder lookup")), folder);
+            assert_eq!(rows.fallback(false, || file.expect("unexpected file probe")), file);
+        }
+    }
 
     #[test]
     fn ts_is_code_by_extension() {

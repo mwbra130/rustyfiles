@@ -39,10 +39,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::Icon;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::layout::{Rect, px as device_px};
 use rf_win::dock::panel::{self as geo, CloseCause};
 use rf_win::dock::tray_order::{self, Arrangement, Dest, Loaded, StableId, TrayOrder};
@@ -606,7 +605,7 @@ pub fn report_rects(cx: &App) {
 // ---------------------------------------------------------------- drawing
 
 fn accent(cx: &App) -> Hsla {
-    gpui_kit::rgb(cx.try_global::<Env>().map_or(0x0078D4, |e| e.accent)).into()
+    gpui::rgb(cx.try_global::<Env>().map_or(0x0078D4, |e| e.accent)).into()
 }
 
 fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
@@ -622,7 +621,7 @@ fn picture_of(st: &TrayState, i: usize, size: f32, scale: f32, pal: Palette, sha
         // (at its own pixels when they are close to the place: sharp, not scaled to a blur; `ts::picture_size`)
         let own = img.size(0).width.0.max(0) as u32;
         let side = px(ts::picture_size(size, own, scale));
-        let picture = gpui_kit::img(img.clone()).size(side);
+        let picture = gpui::img(img.clone()).size(side);
         return match under.clone().zip(shadow) {
             Some((s, o)) => div().relative().size(side).child(super::icon_shadow::layer(s, o)).child(picture).into_any_element(),
             None => picture.into_any_element(),

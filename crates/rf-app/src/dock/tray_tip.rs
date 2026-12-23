@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::island;
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;

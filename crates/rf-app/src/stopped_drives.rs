@@ -3,7 +3,7 @@
 //!
 //! In memory only: after a restart the drive is simply disabled in Windows' device manager and the user can enable it there.
 
-use gpui_kit::{App, AppContext, BorrowAppContext, Global};
+use gpui::{App, AppContext, BorrowAppContext, Global};
 
 /// A USB drive that was force-stopped: its letter and label for the sidebar row, and the USB parent's device instance id that
 /// [`crate::admin_helper::usb_resume`] needs to enable it again.

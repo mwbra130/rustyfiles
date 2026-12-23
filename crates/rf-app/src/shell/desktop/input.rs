@@ -13,13 +13,13 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::desktop::items::{ItemId, Origin};
 
 use super::drop::{self, Accepts, DropAction, Effect, Over, Where, Why};
 use super::menupoint::Via;
 use super::policy::Refusal;
-use super::select::{Dir, Mods, rect_of};
+use super::select::{Dir, Mods, item_at, rect_of};
 use super::view::{Band, BandFade, DesktopView, Drag, Press};
 use super::{ExtendEnd, ExtendHome, ExtendLeft, ExtendRight, IconsLarge, IconsMedium, IconsSmall};
 use crate::actions::*;
@@ -417,7 +417,7 @@ impl DesktopView {
     fn begin_drag(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.slow_click = None;
         let Some(press) = self.press.take() else { return };
-        let ids: Vec<ItemId> = if self.sel.is_selected(&press.id) { self.sel.selected.iter().cloned().collect() } else { vec![press.id.clone()] };
+        let ids = self.sel.drag_ids(&press.id, &self.placed);
         if ids.is_empty() {
             return;
         }
@@ -492,10 +492,9 @@ impl DesktopView {
 
     /// The item under a canvas point, topmost first (not one of `exclude`).
     pub(super) fn over_at(&self, pt: (i32, i32), exclude: &[ItemId]) -> Option<Over> {
-        self.placed.iter().rev().find(|p| p.hit.contains(pt.0, pt.1) && !exclude.contains(&p.id)).and_then(|p| {
-            let it = self.item(&p.id)?;
-            Some(Over { id: p.id.clone(), accepts: self.accepts_of_item(it) })
-        })
+        let id = item_at(&self.placed, pt, self.expanded.as_ref(), exclude)?;
+        let it = self.item(id)?;
+        Some(Over { id: id.clone(), accepts: self.accepts_of_item(it) })
     }
 
     /// Whether these icons can only be moved on the layout, never handed to another program: a system icon has no file, and nothing is

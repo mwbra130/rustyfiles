@@ -29,7 +29,7 @@
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
-use gpui_kit::*;
+use gpui::*;
 use rf_win::trayhost::{Counts, StallEvent, StallWatch, TrayHost, TrayHostConfig, TrayView};
 use rf_win::tray_wire::rect::RectPacking;
 

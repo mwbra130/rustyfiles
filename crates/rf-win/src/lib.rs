@@ -12,6 +12,7 @@ pub mod package;
 pub mod autoplay;
 pub mod datefmt;
 pub mod folder_procs;
+pub mod helper;
 pub mod share;
 pub mod apps_direct;
 pub mod bench;

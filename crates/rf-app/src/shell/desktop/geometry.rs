@@ -75,6 +75,12 @@ impl Mapping {
         canvas_px * self.unit()
     }
 
+    /// The grid already counts physical pixels. Only a preview can shrink the picture. Round once so the
+    /// worker and the snapped image bounds agree even when a logical pixel is a fraction of the icon.
+    pub fn picture_px(&self, icon: u32) -> u32 {
+        (icon as f32 * self.shown).round().max(1.0) as u32
+    }
+
     /// (left, top, width, height) in logical pixels of a canvas rectangle.
     pub fn rect(&self, r: Rect) -> (f32, f32, f32, f32) {
         let (x, y) = self.to_window(r.left, r.top);
@@ -101,6 +107,20 @@ mod tests {
     use super::*;
 
     const FHD: Size = Size::new(1920, 1080);
+
+    #[test]
+    fn pictures_use_the_screen_pixels_of_the_tile() {
+        use rf_core::desktop::grid::{IconSize, metrics};
+        for (pct, expected) in [(100, [32, 48, 96]), (125, [40, 60, 120]), (150, [48, 72, 144])] {
+            let m = Mapping::full(FHD, pct as f32 / 100.0);
+            for (size, px) in IconSize::ALL.into_iter().zip(expected) {
+                assert_eq!(m.picture_px(metrics(size, pct).icon_px), px);
+            }
+        }
+        let preview = Mapping::new(FHD, (1000.0, 600.0), 1.5);
+        assert_eq!(preview.picture_px(72), 56); // 56.25 physical pixels
+        assert_eq!(Mapping::new(FHD, (1.0, 1.0), 1.0).picture_px(32), 1);
+    }
 
     #[test]
     fn a_window_as_large_as_the_canvas_shows_it_whole_at_100_percent() {

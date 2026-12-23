@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use gpui_kit::*;
+use gpui::*;
 
 pub use rf_settings::*;
 #[cfg(target_os = "linux")]
@@ -186,68 +186,100 @@ pub fn start_renderer_mode(dock: bool) -> gpui_platform_windows::hybrid::Rendere
     renderer_mode(pref, dock)
 }
 
-/// Windows switched between light and dark. With the system's theme the toolkit's widgets (the tooltips' card, menus, inputs) must
-/// follow as our palette does: their colours were set once, by [`apply_component_theme`] at start, and a hover tooltip kept the
+/// Windows switched between light and dark. With the system's theme the tooltips, menus and inputs must
+/// follow as our palette does: their colours were set once, by [`apply_window_theme`] at start, and a hover tooltip kept the
 /// old background under the new text (issue 954).
 pub fn follow_system_appearance(cx: &mut App) {
     if matches!(cx.global::<Settings>().theme, ThemePref::System) {
-        apply_component_theme(cx);
+        apply_window_theme(cx);
     }
 }
 
-/// Keeps gpui-component widgets (inputs, menus) in the same light/dark mode as our palette.
-pub fn apply_component_theme(cx: &mut App) {
-    use gpui_kit::component::theme::{Theme, ThemeMode};
-    match cx.global::<Settings>().theme {
-        ThemePref::Light => Theme::change(ThemeMode::Light, None, cx),
-        ThemePref::Dark | ThemePref::Black => Theme::change(ThemeMode::Dark, None, cx),
-        ThemePref::System => Theme::sync_system_appearance(None, cx),
-    }
-    // The component root paints the theme background under every window; keep it clear so
-    // the Mica backdrop shows through (our own surfaces bring their own fills).
-    Theme::update(cx, |t| t.background = gpui_kit::transparent_black());
-    // Selected text in the inputs (the address bar, rename, search) in the accent: the toolkit's own light selection was all but
-    // invisible on our light surfaces (issue 726).
-    Theme::update(cx, |t| {
-        let dark = t.mode.is_dark();
-        let p = if dark { crate::theme::Palette::dark() } else { crate::theme::Palette::light() };
-        t.selection = p.accent.opacity(if dark { 0.45 } else { 0.32 });
-        // Match Windows 11's close button (#C42B1C hover, white X): gpui-component's dark default is pastel red-400 / red-600.
-        t.danger = gpui_kit::rgb(0xC42B1C).into();
-        t.danger_active = gpui_kit::rgb(0xB3271A).into();
-        t.danger_foreground = gpui_kit::white();
-    });
-    // Tooltips take the menus' grey: the toolkit's dark popover is near-black. The Black theme keeps black.
-    let black = cx.global::<Settings>().theme == ThemePref::Black;
-    Theme::update(cx, |t| {
-        let p = match (black, t.mode.is_dark()) {
-            (true, _) => crate::theme::Palette::black(),
-            (false, true) => crate::theme::Palette::dark(),
-            (false, false) => crate::theme::Palette::light(),
+/// GPUI animations also run in windows that never open a tab, including DirectLook.
+#[cfg(windows)]
+pub(crate) fn follow_system_motion(cx: &mut App) {
+    cx.set_reduce_motion(!rf_win::sysparams::client_area_animation());
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn follow_system_motion(cx: &mut App) {
+    use ashpd::desktop::settings::{ReducedMotion, Settings as Portal};
+    use futures::StreamExt as _;
+
+    // The desktop may have no portal. Never hold the first window up for its reply.
+    cx.spawn(async move |cx| {
+        let Ok(portal) = Portal::new().await else { return };
+        let changes = portal.receive_reduced_motion_changed().await;
+        let mut last = false;
+        let mut apply = |value| {
+            let _ = cx.try_update(|cx| {
+                // Leave an explicit change by the application in place.
+                if cx.reduce_motion() == last {
+                    last = value == ReducedMotion::ReducedMotion;
+                    cx.set_reduce_motion(last);
+                }
+            });
         };
-        t.popover = p.card_bg;
-        t.tokens.popover = p.card_bg.into();
-        t.popover_foreground = p.text;
-    });
+        if let Ok(value) = portal.reduced_motion().await {
+            apply(value);
+        }
+        if let Ok(mut changes) = changes {
+            while let Some(value) = changes.next().await {
+                apply(value);
+            }
+        }
+    }).detach();
+}
+
+pub(crate) fn popup_material(choice: MenuMaterial) -> rf_ui::look::Material {
+    use rf_ui::look::Material;
+    match choice {
+        MenuMaterial::Automatic => Material::Automatic,
+        MenuMaterial::Solid => Material::Solid,
+        MenuMaterial::Mica => Material::Mica,
+        MenuMaterial::MicaAlt => Material::MicaAlt,
+        MenuMaterial::Acrylic => Material::Acrylic,
+        MenuMaterial::Glass => Material::Glass,
+    }
+}
+
+/// Resolve the same palette as the windows, including the theme folder's accent.
+pub fn apply_window_theme(cx: &mut App) {
+    let family = refresh_interface_font(cx);
+    #[cfg(windows)]
+    if let Some(panel) = crate::dock::panel_theme(cx) {
+        return panel.install(family, cx);
+    }
+    let mut p = crate::theme::Palette::for_appearance(cx.global::<Settings>().theme, || cx.window_appearance());
+    crate::themes::apply(&mut p);
+    p.install(family, cx);
+}
+
+/// The dock can change the component theme for its own panels. Keep the desktop's copy of the interface font independent of it.
+pub(crate) struct InterfaceFont(pub SharedString);
+impl Global for InterfaceFont {}
+
+/// The interface font as Settings choose it (a theme's own, the chosen family, Explorer's Segoe UI or the system's), kept as the
+/// desktop's own copy too.
+pub(crate) fn refresh_interface_font(cx: &mut App) -> SharedString {
     // A theme overrides the chosen family only while it is active and the family is available.
-    let explorer_font = {
-        let s = cx.global::<Settings>();
-        s.windows_file_explorer_theme && s.explorer_metrics
-    };
     crate::themes::prepare_font(cx);
-    if let Some(f) = crate::themes::font().or_else(|| cx.global::<Settings>().font.clone()) {
+    let s = cx.global::<Settings>();
+    let explorer_font = s.windows_file_explorer_theme && s.explorer_metrics;
+    let chosen = crate::themes::font().or_else(|| s.font.clone());
+    let family: SharedString = if let Some(f) = chosen {
         // the built-in Inal Sans is loaded only when it is the chosen font
         crate::ui_font::prepare(&f, cx);
-        Theme::update(cx, |t| t.font_family = f.into());
+        f.into()
     } else if explorer_font {
         // with Explorer's measures, its typeface too: the classic File Explorer writes in Segoe UI, not in Windows 11's Segoe UI
         // Variable (other shapes, side by side)
-        Theme::update(cx, |t| t.font_family = "Segoe UI".into());
-    } else if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
-        Theme::update(cx, |t| t.font_family = "Segoe UI Variable Text".into());
+        "Segoe UI".into()
     } else {
-        Theme::update(cx, |t| t.font_family = ".SystemUIFont".into());
-    }
+        rf_ui::theme::system_font(cx)
+    };
+    cx.set_global(InterfaceFont(family.clone()));
+    family
 }
 
 /// Rasterize the common pack icons before the next paint. A new pack (or a new light/dark variant)
@@ -267,14 +299,25 @@ pub fn prewarm_icon_pack(cx: &mut App) {
     .detach();
 }
 
+/// DirectLook is a separate process and may already be showing a preview.
+pub(crate) fn window_theme_changed(old: &Settings, new: &Settings) -> bool {
+    old.theme != new.theme || old.theme_folder != new.theme_folder || old.accent_color != new.accent_color
+        || old.menu_material != new.menu_material || old.font != new.font || old.text_percent != new.text_percent
+        || old.windows_file_explorer_theme != new.windows_file_explorer_theme || old.explorer_metrics != new.explorer_metrics
+}
+
 /// Mutates the global settings, applies side effects, saves in the background and refreshes windows.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let old = cx.global::<Settings>().clone();
-    let explorer_theme_before = old.windows_file_explorer_theme;
     cx.update_global::<Settings, _>(|s, _| f(s));
+    #[cfg(windows)]
+    if old.hyperdrive_enabled && !cx.global::<Settings>().hyperdrive_enabled
+        && crate::hyperdrive::mount::defer(crate::hyperdrive::mount::End::Disable, cx) {
+        cx.update_global::<Settings, _>(|s, _| s.hyperdrive_enabled = true);
+    }
     let s = cx.global::<Settings>().clone();
-    // (DirectLook reads both from the file: the explorer theme, and background/tray settings for whether it shows its own tray icon)
-    let directlook_reload = s.windows_file_explorer_theme != explorer_theme_before
+    let window_changed = window_theme_changed(&old, &s);
+    let directlook_reload = window_changed
         || s.run_in_background != old.run_in_background
         || s.hide_tray_icon != old.hide_tray_icon;
     // the dialog DLL reads its per-app list from a file of its own (issue 371)
@@ -284,8 +327,14 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     if s.state_api != old.state_api {
         crate::state_api::apply(s.state_api, cx);
     }
+    #[cfg(windows)]
+    if s.hyperdrive_enabled != old.hyperdrive_enabled && !crate::background::side_process() && !crate::background::one_shot() {
+        crate::hyperdrive::apply(s.hyperdrive_enabled, cx);
+    }
     s.apply_side_effects();
-    apply_component_theme(cx);
+    if window_changed {
+        apply_window_theme(cx);
+    }
     let icon_pack_changed = s.icon_theme != old.icon_theme || s.icon_theme_pack != old.icon_theme_pack || s.theme_folder != old.theme_folder;
     let theme_changed = s.theme != old.theme;
     std::thread::spawn(move || {
@@ -320,6 +369,7 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     cx.global::<Settings>().apply_side_effects();
     let look_changed = old.theme != cx.global::<Settings>().theme;
     if look_changed {
+        apply_window_theme(cx);
         crate::icon_theme::clear_caches();
         crate::image_cache::clear_for_pack_change(cx);
         prewarm_icon_pack(cx);
@@ -351,6 +401,19 @@ pub fn starts_rename_after_create(s: &Settings) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn theme_updates_include_fonts_and_accents_but_skip_unrelated_switches() {
+        let old = Settings::default();
+        let mut new = old.clone();
+        new.rename_new_item = !new.rename_new_item;
+        assert!(!super::window_theme_changed(&old, &new));
+        new.font = Some("Inal Sans".into());
+        assert!(super::window_theme_changed(&old, &new));
+        new.font = None;
+        new.accent_color = "#348CAB".into();
+        assert!(super::window_theme_changed(&old, &new));
+    }
+
     /// Discussion 2907: renaming a new item right away is on by default (matching Explorer), stays on in a file that never
     /// named it, and survives a save and load once turned off.
     #[test]
@@ -476,6 +539,15 @@ mod tests {
     }
 
     /// The clipboard panel (Win+V) is a new setting: off unless asked for, and it survives a save and a load either way.
+    #[test]
+    fn emoji_panel_is_independent_and_off_for_old_settings() {
+        assert!(!Settings::default().emoji_panel);
+        assert!(!Settings::parse_lenient("").unwrap().emoji_panel);
+        let s = Settings { emoji_panel: true, ..Default::default() };
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(back.emoji_panel && !back.shell_clip_panel);
+    }
+
     #[test]
     fn shell_clip_panel_is_off_by_default() {
         assert!(!Settings::default().shell_clip_panel);
@@ -905,19 +977,19 @@ mod lenient_tests {
     #[test]
     fn popup_material_automatic_preserves_host_and_explorer_appearance() {
         use super::MenuMaterial::{Automatic, Glass, Mica, Solid};
-        use super::WindowBackgroundAppearance::{Blurred, MicaBackdrop, Opaque, Transparent};
-
-        assert_eq!(Automatic.resolve(false, false, true, true), (false, Blurred));
-        assert_eq!(Automatic.resolve(true, false, true, true), (true, Transparent));
-        assert_eq!(Automatic.resolve(true, true, true, true), (false, Opaque));
-        assert_eq!(Automatic.resolve(false, true, false, true), (false, Opaque));
-        assert_eq!(Automatic.resolve(false, false, false, true), (false, Blurred));
-        assert_eq!(Mica.resolve(true, true, true, true), (false, MicaBackdrop));
-        assert_eq!(Mica.resolve(true, true, false, true), (false, Opaque));
-        assert_eq!(Solid.resolve(true, false, true, true), (false, Opaque));
-        assert_eq!(Glass.resolve(false, true, true, true), (true, Transparent));
-        assert_eq!(Glass.resolve(false, true, false, true), (true, Transparent));
-        assert_eq!(Glass.resolve(true, false, false, false), (false, Opaque));
+        use rf_ui::look::Popup;
+        let resolve = |choice, owner, explorer, materials, glass| super::popup_material(choice).resolve(owner, explorer, materials, glass);
+        assert_eq!(resolve(Automatic, false, false, true, true), Popup::Acrylic);
+        assert_eq!(resolve(Automatic, true, false, true, true), Popup::Glass);
+        assert_eq!(resolve(Automatic, true, true, true, true), Popup::Card);
+        assert_eq!(resolve(Automatic, false, true, false, true), Popup::Card);
+        assert_eq!(resolve(Automatic, false, false, false, true), Popup::Plain);
+        assert_eq!(resolve(Mica, true, true, true, true), Popup::Mica);
+        assert_eq!(resolve(Mica, true, true, false, true), Popup::Card);
+        assert_eq!(resolve(Solid, true, false, true, true), Popup::Card);
+        assert_eq!(resolve(Glass, false, true, true, true), Popup::Glass);
+        assert_eq!(resolve(Glass, false, true, false, true), Popup::Glass);
+        assert_eq!(resolve(Glass, true, false, false, false), Popup::Card);
     }
 
     #[test]

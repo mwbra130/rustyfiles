@@ -33,8 +33,8 @@ pub(crate) fn switch(s: &mut Settings, name: String, next: Option<Appearance>) {
     s.theme_folder = name;
 }
 
-pub(crate) fn select(name: String, cx: &mut gpui_kit::App) {
-    use gpui_kit::*;
+pub(crate) fn select(name: String, cx: &mut gpui::App) {
+    use gpui::*;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let request = LAST.fetch_add(1, Relaxed) + 1;

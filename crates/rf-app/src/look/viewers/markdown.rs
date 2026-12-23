@@ -1,8 +1,9 @@
 //! Markdown, rendered (headings, lists, code, links, tables) instead of the raw text the text
 //! viewer would show. Very large files: the first 2 MB.
 
-use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::text::Markdown;
+use super::document::DocView;
 
 use crate::look::viewer::{Prepared, Probe, Viewer};
 use crate::t;
@@ -12,16 +13,43 @@ const READ_MAX: usize = 2 << 20;
 
 #[derive(Default)]
 pub struct MarkdownViewer {
-    /// The rendered text, kept so that Ctrl+A can select all of it.
-    text: Option<Entity<TextViewState>>,
-    error: Option<String>,
+    view: Option<Entity<DocView>>,
 }
 
-/// Ctrl+A in a rendered text: selects all of it (the toolkit's own Ctrl+A works only once the text has been clicked).
-pub(crate) fn select_all_key(text: Option<&Entity<TextViewState>>, key: &str, mods: &Modifiers, cx: &mut App) -> bool {
-    let Some(text) = text.filter(|_| key == "a" && mods.control && !mods.alt && !mods.shift && !mods.platform) else { return false };
-    text.update(cx, |t, cx| t.select_all(cx));
-    true
+pub(crate) fn parse(source: &str) -> Markdown {
+    Markdown::parse(&html_blocks_as_text(&github_alerts(source)), open_link)
+}
+
+/// Opens a link clicked in a previewed document (Markdown, a notebook, a web page, a Word file, an email). A web or mail link
+/// opens at once; anything else (a program's path, a `file:` URL, a share on another computer, another program's own scheme)
+/// is asked about first, with the whole target shown: the text of a link need not match where it goes, and opening it through
+/// the shell would start a program, or send the user's sign-in to the share's host (reported privately).
+pub(super) fn open_link(url: &str, window: &mut Window, cx: &mut App) {
+    if is_web_link(url) {
+        cx.open_url(url);
+        return;
+    }
+    let target = url.to_string();
+    crate::prompt::show(
+        crate::t!("Bu bağlantı açılsın mı?"),
+        Some(format!("{}\n\n{url}", crate::t!("Bu bağlantı bir web sayfası değil. Açılınca bir program başlayabilir ya da başka bir bilgisayardaki bir klasöre bağlanılabilir:"))),
+        None,
+        vec![
+            crate::prompt::Button::new(crate::t!("Aç"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                cx.open_url(&target);
+                Ok(())
+            }),
+            crate::prompt::Button::cancel(),
+        ],
+        window,
+        cx,
+    );
+}
+
+/// Whether a link only shows a web page or starts a mail: `http:`, `https:` or `mailto:`.
+fn is_web_link(url: &str) -> bool {
+    let url = url.trim_start();
+    url.split_once(':').is_some_and(|(scheme, _)| ["http", "https", "mailto"].iter().any(|s| scheme.eq_ignore_ascii_case(s)))
 }
 
 fn read(path: &std::path::Path) -> std::io::Result<String> {
@@ -79,13 +107,9 @@ pub(crate) fn github_alerts(md: &str) -> String {
 
 /// The HTML blocks of a Markdown text (a README's `<p align="center">` with its links and badges) as plain Markdown (issue 955).
 ///
-/// gpui-base 0.9.0 draws an HTML block through its own HTML parser, and every paragraph that parser makes gets the same element id
-/// (`"p"`, it has no place in the source to tell them apart). Two of them share one layout state, the second reads the first one's
-/// cached lines, and `inline_flow.rs:498` indexes past the end: a panic, so the app closes (`panic = "abort"`). Every README with
-/// a centred header did it. gpui-base 0.9.1 fixes it but needs gpui-pre 0.3.12, and our GPUI fork is 0.3.11; until then no HTML
-/// block reaches the parser. Links stay links (`[text](url)`), `<b>` / `<i>` stay bold / italic, `<h1>`..`<h6>` stay headings,
-/// a picture leaves its alt text, every other tag and every comment goes. HTML inside an ordinary paragraph is left alone (that
-/// paragraph has its place in the source, so its id is its own), and so is anything inside a fenced code block.
+/// The preview renders Markdown, so convert centred README headers and badges before parsing.
+/// Links stay links (`[text](url)`), `<b>` / `<i>` stay bold / italic, `<h1>`..`<h6>` stay headings,
+/// a picture leaves its alt text, every other tag and every comment goes. Leave inline HTML and fenced code blocks alone.
 pub(crate) fn html_blocks_as_text(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
     let (mut fence, mut in_block, mut in_comment, mut prev_blank) = (None::<&str>, false, false, true);
@@ -331,46 +355,42 @@ impl Viewer for MarkdownViewer {
         f.is_file() && EXTENSIONS.contains(&f.ext.as_str())
     }
     fn prepare(&mut self, f: &Probe, cx: &mut App) -> Prepared {
-        let text = if f.ext == "ipynb" { std::fs::read(&f.path).map_err(|e| e.to_string()).and_then(|b| notebook(&b)) } else { read(&f.path).map_err(|e| e.to_string()) };
-        match text {
-            Ok(t) => self.text = Some(cx.new(|cx| TextViewState::markdown(&html_blocks_as_text(&github_alerts(&t)), cx))),
-            Err(e) => self.error = Some(e),
-        }
+        let path = f.path.clone();
+        let is_notebook = f.ext == "ipynb";
+        self.view = Some(DocView::load(cx, move || {
+            let source = if is_notebook {
+                notebook(&std::fs::read(&path).map_err(|e| e.to_string())?)?
+            } else {
+                read(&path).map_err(|e| e.to_string())?
+            };
+            Ok(parse(&source))
+        }));
         Prepared::new((900.0, 760.0), super::file_name(&f.path))
     }
-    fn render(&mut self, window: &mut Window, _cx: &mut App) -> AnyElement {
-        let p = crate::theme::Palette::for_window(window);
-        match (&self.text, &self.error) {
-            (Some(t), _) => div()
-                .id("dl-md-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .bg(p.content_bg)
-                .text_color(p.text)
-                .px_8()
-                .py_6()
-                // (right-to-left paragraphs, headings and lists are drawn by `rtl_markdown`: the toolkit lays them out left to right)
-                .child(TextView::new(t).selectable(true).markdown_extensions(super::rtl_markdown::extensions()).on_link_click(|url, ev, window, cx| {
-                    if super::rtl_markdown::click_opens(ev) {
-                        super::rtl_markdown::open_link(url, window, cx)
-                    }
-                }))
-                .into_any_element(),
-            (None, e) => div().size_full().p_4().text_color(p.danger).child(e.clone().unwrap_or_default()).into_any_element(),
+    fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
+        match &self.view {
+            Some(v) => v.clone().into_any_element(),
+            None => div().into_any_element(),
         }
     }
-    fn on_key(&mut self, key: &str, mods: &Modifiers, _window: &mut Window, cx: &mut App) -> bool {
-        select_all_key(self.text.as_ref(), key, mods, cx)
-    }
     fn cleanup(&mut self) {
-        self.text = None;
-        self.error = None;
+        self.view = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::html_blocks_as_text as tame;
+
+    #[test]
+    fn only_web_and_mail_links_open_without_asking() {
+        for url in ["https://rustyfiles.com", "HTTP://x.y/a", "mailto:a@b.c", " https://x"] {
+            assert!(super::is_web_link(url), "{url}");
+        }
+        for url in ["C:\\Windows\\System32\\notepad.exe", "file:///C:/x.exe", "\\\\host\\share\\a", "ms-settings:", "steam://run/1", "javascript:x", "relative/readme.md", ""] {
+            assert!(!super::is_web_link(url), "{url}");
+        }
+    }
 
     #[test]
     fn github_alerts_become_a_titled_quote() {

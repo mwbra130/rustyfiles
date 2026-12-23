@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::SystemTime};
 
-use gpui_kit::RenderImage;
+use gpui::RenderImage;
 
 use crate::icons::Category;
 #[cfg(test)]
@@ -752,7 +752,7 @@ mod tests {
     #[test]
     fn a_prewarmed_picture_can_cross_threads() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<Arc<gpui_kit::RenderImage>>();
+        assert_send_sync::<Arc<gpui::RenderImage>>();
         assert_send_sync::<Mutex<HashMap<(String, String, u32), Option<PathBuf>>>>();
     }
 

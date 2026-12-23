@@ -11,7 +11,7 @@
 //! off, the worker and the folder watch end and the bell shows no badge (it opens Windows' own centre as before).
 
 use futures::StreamExt;
-use gpui_kit::*;
+use gpui::*;
 use rf_win::toasts::hint::{Dot, DotCount};
 use rf_win::toasts::{self, Access};
 

@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/rf-core", "crates/rf-win", "crates/rf-startup", "crates/rf-glass", "crates/rf-linux", "crates/rf-app", "crates/rf-i18n", "crates/rf-settings", "crates/rf-nearby", "crates/rf-archive", "crates/rf-dialog", "crates/rf-shellguard", "crates/rf-elevate", "crates/rf-launcher", "crates/rf-player", "crates/rustdecoder", "crates/rf-jxl", "crates/rf-convert", "tools/gpustress"]
+members = ["crates/rf-core", "crates/rf-win", "crates/rf-startup", "crates/rf-glass", "crates/rf-linux", "crates/rf-app", "crates/rf-ui", "crates/rf-i18n", "crates/rf-settings", "crates/rf-nearby", "crates/rf-archive", "crates/rf-dialog", "crates/rf-shellguard", "crates/rf-elevate", "crates/rf-launcher", "crates/rf-player", "crates/rustdecoder", "crates/rf-jxl", "crates/rf-convert", "tools/gpustress"]
 # The macOS app (Swift in macos/, its Rust bridge in crates/rf-mac) is built on the Mac only, as a workspace of its own.
 # fuzz/ is a cargo-fuzz project (nightly + sanitizers), a workspace of its own.
 exclude = ["crates/rf-mac", "macos", "vendor/velopack", "fuzz"]
 
 [workspace.package]
-version = "1.3.4-beta.1"
+version = "1.3.4-beta.2"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -15,6 +15,7 @@ publish = false
 rf-core = { path = "crates/rf-core" }
 rf-i18n = { path = "crates/rf-i18n" }
 rf-settings = { path = "crates/rf-settings" }
+rf-ui = { path = "crates/rf-ui" }
 rf-win = { path = "crates/rf-win" }
 rf-startup = { path = "crates/rf-startup" }
 rf-glass = { path = "crates/rf-glass" }
@@ -30,8 +31,9 @@ filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "c2f65
 filmcraft-color = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 filmcraft-opus = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 filmcraft-time = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
-# the GPUI kit on the official GPUI (every gpui crate is our fork, rf-gpui, patched in below)
-gpui-kit = "1.0.0"
+# Every GPUI crate comes from rf-gpui, patched in below.
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["image", "wayland", "x11"] }
 anyhow = "1"
 thiserror = "2"
 log = "0.4"
@@ -226,7 +228,6 @@ incremental = true
 
 [patch.crates-io]
 # rf-gpui: our fork of the official GPUI (github.com/gelenmedya/rf-gpui, branch `rf`; what it carries is in its FORK.md).
-# Every gpui crate comes from it, and gpui-component 1.0 with the one line the newer GPUI needs (its `compat` folder).
 gpui_bench_metrics = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
 gpui_derive_refineable = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
 gpui = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
@@ -247,7 +248,6 @@ gpui_util = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814b
 gpui_http_client = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
 gpui_refineable = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
 gpui_sum_tree = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
-gpui-component = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
 # accesskit_windows 0.35.3 that does not panic when a window is gone (issue 4827): rf-gpui's compat folder, see its FORK.md
 accesskit_windows = { git = "https://github.com/gelenmedya/rf-gpui", rev = "53f1ec86814bedabd8a926401a0db8a3b95e85cd" }
 # Velopack with one change: its downloads trust the Windows certificate store (issue 121), see vendor/velopack/VENDORED.md

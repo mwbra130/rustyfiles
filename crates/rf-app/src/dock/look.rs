@@ -1,7 +1,7 @@
 //! What the dock looks like: the system's light / dark theme and accent colour (the dock follows the system like the Windows taskbar
 //! does, not the app's own theme setting) and the colours that go with each.
 
-use gpui_kit::{Global, Hsla, rgb};
+use gpui::{Global, Hsla, rgb};
 
 /// A colour and how opaque it is.
 #[derive(Clone, Copy, Debug, PartialEq)]

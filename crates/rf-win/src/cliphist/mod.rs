@@ -8,16 +8,40 @@ pub mod listener;
 pub mod paste;
 pub mod read;
 
-/// Makes the window one that a click does not bring to the front (`WS_EX_NOACTIVATE`), so that the panel can be clicked while the
-/// program the entry is pasted into keeps the keyboard. Whether this is enough for a toolkit window is to be seen on a screen.
-pub fn make_no_activate(hwnd: isize) {
-    use windows::Win32::Foundation::HWND;
+/// GPUI explicitly answers WM_MOUSEACTIVATE with MA_ACTIVATE, overriding the extended style.
+/// Deliver the click but leave the caret and foreground in the program receiving the paste.
+pub fn make_no_activate(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_NCDESTROY};
     use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE};
+
+    unsafe extern "system" fn panel_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize) -> LRESULT {
+        if msg == WM_MOUSEACTIVATE {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        unsafe {
+            if msg == WM_NCDESTROY {
+                let _ = RemoveWindowSubclass(h, Some(panel_proc), id);
+            }
+            DefSubclassProc(h, msg, wp, lp)
+        }
+    }
+
     unsafe {
         let h = HWND(hwnd as *mut _);
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+        GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize != 0
+            && SetWindowSubclass(h, Some(panel_proc), 1, 0).as_bool()
     }
+}
+
+/// Never renew a keyboard lease for a popup that has disappeared.
+pub fn panel_visible(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    unsafe { IsWindowVisible(HWND(hwnd as *mut _)).as_bool() }
 }
 
 #[cfg(test)]

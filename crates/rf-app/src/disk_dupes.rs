@@ -7,11 +7,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
 use rf_core::format;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::duplicates::{Dup, DupScan, Outcome, Phase};
 
 use crate::disk_usage::{DiskEvent, DiskUsageView};

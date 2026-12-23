@@ -5,7 +5,7 @@
 //! stored in `settings.toml` → `[keybindings]`, and every shortcut is bound anew at once (`actions::rebind`): the new keys
 //! replace the command's built-in ones, and after a reset the built-in ones are back and the custom ones gone, with no restart.
 
-use gpui_kit::*;
+use gpui::*;
 
 /// The command (short action name, e.g. "NewFolder") waiting for keys and when recording started (a forgotten capture expires).
 #[derive(Default)]

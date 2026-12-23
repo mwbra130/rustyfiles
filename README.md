@@ -665,8 +665,8 @@ replacing Explorer as the default file manager guided ours. Thank you to the Fil
 
 [GPUI](https://gpui.rs), the UI framework of the [Zed](https://github.com/zed-industries/zed) editor,
 draws every pixel of rustyfiles on Windows on the GPU and makes a window this fast possible. Thank you
-to the Zed team for building it and sharing it, and to [Longbridge](https://github.com/longbridge/gpui-kit)
-for gpui-kit, the components we build on.
+to the Zed team for building it and sharing it, and to [Longbridge](https://github.com/longbridge)
+for the components we used in earlier versions.
 
 DirectLook follows the idea of macOS Quick Look, and [QuickLook](https://github.com/QL-Win/QuickLook)
 by Paddy Xu, which brought it to Windows first. rarchive learned the RAR format from the UnRAR source

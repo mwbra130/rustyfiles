@@ -4,11 +4,11 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::actions::*;
 use crate::theme::{self, Palette};
@@ -392,7 +392,7 @@ impl CommandPalette {
             .text_sm()
             .when(sel, |d| d.bg(p.selection))
             .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
-            .child(Icon::new(icon).size(px(16.)).text_color(if sel { p.accent } else { p.text_secondary }))
+            .child(Icon::new(icon).size(icon::MD).text_color(if sel { p.accent } else { p.text_secondary }))
             .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
             // (a folder's full path here can be long: it gives way first)
             .when(!keys.is_empty(), |d| {
@@ -503,26 +503,9 @@ impl Render for CommandPalette {
                             _ => {}
                         }
                     }))
-                    .child(
-                        div()
-                            .h(px(38.))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .rounded(theme::RADIUS_SM)
-                            .bg(p.hover)
-                            .child(
-                                crate::text_menu::input(&self.input)
-                                    .appearance(false)
-                                    .prefix(
-                                        Icon::new(if self.mode == PaletteMode::Folders { L::Clock } else { L::Command })
-                                            .size(px(14.))
-                                            .text_color(p.text_secondary),
-                                    ),
-                            ),
-                    )
+                    .child(crate::text_menu::palette_input(&self.input, &p, if self.mode == PaletteMode::Folders { L::Clock } else { L::Command }))
                     .child(div().relative().child(list).when(scrolls, |d| {
-                        d.child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll).id("palette-scrollbar").mode(gpui_kit::component::scroll::ScrollbarMode::Always))
+                        d.child(Scrollbar::vertical("palette-scrollbar", &self.scroll, ScrollbarMode::Always))
                     }))
                     .when(self.rows() == 0, |d| {
                         let none = match self.mode {

@@ -178,7 +178,7 @@ extension Palette {
 }
 
 /// The app's icons. Appearance › Icons picks the set: "macos" draws Apple's SF Symbols, as
-/// Finder does; "rustyfiles" draws the Lucide set the Windows app draws (gpui-kit-assets),
+/// Finder does; "rustyfiles" draws the Lucide icons shared with the Windows app,
 /// bundled as SVG in Resources/icons. Both are template images, so they take the text colour.
 /// A "place-…" name is a known folder (Desktop, Downloads…): its own symbol on macOS, a plain
 /// folder in the Lucide set.

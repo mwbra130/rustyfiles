@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::hover::Slot;
 use rf_win::dock::layout::MIDDLE_HEIGHT;
 use rf_win::dock::magnify::{Frame, Presence};

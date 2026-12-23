@@ -138,6 +138,9 @@ pub struct Keys {
     /// Whether the logo and the search field open our own Start panel, and the right island's symbols our own control centre: the dock
     /// reads both from the file when it opens a panel, so a switch in Settings must reach it.
     pub own_start: bool,
+    pub emoji_panel: bool,
+    pub emoji_look: Option<(crate::settings::Lang, Option<String>, u16, crate::settings::MenuMaterial)>,
+    pub shell_clip_panel: bool,
     pub own_control_centre: bool,
     /// A click on the volume symbol opens the control centre with its mixer open: read from the settings at the click.
     pub volume_mixer: bool,
@@ -195,8 +198,7 @@ pub struct Keys {
     pub maximized_backdrop: crate::settings::DockMaximizedBackdrop,
     /// Keep the backdrop bar active even without a maximised window (issue 984).
     pub backdrop_always: bool,
-    /// The app's theme, theme folder, accent and material, only while the One bar follows the app's theme: the bar and the dock's
-    /// panels take their colours from them, and a dock that does not follow it need not read the file again for a theme change.
+    /// The emoji panel follows the app theme even when the One bar uses its own colours.
     pub app_theme: Option<(crate::settings::ThemePref, String, String, crate::settings::BackdropPref)>,
     /// The Start panel's "Önerilenler" section: read from the settings when the panel opens.
     pub start_recommended: bool,
@@ -250,6 +252,9 @@ impl Keys {
             magnify: s.dock_magnify,
             animations: s.animations,
             own_start: s.dock_own_start,
+            emoji_panel: s.emoji_panel,
+            emoji_look: (s.emoji_panel || s.shell_clip_panel).then(|| (s.language, s.font.clone(), s.text_percent, s.menu_material)),
+            shell_clip_panel: s.shell_clip_panel,
             own_control_centre: s.dock_own_control_centre,
             volume_mixer: s.dock_volume_mixer,
             own_calendar: s.dock_own_calendar,
@@ -283,7 +288,7 @@ impl Keys {
             window_titles: s.dock_window_titles,
             maximized_backdrop: s.dock_maximized_backdrop,
             backdrop_always: s.dock_backdrop_always,
-            app_theme: crate::dock::host::follows_app_theme(s).then(|| (s.theme, s.theme_folder.clone(), s.accent_color.clone(), s.backdrop)),
+            app_theme: (s.emoji_panel || s.shell_clip_panel || crate::dock::host::follows_app_theme(s)).then(|| (s.theme, s.theme_folder.clone(), s.accent_color.clone(), s.backdrop)),
             start_recommended: s.dock_start_recommended,
             power_skip_confirmation: s.dock_power_skip_confirmation,
             start_app_overview: s.dock_start_app_overview,
@@ -672,7 +677,7 @@ mod tests {
     }
 
     fn keys(reserve: bool, city: &str) -> Keys {
-        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, battery_level: false, battery_block: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false), shell: [false; 6], corner_radius: 24, edge_gap: 4, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), pins_main_only: false }
+        Keys { reserve, position: crate::settings::DockPosition::Bottom, city: city.into(), weather_location: false, look: [52, 50, 67, 62], magnify: crate::settings::DockMagnify::Full, animations: crate::settings::AnimPref::System, own_start: true, emoji_panel: false, emoji_look: None, shell_clip_panel: false, own_control_centre: true, volume_mixer: false, own_calendar: true, own_notifications: true, status: Default::default(), side_tall: false, side_same: true, side_size: 100, tray_compact: false, tray_two_rows: false, tray_all_icons: false, show_desktop: false, clock_seconds: false, battery_level: false, battery_block: false, labels: false, pins_left: false, apps_left: false, left_centre: None, seasonal: false, hover_previews: true, hyperisland: false, app_menu: true, gap_menu: false, thin_when_maximized: true, compact_when_thin: false, window_titles: false, maximized_backdrop: crate::settings::DockMaximizedBackdrop::Off, backdrop_always: false, app_theme: None, start_recommended: true, power_skip_confirmation: false, start_app_overview: false, start_grow: true, start_size: 100, size: Default::default(), all_monitors: true, apps_where: crate::settings::DockAppsWhere::All, middle_shape: (false, false, false, String::new(), false, false), shell: [false; 6], corner_radius: 24, edge_gap: 4, preview_size: 100, desktop_live_wallpaper: false, cursor_blur: (false, rf_win::cursor_blur::Params::default().opacity, rf_win::cursor_blur::Params::default().length, rf_win::cursor_blur::Params::default().min_speed, rf_win::cursor_blur::Params::default().hide, false), icon_shadow: false, keep_thin_on_hover: false, middle_low: false, window_title_size: crate::settings::DOCK_WINDOW_TITLE_SIZE, clock_hide_date: false, text_color: String::new(), pins_main_only: false }
     }
 
     #[test]
@@ -701,6 +706,8 @@ mod tests {
             Settings { dock_magnify: crate::settings::DockMagnify::Off, ..base.clone() },
             Settings { animations: crate::settings::AnimPref::Off, ..base.clone() },
             Settings { dock_own_start: false, ..base.clone() },
+            Settings { emoji_panel: true, ..base.clone() },
+            Settings { shell_clip_panel: true, ..base.clone() },
             Settings { dock_own_control_centre: false, ..base.clone() },
             Settings { dock_volume_mixer: true, ..base.clone() },
             Settings { dock_own_calendar: false, ..base.clone() },
@@ -754,7 +761,7 @@ mod tests {
         // the surface wash is the app's own business: the dock has none
         let mut told = Some(k.clone());
         assert!(!needs_reload(&mut told, Keys::of(&Settings { hg_surface: 99, ..base.clone() })));
-        // the app's theme reaches the dock only while the One bar follows it
+        // The One bar and the input panel can each need the app theme.
         let themed = |s: Settings| [
             Settings { theme: crate::settings::ThemePref::Dark, ..s.clone() },
             Settings { theme_folder: "custom".into(), ..s.clone() },
@@ -764,6 +771,12 @@ mod tests {
         for change in themed(base.clone()) {
             let mut told = Some(k.clone());
             assert!(!needs_reload(&mut told, Keys::of(&change)), "{:?}", Keys::of(&change));
+        }
+        for panel in [Settings { emoji_panel: true, ..base.clone() }, Settings { shell_clip_panel: true, ..base.clone() }] {
+            for change in themed(panel.clone()) {
+                let mut told = Some(Keys::of(&panel));
+                assert!(needs_reload(&mut told, Keys::of(&change)));
+            }
         }
         let mut bar = base;
         bar.set_dock_backdrop_always(true);

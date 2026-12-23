@@ -33,11 +33,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::future::{Either, select};
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::apps::App as AppEntry;
 use rf_win::dock::IconSource;
 use rf_win::dock::panel::{self as geo, CloseCause, PanelId};
@@ -1739,7 +1738,7 @@ impl StartView {
         let px_size = self.icon_px(logical);
         let key = format!("{key}@{px_size}");
         if let Some(img) = self.icons.get(&key) {
-            return gpui_kit::img(img).size(px(logical)).into_any_element();
+            return gpui::img(img).size(px(logical)).into_any_element();
         }
         if self.icons.start_loading(&key, Instant::now()) {
             let k = key.clone();
@@ -1834,7 +1833,7 @@ impl Render for StartView {
         let grown_head = grown.and_then(|g| g.layout.map(|l| (l, g)));
         let top = match grown_head {
             Some((l, g)) => self.render_grown_head(l.head, g.content, pal, theme, cx),
-            None => self.render_search_field(pal, crate::seasonal::on_dock(cx)).into_any_element(),
+            None => self.render_search_field(pal, crate::seasonal::on_dock(cx), cx).into_any_element(),
         };
         let own_row = grown_head.is_none().then(|| (div().h(px(page::DIVIDER_H)).w_full().bg(pal.separator().hsla()), self.render_footer(pal, theme, cx)));
         // (the grown panel's content stands in the rectangle `grow_head::layout` gives, 24 px under the header; the ordinary panel's
@@ -1946,7 +1945,7 @@ impl StartView {
                 Entry::StartMain => (
                     t!("Dosyaları aramak için rustyfiles'ı arka planda başlat").into(),
                     t!("Dosya dizini ana uygulamada tutulur; 10 dakika aranmazsa kendiliğinden kapanır").to_string(),
-                    Icon::new(L::HardDrive).size(px(20.)).text_color(secondary).into_any_element(),
+                    Icon::new(L::HardDrive).size(icon::XL).text_color(secondary).into_any_element(),
                 ),
                 Entry::Item(item) => {
                     let title: SharedString = match &item.target {
@@ -1956,11 +1955,11 @@ impl StartView {
                     let icon = match &item.target {
                         Target::App { id, name } => self.app_picture(&AppEntry { id: id.clone(), name: name.clone() }, 28.0, pal, cx),
                         Target::Path { path, .. } => self.picture(format!("file:{}", path.to_string_lossy().to_lowercase()), IconSource::File(path.clone()), &item.title, 28.0, pal, cx),
-                        Target::Url { .. } => Icon::new(L::Globe).size(px(20.)).text_color(secondary).into_any_element(),
-                        Target::Web { .. } => Icon::new(L::Search).size(px(20.)).text_color(secondary).into_any_element(),
-                        Target::Setting { .. } => Icon::new(L::Settings).size(px(20.)).text_color(secondary).into_any_element(),
-                        Target::Calc { .. } => Icon::new(L::Copy).size(px(20.)).text_color(secondary).into_any_element(),
-                        Target::RecycleBin => Icon::new(L::Trash).size(px(20.)).text_color(secondary).into_any_element(),
+                        Target::Url { .. } => Icon::new(L::Globe).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::Web { .. } => Icon::new(L::Search).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::Setting { .. } => Icon::new(L::Settings).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::Calc { .. } => Icon::new(L::Copy).size(icon::XL).text_color(secondary).into_any_element(),
+                        Target::RecycleBin => Icon::new(L::Trash).size(icon::XL).text_color(secondary).into_any_element(),
                     };
                     (title, item.detail.clone(), icon)
                 }
@@ -2003,7 +2002,7 @@ impl StartView {
                         .opacity(if sel { 1.0 } else { 0.0 })
                         .group_hover("start-result", |s| s.opacity(1.0))
                         .when(!sel, |d| d.hover(move |s| s.bg(hover)))
-                        .child(Icon::new(L::ChevronRight).size(px(14.)).text_color(tertiary))
+                        .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(tertiary))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.selection = Selection::at(&this.entries, ix);
@@ -2105,7 +2104,7 @@ impl StartView {
                 .text_sm()
                 .when(hot, |d| d.bg(pressed))
                 .when(!hot, |d| d.hover(move |s| s.bg(hover)))
-                .child(Icon::new(icon).size(px(16.)).text_color(text))
+                .child(Icon::new(icon).size(icon::MD).text_color(text))
                 .child(label)
         };
         let dismiss = dismiss_listener;
@@ -2307,7 +2306,7 @@ mod tests {
     }
 
     fn menu(location: Option<&str>) -> AppMenu {
-        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)), location: location.map(Into::into), pinned_dock: false, in_folder: false }
+        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), pinned_dock: false, in_folder: false }
     }
 
     /// The field in the island's row shows the word the island's own field shows (a long sentence was cut mid-word in the 220 unit pill:

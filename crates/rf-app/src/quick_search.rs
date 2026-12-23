@@ -14,11 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use serde::{Deserialize, Serialize};
 
 use crate::image_cache::ImageCache;
@@ -1891,13 +1890,13 @@ impl QuickSearch {
             .when(bar && img.is_none(), |d| d.rounded(px(8.)).bg(bar_look::tile(p)))
             .map(|d| match img {
                 Some(i) => d.child(img_el(i)).into_any_element(),
-                None => d.child(Icon::new(fallback).size(px(if bar { 16. } else { 20. })).text_color(p.text_secondary)).into_any_element(),
+                None => d.child(Icon::new(fallback).size(if bar { icon::MD } else { icon::XL }).text_color(p.text_secondary)).into_any_element(),
             })
     }
 }
 
 fn img_el(i: Arc<RenderImage>) -> impl IntoElement {
-    gpui_kit::img(i).size(px(28.)).object_fit(ObjectFit::Contain)
+    gpui::img(i).size(px(28.)).object_fit(ObjectFit::Contain)
 }
 
 /// How tall the result list may grow: the screen sets one limit and [`LIST_ROWS`] the other, and the
@@ -1921,8 +1920,8 @@ fn hypersearch_logo() -> Option<AnyElement> {
             .id("qs-brand")
             .flex_shrink_0()
             .opacity(0.85)
-            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("rustyfiles HyperSearch").build(w, cx))
-            .child(gpui_kit::img(img).size(px(20.)).object_fit(ObjectFit::Contain))
+            .tooltip(|_, cx| rf_ui::tooltip::label("rustyfiles HyperSearch", cx))
+            .child(gpui::img(img).size(px(20.)).object_fit(ObjectFit::Contain))
             .into_any_element(),
     )
 }
@@ -2038,8 +2037,8 @@ impl Render for QuickSearch {
                                 .rounded(theme::RADIUS_SM)
                                 .when(!sel, |d| d.opacity(0.).group_hover("qs-row", |s| s.opacity(1.)))
                                 .hover(|s| s.bg(p.hover))
-                                .child(Icon::new(L::X).size(px(12.)).text_color(p.text_secondary))
-                                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Listeden kaldır (Shift+Delete)")).build(w, cx))
+                                .child(Icon::new(L::X).size(icon::XS).text_color(p.text_secondary))
+                                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Listeden kaldır (Shift+Delete)"), cx))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -2098,7 +2097,7 @@ impl Render for QuickSearch {
         if !crate::settings::materials_available() || theme::cleartype_solid() || theme::black_popups() {
             tint.a = 1.;
         }
-        let fill = self.glass.as_ref().map_or(tint, |g| crate::glass_watch::panel_fill(p.dark, g.fallback()));
+        let fill = self.glass.as_ref().map_or(tint, |g| p.popup_fill(rf_ui::look::Popup::Glass, Some(g)));
         // the opening bar: the shape of this frame, for the height the window has by now
         let card_h = f32::from(vh) - 2. * margin;
         let shape = self.opening.and_then(|t| bar_look::opening(t.elapsed().as_secs_f32() * 1000., card_h));
@@ -2185,7 +2184,7 @@ impl Render for QuickSearch {
                                     } else if rf_win::osver::build() >= 22000 { f32::from(theme::RADIUS) } else { 0. };
                                     d.child(crate::seasonal::frost_corners(corner, 0., p.dark))
                                 })
-                                .when(!bar, |d| d.child(Icon::new(L::Search).size(px(20.)).text_color(p.text_secondary)))
+                                .when(!bar, |d| d.child(Icon::new(L::Search).size(icon::XL).text_color(p.text_secondary)))
                                 .when(bar, |d| {
                                     // the icon is the bar's handle: a drag moves the bar, a double click puts it back
                                     d.child(div().id("qs-handle").flex_shrink_0().cursor_grab().children(hypersearch_logo()).on_mouse_down(
@@ -2679,7 +2678,7 @@ mod pick_tests {
     #[test]
     fn drag_starts_only_past_the_threshold() {
         use super::moved_past_drag_threshold;
-        use gpui_kit::{point, px};
+        use gpui::{point, px};
         let origin = point(px(100.), px(200.));
         assert!(!moved_past_drag_threshold(origin, origin));
         assert!(!moved_past_drag_threshold(origin, point(px(108.), px(200.))));

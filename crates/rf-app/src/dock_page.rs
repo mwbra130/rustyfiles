@@ -11,10 +11,9 @@
 //! description for the index), so the page and the index cannot drift apart. The list itself is plain data and is tested without a
 //! window: no setting left out, none twice, every switch wired to its own field, the dependency on the dock.
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::dock::{parts, parts_status};
 use crate::dock::size_pref::DockSizePref;
@@ -780,16 +779,6 @@ pub(crate) fn entries() -> Vec<Entry> {
             Some(t!("The keys open the dock's search, as a click on it does, instead of Windows' search. Works while the Windows key opens rustyfiles' Start.")),
             Control::Switch(|s| s.dock_win_search, |s, v| s.dock_win_search = v),
         ),
-        e(
-            "dock-clip-panel",
-            "shell_clip_panel",
-            Left,
-            dock,
-            L::ClipboardPaste,
-            t!("Kendi pano geçmişi (deneysel)"),
-            Some(t!("Win+V'ye basınca Windows'unki yerine rustyfiles'ın kendi pano geçmişi açılır. Geçmiş yalnızca bellekte tutulur, kapanınca silinir. Parolalar için kopyalanmasını istemeyen programların işaretine uyulur.")),
-            Control::Switch(|s| s.shell_clip_panel, |s, v| s.shell_clip_panel = v),
-        ),
         e("dock-city-edit", "dock_weather_city", Left, dock, L::MapPin, t!("Hava durumu şehri"), None, Control::City(|s| s.dock_weather_city.as_str(), |s, v| s.dock_weather_city = v)),
         // ---- ORTA ADA
         e(
@@ -1321,7 +1310,7 @@ fn row(p: &Palette, s: &Settings, e: &Entry, slider: Option<AnyElement>, shell_h
                     .text_color(p.accent)
                     .cursor_pointer()
                     .child(t!("Nasıl çalışır?"))
-                    .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(px(12.)))
+                    .child(Icon::new(if open { L::ChevronUp } else { L::ChevronDown }).size(icon::XS))
                     .on_click(|_, window, _| {
                         HOW_OPEN.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
                         window.refresh();
@@ -1546,7 +1535,7 @@ fn color_picker(p: &Palette, current: &str, set: fn(&mut Settings, String)) -> A
                 .id(("dock-text-color-choice", i))
                 .size(px(24.))
                 .rounded_full()
-                .bg(gpui_kit::rgb(c))
+                .bg(gpui::rgb(c))
                 .border_2()
                 // (a thin ring around the others too: the white one would not show on a light page)
                 .border_color(if chosen == Some(c) { p.accent } else { p.border })
@@ -1711,7 +1700,7 @@ pub(crate) fn run_mode_words(s: &Settings) -> &'static str {
 mod tests {
     use std::collections::HashSet;
 
-    // (not `super::*`: the glob of gpui_kit up there brings a `test` of its own that would shadow `#[test]`)
+    // Explicit imports keep GPUI's test attribute from shadowing #[test].
     use super::{Control, Entry, Needs, RowState, Section, apps_where_choices, city_line, entries, grouped, intro, magnify_choices, maximized_backdrop_choices, page, row_state, search_choices, while_turkish};
     use crate::dock::parts::{self, Part};
     use crate::dock::size_pref::DockSizePref;
@@ -1747,6 +1736,11 @@ mod tests {
                 // (`dock_cc_hidden` is on this page too: what our control centre shows, a card of its own: `dock/cc_card.rs`)
                 // (`dock_side_same`, `dock_side_size` live in the side-islands size card right under `dock_size`: `dock/side_card.rs`)
                 let own_cards = ["dock_weather_location", "dock_status_order", "dock_status_hidden", "dock_cc_hidden", "dock_side_same", "dock_side_size"];
+                // Clipboard history lives with Win+. in Shortcuts, including when the Dock is off.
+                if name == "shell_clip_panel" {
+                    assert!(uses_field(include_str!("settings_view.rs"), name));
+                    return None;
+                }
                 let ours = (name.starts_with("dock_") || name.starts_with("shell_")) && name != "shell_submenu" && !overrides.contains(&name) && !own_cards.contains(&name) && name != "dock_one_switch" && name != "dock_hide_places";
                 (ours && rest.contains(':') && !rest.contains('(')).then(|| name.to_string())
             })
@@ -1816,7 +1810,7 @@ mod tests {
         // the sections hold what the page promises
         let ids = |sec: Section| g.iter().find(|(s, _)| *s == sec).map(|(_, v)| v.iter().map(|e| e.field).collect::<Vec<_>>()).unwrap();
         assert_eq!(ids(Section::General), ["dock_enabled", "dock_reserve", "dock_backdrop_always", "dock_maximized_backdrop", "dock_backdrop_hide_maximized", "dock_bar_app_theme", "shell_taskbar_fully_hidden", "dock_minimize_flight", "dock_position", "dock_size", "dock_side_tall", "dock_autohide", "dock_autohide_windows", "dock_autohide_delay", "dock_autohide_slide", "dock_reveal_delay", "dock_fullscreen_ignored_apps", "dock_opaque", "dock_opacity", "dock_adaptive_tone", "dock_icon_shadow", "dock_performance", "dock_show_desktop", "dock_gap_menu", "dock_edge_gap", "dock_hypertask", "dock_tray_compact", "dock_pins_left", "dock_apps_left", "dock_left_centre", "dock_left_centre_space", "dock_labels", "dock_text_color", "dock_tray_two_rows", "dock_tray_all_icons", "dock_all_monitors", "dock_magnify", "dock_lively", "dock_lock_icons", "dock_corner_radius", "dock_preview_size", "dock_scroll_volume", "dock_scroll_volume_overall", "dock_switcher_hover_selects", "dock_switcher_leave_grave", "dock_switcher_glass", "dock_start_grow"]);
-        assert_eq!(ids(Section::Left), ["dock_own_start", "dock_start_icon", "dock_start_main_only", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "dock_search", "dock_search_hypersearch", "dock_win_search", "shell_clip_panel", "dock_weather_city"]);
+        assert_eq!(ids(Section::Left), ["dock_own_start", "dock_start_icon", "dock_start_main_only", "dock_start_app_overview", "dock_start_recommended", "dock_start_size", "dock_power_skip_confirmation", "dock_search", "dock_search_hypersearch", "dock_win_search", "dock_weather_city"]);
         assert_eq!(ids(Section::Middle), ["dock_hyperisland", "dock_hyperisland_lock_keys", "dock_hover_previews", "dock_preview_middle_close", "dock_app_menu", "dock_thin_when_maximized", "dock_middle_low", "dock_keep_thin_on_hover", "dock_compact_when_thin", "dock_window_titles", "dock_window_title_size", "dock_apps_where", "dock_pins_main_only", "dock_hide_recycle_bin", "dock_hide_downloads", "dock_show_task_manager", "dock_running_divider", "dock_recent_apps", "dock_app_badges", "dock_attention_bounce", "dock_ignored_apps"]);
         assert_eq!(ids(Section::Right), ["dock_own_control_centre", "dock_volume_preview_sound", "dock_volume_mixer", "dock_volume_right_click_menu", "dock_own_calendar", "dock_calendar_url", "dock_own_notifications", "dock_battery_level", "dock_battery_block", "dock_clock_seconds", "dock_clock_hide_date", "dock_language_hint"]);
     }

@@ -21,6 +21,7 @@ use rf_win::listing::ListError;
 use rf_win::watch::DirWatch;
 
 use super::*;
+use rf_ui::tokens::icon;
 
 /// The usual tree row height; extra compact rows are 22 px.
 const ROW_H: f32 = 30.;
@@ -219,8 +220,8 @@ pub struct SidebarTree {
     pending_watch: HashSet<String>,
     wanted: HashSet<String>,
     tx: mpsc::UnboundedSender<Msg>,
-    _rx_task: gpui_kit::Task<()>,
-    _subs: Vec<gpui_kit::Subscription>,
+    _rx_task: gpui::Task<()>,
+    _subs: Vec<gpui::Subscription>,
 }
 
 impl EventEmitter<TreeEvent> for SidebarTree {}
@@ -237,7 +238,7 @@ pub struct Holder {
     peek_scroll: ScrollHandle,
     /// The rail's hover peek draws a second sidebar; the rail itself shows no tree and neither does its peek.
     in_peek: bool,
-    sub: Option<gpui_kit::Subscription>,
+    sub: Option<gpui::Subscription>,
     /// The sideways bar's track in the window (its left edge and its width, measured at every paint), for a click on it.
     bar_track: Rc<Cell<(f32, f32)>>,
     /// Where in the thumb a drag of it took hold, so that the thumb stays under the pointer as it was grabbed.
@@ -898,7 +899,7 @@ impl SidebarTree {
                 .text_xs()
                 .text_color(p.text_tertiary)
                 .hover(|s| s.bg(p.hover))
-                .child(Icon::new(L::TriangleAlert).size(px(12.)).flex_shrink_0())
+                .child(Icon::new(L::TriangleAlert).size(icon::XS))
                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(text))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.retry(id, cx)))
                 .into_any_element();
@@ -956,14 +957,14 @@ impl SidebarTree {
         let chevron: AnyElement = if slow {
             // the first listing is taking long: a quiet pulse where the chevron goes
             div()
-                .child(Icon::new(L::LoaderCircle).size(px(12.)).text_color(p.text_tertiary))
+                .child(Icon::new(L::LoaderCircle).size(icon::XS).text_color(p.text_tertiary))
                 .with_animation(("tree-wait", id as usize), Animation::new(Duration::from_millis(WAIT_PULSE_MS)), |el, t| {
                     let t = (t * 3.).fract();
                     el.opacity(0.35 + 0.65 * (1. - (2. * t - 1.).abs()))
                 })
                 .into_any_element()
         } else if can_expand {
-            Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight }).size(px(12.)).text_color(p.text_tertiary).into_any_element()
+            Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight }).size(icon::XS).text_color(p.text_tertiary).into_any_element()
         } else {
             div().into_any_element()
         };
@@ -1003,7 +1004,7 @@ impl SidebarTree {
             .when(covers, |d| d.bg(p.hover))
             .when(cursor && !selected, |d| d.bg(p.pressed))
             .when(!selected && !covers && !cursor, |d| d.hover(|s| s.bg(p.hover)))
-            .when_some(full_name, |d, name| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(w, cx)))
+            .when_some(full_name, |d, name| d.tooltip(move |_, cx| rf_ui::tooltip::text(&name, cx)))
             .child(
                 div()
                     .id(("tree-chev", id as usize))
@@ -1031,11 +1032,11 @@ impl SidebarTree {
                     .flex_shrink_0()
                     .child(match folder_picture.or(root_drive_icon) {
                         // an animated pack icon plays only with an element id (scoped to this row's id)
-                        Some(picture) if picture.frame_count() > 1 => img(picture).size(px(16.)).id("anim-icon").into_any_element(),
-                        Some(picture) => img(picture).size(px(16.)).into_any_element(),
-                        None if windows_home => crate::icons::windows_home_icon(px(16.)),
+                        Some(picture) if picture.frame_count() > 1 => img(picture).size(icon::MD).id("anim-icon").into_any_element(),
+                        Some(picture) => img(picture).size(icon::MD).into_any_element(),
+                        None if windows_home => crate::icons::windows_home_icon(icon::MD),
                         None => Icon::new(Self::row_icon(root, expanded))
-                            .size(px(16.))
+                            .size(icon::MD)
                             .text_color(icon_color)
                             .into_any_element(),
                     })
@@ -1062,12 +1063,12 @@ impl SidebarTree {
                         .justify_center()
                         .rounded(theme::RADIUS_SM)
                         .hover(move |s| s.bg(eject_hover))
-                        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(crate::i18n::t("Güvenle çıkar")).build(w, cx))
+                        .tooltip(|_, cx| rf_ui::tooltip::label(crate::i18n::t("Güvenle çıkar"), cx))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             cx.emit(TreeEvent::Eject(letter));
                         }))
-                        .child(Icon::new(L::Eject).size(px(14.)).text_color(p.text_tertiary)),
+                        .child(Icon::new(L::Eject).size(icon::SM).text_color(p.text_tertiary)),
                 )
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -1347,7 +1348,7 @@ impl Workspace {
             return col.child(heading);
         }
         let path = match cur {
-            Location::Path(p) => Some(p.clone()),
+            Location::Path(p) if !rf_core::hyperdrive::is_cloud(p) => Some(p.clone()),
             _ => None,
         };
         // Over glass the selected row of the sidebar is a lens. No other row has it this frame (they were built first or are known

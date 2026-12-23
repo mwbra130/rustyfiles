@@ -18,9 +18,8 @@ use windows::UI::Notifications::{NotificationKinds, UserNotification};
 use windows::core::HSTRING;
 
 use super::hint::{db_stamp, log_notice, notifications_dir};
-use super::{Access, Fake, HintTimer, MAX_BODY, MAX_TITLE, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, fake_from_env, fake_toasts, now_unix, panel_wait, readable_count, removal_enabled, take_turn, unix_from_ticks};
+use super::{Access, Fake, HintTimer, PanelWait, REMOVE_ENV, RawAccess, RemoveWatch, Snapshot, Toast, access_of, fake_from_env, fake_toasts, now_unix, panel_wait, readable_count, removal_enabled, take_turn, unix_from_ticks};
 use crate::sysstatus::{Subscription, init_mta};
-use crate::watch::DirWatch;
 
 enum Msg {
     /// Read again now (explicit refresh, or after a remove/clear).
@@ -35,7 +34,6 @@ enum Msg {
 /// The open panel's reader. Dropping it ends the thread and the folder watch.
 pub struct Watch {
     tx: Sender<Msg>,
-    _watch: Option<DirWatch>,
     _end: Subscription,
 }
 
@@ -65,16 +63,17 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
     let fake = fake_from_env();
     let dir = fake.is_none().then(|| notifications_dir().filter(|d| d.is_dir())).flatten();
     let hint_tx = tx.clone();
-    let dir_watch = dir.as_ref().and_then(|d| {
-        crate::watch::watch_dir(d, Duration::from_millis(300), move || {
-            let _ = hint_tx.send(Msg::Hint(Instant::now()));
-        })
-        .map_err(|e| log::debug!("notifications (panel): the folder cannot be watched ({e}); falling back to polling"))
-        .ok()
-    });
-    let hinted = dir_watch.is_some();
     let spawned = std::thread::Builder::new().name("rf-toasts".into()).spawn(move || {
         init_mta();
+        // Start the folder watch on the reader thread so opening the panel never blocks the UI thread (issue 5190).
+        let _dir_watch = dir.as_ref().and_then(|d| {
+            crate::watch::watch_dir(d, Duration::from_millis(300), move || {
+                let _ = hint_tx.send(Msg::Hint(Instant::now()));
+            })
+            .map_err(|e| log::debug!("notifications (panel): the folder cannot be watched ({e}); falling back to polling"))
+            .ok()
+        });
+        let hinted = _dir_watch.is_some();
         // (in the made-up mode Windows is not asked at all, so there is no listener to remove anything from)
         let listener = if fake.is_some() { None } else { UserNotificationListener::Current().ok() };
         let mut fake_list = matches!(fake, Some(Fake::Many | Fake::Arriving)).then(|| fake_toasts(now_unix()));
@@ -192,7 +191,6 @@ pub fn watch(poll: Duration, callback: impl Fn(&Snapshot) + Send + 'static) -> W
     let quit = tx.clone();
     Watch {
         tx,
-        _watch: dir_watch,
         _end: Subscription::new(move || {
             let _ = quit.send(Msg::Quit);
         }),
@@ -229,7 +227,32 @@ fn read(listener: Option<&UserNotificationListener>) -> Option<Snapshot> {
     }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok().and_then(|op| op.join().ok())?;
     let n = list.Size().unwrap_or(0);
-    let toasts = (0..n).filter_map(|i| list.GetAt(i).ok()).filter_map(|item| read_toast(&item)).collect();
+    let items: Vec<UserNotification> = (0..n).filter_map(|i| list.GetAt(i).ok()).collect();
+    let workers = super::read_worker_count(items.len());
+    let toasts = if workers <= 1 {
+        items.iter().filter_map(read_toast).collect()
+    } else {
+        // Fan out per-item WinRT metadata reads (notably `AppInfo`) across bounded MTA threads (issue 5190).
+        let chunk_size = items.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = items
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        init_mta();
+                        chunk.iter().filter_map(read_toast).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(items.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    out.extend(part);
+                }
+            }
+            out
+        })
+    };
     Some(Snapshot { access, toasts, remove_refused: false })
 }
 
@@ -264,15 +287,45 @@ fn read_toast(n: &UserNotification) -> Option<Toast> {
             (0..count).filter_map(|i| elements.GetAt(i).ok()).filter_map(|t| t.Text().ok()).filter_map(|s| super::restext::real(s.to_string(), &package)).collect()
         })
         .unwrap_or_default();
-    // the first text of a toast is its title, the rest is the body
-    let mut it = texts.into_iter();
-    let title = cut(it.next().unwrap_or_default().trim(), MAX_TITLE);
-    let body = cut(&it.collect::<Vec<_>>().join("\n"), MAX_BODY);
+    let (title, body) = super::toast_texts(texts)?;
     Some(Toast { id, app_id, app, title, body, created })
 }
 
-fn cut(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
+/// Whether a toast has at least one readable text element after trimming and `ms-resource:` lookup (issue 5189).
+/// Package metadata is queried lazily only when a text element is actually a resource reference.
+fn has_visible_text(n: &UserNotification) -> bool {
+    let Ok(elements) = n
+        .Notification()
+        .and_then(|x| x.Visual())
+        .and_then(|v| v.GetBinding(&HSTRING::from("ToastGeneric")))
+        .and_then(|b| b.GetTextElements())
+    else {
+        return false;
+    };
+    let count = elements.Size().unwrap_or(0);
+    let mut package: Option<String> = None;
+    for i in 0..count {
+        let Ok(raw) = elements.GetAt(i).and_then(|t| t.Text()) else { continue };
+        let s = raw.to_string();
+        if s.trim().is_empty() {
+            continue;
+        }
+        if !super::restext::is_reference(&s) {
+            return true;
+        }
+        let pkg = package.get_or_insert_with(|| {
+            n.AppInfo()
+                .and_then(|info| info.Package())
+                .and_then(|p| p.Id())
+                .and_then(|id| id.FullName())
+                .map(|s| s.to_string())
+                .unwrap_or_default()
+        });
+        if super::restext::real(s, pkg).is_some_and(|r| !r.trim().is_empty()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The number of notifications in the list, for the bell's dot, read once on the calling thread (a worker; it starts COM as MTA).
@@ -290,7 +343,7 @@ pub fn count_now() -> Option<(Access, usize)> {
     }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
     let n = list.Size().ok()?;
-    // The panel leaves out an item it cannot read or cannot get a number for. The badge counts those same items and no others
-    // so a list the panel shows as empty wears no count (issue 4843). Only the numbers are read here. No text is touched.
-    Some((access, readable_count((0..n).map(|i| list.GetAt(i).ok().and_then(|item| item.Id().ok())))))
+    // The panel leaves out an item it cannot read, cannot get a number for, or that has no visible text.
+    // The badge counts those same items and no others so the two cannot disagree (issues 4843, 5189).
+    Some((access, readable_count((0..n).map(|i| list.GetAt(i).ok().filter(has_visible_text).and_then(|item| item.Id().ok())))))
 }

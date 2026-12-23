@@ -22,10 +22,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::Icon;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 
 use crate::fluent_menu::{Item, Run, Sub};
 use crate::theme::Palette;
@@ -304,7 +303,7 @@ impl Ring {
         let accent = p.accent;
         // the hole hides what is under it, a shade darker than the slices: an empty ring, not a window onto the list
         let hole = p.content_bg;
-        let shadow = gpui_kit::black().opacity(if p.dark { 0.35 } else { 0.14 });
+        let shadow = gpui::black().opacity(if p.dark { 0.35 } else { 0.14 });
 
         let painter = canvas(
             |_, _, _| {},
@@ -477,7 +476,7 @@ mod tests {
 
     #[test]
     fn a_ring_stays_where_it_was_asked_for_unless_the_window_edge_cuts_it() {
-        use gpui_kit::{point, px, size};
+        use gpui::{point, px, size};
         let list = size(px(800.), px(600.));
         let m = outer_radius(12) + 18.0;
         // near the top-left corner of the window: pushed in only as far as the window's edge needs
@@ -494,7 +493,7 @@ mod tests {
     #[test]
     fn escape_puts_an_open_ring_away_and_is_false_when_none_is_open() {
         use super::{Mode, Ring, RingState, is_open};
-        use gpui_kit::{point, px};
+        use gpui::{point, px};
         let mut st = RingState::default();
         assert!(!st.escape(), "no ring: Esc is the list's own");
         for mode in [Mode::Click, Mode::Drag] {

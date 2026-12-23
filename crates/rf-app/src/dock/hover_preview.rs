@@ -30,10 +30,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::Icon;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_win::dock::island;
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;
@@ -465,10 +464,31 @@ fn middle_closes(cx: &App) -> bool {
     cx.try_global::<Settings>().is_some_and(|s| s.dock_preview_middle_close)
 }
 
-/// The x of a card, or a middle click on it: the window is asked to close. Its card goes when the window has (the next look).
-fn close_window(win: WinRef) {
+/// The x of a card, or a middle click on it: the window is asked to close, and its card goes at once.
+fn close_window(win: WinRef, cx: &mut App) {
     if !winops::close_window(win) {
         log::debug!("dock: a window could not be asked to close");
+        return;
+    }
+    let Some(key) = cx.try_global::<PreviewHost>().and_then(|h| h.machine.shown().cloned()) else { return };
+    let host = host_g(cx);
+    let before = host.refs.len();
+    host.refs.retain(|w| *w != win);
+    if host.refs.len() == before {
+        return;
+    }
+    if host.refs.is_empty() {
+        dismiss(cx);
+    } else {
+        // The close request does not destroy a window at once: Chrome keeps it visible (with nothing left to draw) while it
+        // tears it down. Waiting for `is_still` in the 100 ms look left its card blank under the pointer after an X click; a
+        // fresh hover was the only thing that rebuilt the cards from the task list (issue 5175). Take the card out here.
+        // (Like `act`: update the window from the message loop, not from inside this mouse event's update.)
+        let started = Instant::now();
+        cx.spawn(async move |cx| {
+            cx.update(|cx| show_now(key, started, cx));
+        })
+        .detach();
     }
 }
 
@@ -664,7 +684,7 @@ impl Render for PreviewView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(!live, |d| d.bg(icon_tile).when_some(self.icon.clone(), |d, img| d.child(gpui_kit::img(img).size(px(48.)))));
+                .when(!live, |d| d.bg(icon_tile).when_some(self.icon.clone(), |d, img| d.child(gpui::img(img).size(px(48.)))));
             // the title row, above the picture: the small icon, the title, and the x at the card's top right corner, on every card and
             // all the time (not over the picture: DWM's picture is drawn over everything of ours that lies on it)
             let row = div()
@@ -677,7 +697,7 @@ impl Render for PreviewView {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(div().size(px(16.)).flex_shrink_0().when_some(self.icon_small.clone(), |d, img| d.child(gpui_kit::img(img).size(px(16.)))))
+                .child(div().size(px(16.)).flex_shrink_0().when_some(self.icon_small.clone(), |d, img| d.child(gpui::img(img).size(px(16.)))))
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(
                     div()
@@ -690,12 +710,12 @@ impl Render for PreviewView {
                         .rounded_full()
                         .cursor_pointer()
                         .hover(move |s| s.bg(card_hot))
-                        .child(Icon::new(L::X).size(px(12.)).text_color(if hot { text } else { secondary }))
+                        .child(Icon::new(L::X).size(icon::XS).text_color(if hot { text } else { secondary }))
                         // the press is the x's: the card under it took the click as its own, brought the window forward and closed
                         // the preview, and the x never got it; the window closed only at a second try (issue 132)
                         .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
-                            close_window(win);
+                            close_window(win, cx);
                         })),
                 );
             root = root.child(
@@ -714,7 +734,7 @@ impl Render for PreviewView {
                     // on the release, as the taskbar does
                     .on_mouse_up(MouseButton::Middle, cx.listener(move |_, _, _, cx| {
                         if middle_closes(cx) {
-                            close_window(win);
+                            close_window(win, cx);
                         }
                     }))
                     .child(picture_box)
@@ -741,7 +761,7 @@ mod tests {
 
     #[test]
     fn a_wash_keeps_its_colour_and_takes_the_opacity() {
-        let c = with_alpha(gpui_kit::rgb(0x000000).into(), 0.28);
+        let c = with_alpha(gpui::rgb(0x000000).into(), 0.28);
         assert!((c.a - 0.28).abs() < 1e-6);
         assert_eq!(c.l, 0.0);
     }

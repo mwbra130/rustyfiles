@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::App;
+use gpui::App;
 
 const TICK: Duration = Duration::from_millis(10);
 const DEFAULT_LIMIT_MS: u64 = 50;

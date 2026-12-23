@@ -5,7 +5,7 @@
 use crate::t;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{App, Global};
+use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 
 use crate::settings::{LookBackdrop, LookImageTheme};

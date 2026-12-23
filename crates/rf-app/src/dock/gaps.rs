@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
-use gpui_kit::*;
+use gpui::*;
 
 use super::host::{self, MonId};
 

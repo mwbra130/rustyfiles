@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use gpui_kit::*;
+use gpui::{Global, Pixels, Window, px};
 use serde::{Deserialize, Serialize};
 
 pub use rf_i18n::Lang;
@@ -522,35 +522,6 @@ pub enum ToolbarIconSize {
     #[default]
     Medium,
     Large,
-}
-
-impl MenuMaterial {
-    /// For the popups that are not menus (the View flyout, the Status Center: issue 380, they did not follow the setting): what a
-    /// popup that would draw `auto_liquid` glass, and an opaque card in the Explorer look (`explorer`), gets with this material.
-    /// Automatic keeps each one as it was (`None`); another choice gives (glass, backdrop, opaque card).
-    pub fn for_panel(self, auto_liquid: bool, explorer: bool, materials: bool, glass: bool) -> Option<(bool, WindowBackgroundAppearance, bool)> {
-        if self == Self::Automatic {
-            return None;
-        }
-        let (liquid, bg) = self.resolve(auto_liquid, explorer, materials, glass);
-        Some((liquid, bg, bg == WindowBackgroundAppearance::Opaque))
-    }
-
-    /// Whether to draw HyperGlass and what backdrop the popup requests before OS fallback.
-    pub fn resolve(self, auto_liquid: bool, auto_opaque: bool, materials: bool, glass: bool) -> (bool, WindowBackgroundAppearance) {
-        use WindowBackgroundAppearance::{Blurred, MicaAltBackdrop, MicaBackdrop, Opaque, Transparent};
-        match self {
-            Self::Automatic if auto_opaque => (false, Opaque),
-            Self::Automatic if auto_liquid => (true, Transparent),
-            // Keep the legacy popup fill on systems that fall back from Acrylic.
-            Self::Automatic => (false, Blurred),
-            Self::Mica if materials => (false, MicaBackdrop),
-            Self::MicaAlt if materials => (false, MicaAltBackdrop),
-            Self::Acrylic if materials => (false, Blurred),
-            Self::Glass if glass => (true, Transparent),
-            _ => (false, Opaque),
-        }
-    }
 }
 
 /// Hızlı Bakış penceresinin arka planı.
@@ -1393,6 +1364,17 @@ pub struct Settings {
     pub donate_next_ms: i64,
     pub donate_never: bool,
     pub donate_seen: u32,
+    /// A star or coffee strip answered today still has the day to itself on Home.
+    pub strip_answered_ms: i64,
+    /// The Discord invitation on Home (Unix ms). Leaving it unanswered all day counts as "Later".
+    /// The reminder date is cleared on its showing or a permanent answer.
+    pub discord_shown_ms: i64,
+    pub discord_answered_ms: i64,
+    pub discord_next_ms: i64,
+    /// SourceForge and Microsoft Store share one review invitation, independent of the Discord reminder.
+    pub review_shown_ms: i64,
+    pub review_answered_ms: i64,
+    pub review_next_ms: i64,
     /// Quick setup on Home (`suggest`): closed with its ✕ (it is opened again from Settings › Genel), and the items that cannot
     /// be read back and were clicked (the archives' default app is Windows' own choice).
     pub quick_setup_closed: bool,
@@ -1873,6 +1855,10 @@ pub struct Settings {
     /// HyperDownload's page opens in its own window, not in a tab (off; Discord, 2026-12-09: "opens hyperdownload in a separate window,
     /// which could then be enabled or disabled as needed").
     pub hd_own_window: bool,
+    /// Only an installed hyperdrive may start, and only after the user opts in.
+    pub hyperdrive_enabled: bool,
+    /// Preferred drive letters by account name. Mounts only last for this session.
+    pub hyperdrive_letters: std::collections::BTreeMap<String, char>,
     /// Legacy switch migrated into `sidebar_recycle_place = "list"` on load; kept so older files still read cleanly.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sidebar_bin_in_list: bool,
@@ -2012,6 +1998,8 @@ pub struct Settings {
     /// tree when it is shown (its own keys), the left pane and the right one of a split tab. Off: Tab walks the address bar, the tree
     /// and the list, as before.
     pub tab_focus_cycle: bool,
+    /// Win+. opens our emoji panel independently of Start and clipboard history.
+    pub emoji_panel: bool,
     /// A global shortcut force-stops the first removable USB drive, or reconnects a stopped one when there is one (#3065,
     /// `usb_hotkey.rs`). Off by default: stopping a drive can lose unsaved data, so nobody gets it without asking for it.
     pub usb_stop_hotkey: bool,
@@ -2222,8 +2210,7 @@ pub struct Settings {
     /// Win+S and Win+Q open the dock's search (as a click on it) instead of Windows' search, while the Windows key opens our Start.
     /// Off by default: with it off the keys are Windows' own, as they always were.
     pub dock_win_search: bool,
-    /// Win+V opens rustyfiles' own clipboard history instead of Windows' panel (shell mode only, where the keyboard layer takes
-    /// Win+V; off). The history is kept in memory only. See `clip_panel.rs`.
+    /// Win+V and in-memory clipboard history, also beside Explorer. Off independently of Win+.
     pub shell_clip_panel: bool,
     /// The tray icons of the right island stand closer together (18 px a cell instead of 24; off). Issue 34.
     pub dock_tray_compact: bool,
@@ -2520,6 +2507,13 @@ impl Default for Settings {
             donate_next_ms: 0,
             donate_never: false,
             donate_seen: 0,
+            strip_answered_ms: 0,
+            discord_shown_ms: 0,
+            discord_answered_ms: 0,
+            discord_next_ms: 0,
+            review_shown_ms: 0,
+            review_answered_ms: 0,
+            review_next_ms: 0,
             quick_setup_closed: false,
             quick_setup_clicked: Vec::new(),
             tips_off: false,
@@ -2724,6 +2718,8 @@ impl Default for Settings {
             sidebar_recent: 0,
             hd_pinned_top: false,
             hd_own_window: false,
+            hyperdrive_enabled: false,
+            hyperdrive_letters: Default::default(),
             sidebar_bin_in_list: false,
             sidebar_recycle_place: SidebarRecyclePlace::Bottom,
             recycle_pin_position: None,
@@ -2777,6 +2773,7 @@ impl Default for Settings {
             quick_search_bar_moved: None,
             palette_folder_history: true,
             tab_focus_cycle: false,
+            emoji_panel: false,
             usb_stop_hotkey: false,
             usb_stop_hotkey_keys: String::new(),
             dock_enabled: false,
@@ -3018,16 +3015,6 @@ pub fn windows_placeholder_icons_for(is_dir: bool) -> bool {
     windows_placeholder_icons().applies(is_dir)
 }
 
-/// The picture of an item whose own (Windows') icon has not come yet: ours, or when `windows_placeholder_icons` applies to this item
-/// kind an empty box of its size, so that nothing of ours shows for a moment before Windows' icon.
-pub fn loading_icon(icon: gpui_kit::assets::IconName, size: Pixels, color: Hsla, is_dir: bool) -> AnyElement {
-    if windows_placeholder_icons_for(is_dir) {
-        div().size(size).flex_shrink_0().into_any_element()
-    } else {
-        gpui_kit::component::Icon::new(icon).size(size).flex_shrink_0().text_color(color).into_any_element()
-    }
-}
-
 /// Settings › Appearance › "ClearType text" (shown with the Solid material), read where there is no `App` at hand.
 pub fn solid_cleartype() -> bool {
     SOLID_CLEARTYPE.load(Ordering::Relaxed)
@@ -3078,7 +3065,7 @@ pub fn main_window_only(b: BackdropPref) -> bool {
 }
 
 /// Whether Windows gives windows a material (Mica, Mica Alt, Acrylic): from Windows 11 22H2 on (`rf_win::osver`, issue 24). Where it
-/// does not, every window is the "Solid" look and every popup paints itself: see `theme::window_material` and `theme::popup_fill`.
+/// does not, every window is the "Solid" look and every popup paints itself: see `theme::window_material` and `rf_ui::look::Popup`.
 /// `RUSTYFILES_NO_BACKDROP=1` answers "no" on any Windows, to look at that state on a developer's PC. Read once.
 pub fn materials_available() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -21,7 +21,7 @@ impl StartView {
         let letter = size * 13.0 / 28.0;
         let picture = match &self.avatar {
             // (the radius is on the picture itself: a parent's overflow_hidden clips to a rectangle and would leave it square)
-            Some(img) => div().size(px(size)).flex_shrink_0().child(gpui_kit::img(img.clone()).size(px(size)).rounded_full()).into_any_element(),
+            Some(img) => div().size(px(size)).flex_shrink_0().child(gpui::img(img.clone()).size(px(size)).rounded_full()).into_any_element(),
             None => div()
                 .size(px(size))
                 .flex_shrink_0()
@@ -81,7 +81,7 @@ impl StartView {
             .when(on, |d| d.bg(pressed))
             .when(!on, |d| d.hover(move |s| s.bg(hover)))
             .active(move |s| s.bg(pressed))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+            .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
             .child(Icon::new(icon).size(px(icon_size)).text_color(pal.text().hsla()))
     }
 
@@ -126,21 +126,20 @@ impl StartView {
     /// units times the dock's size) with the panel's input in it, at the rectangle `layout.field`. `alpha` is 0 until the glass runs (the
     /// island's own field is the one seen until then).
     ///
-    /// The word and the place to type moved when the field was pressed. The kit's input stood 10 px in from its
-    /// own edge, drew its text at 14 px whatever the dock's size, and its placeholder in the theme's muted colour. So the input is
-    /// given the dock's text size, its inset is taken back, and the word is drawn here, as the island draws it, while nothing is typed
-    /// (the input's own placeholder is empty in this row, `sync_placeholder`). `grow` is the glass's progress: the field widens by it.
+    /// The placeholder keeps the island's colour and shares the caret's origin and text size as the glass widens.
+    /// The input's own placeholder is empty in this row (see `sync_placeholder`).
     pub(super) fn render_row_field(&mut self, layout: Layout, alpha: f32, grow: f32, pal: Palette, cx: &App) -> Div {
         let [x, y, _, h] = layout.field;
         let w = layout.field_width(grow);
         let k = layout.field_k;
+        let font = rf_ui::size::dock_text(k);
         let secondary = pal.text_secondary().hsla();
         // The word stands only where the field has room for it (issue 4995). As a round button
         // the field is only as wide as the logo and the word ran out of the pill and under the
         // pinned launchers.
         let word_text = placeholder_for(FieldAt::Bottom);
         let word = (self.input.read(cx).value().is_empty() && search_word_fits(w / k, word_text)).then(|| {
-            div().absolute().left_0().top_0().bottom_0().flex().items_center().text_size(px(14. * k)).text_color(secondary).child(word_text)
+            div().absolute().left_0().top_0().bottom_0().flex().items_center().text_size(font).text_color(secondary).child(word_text)
         });
         h_flex()
             .absolute()
@@ -155,14 +154,10 @@ impl StartView {
             .overflow_hidden()
             .bg(pal.field_fill().hsla())
             .opacity(alpha)
-            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).flex_shrink_0().text_color(secondary))
+            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).text_color(secondary))
             .child(
                 div().relative().flex_1().min_w_0().h_full().flex().items_center().children(word).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .ml(px(-crate::dock::grow_head::INPUT_INSET))
-                        .child(gpui_kit::component::Sizable::with_size(crate::text_menu::input(&self.input).appearance(false), gpui_kit::component::Size::Size(px(16. * k)))),
+                    rf_ui::size::dock_input(crate::text_menu::input(&self.input).appearance(false).font_family(rf_ui::theme::system_font(cx)), font).flex_1().min_w_0(),
                 ),
             )
     }

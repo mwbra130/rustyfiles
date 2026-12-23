@@ -6,13 +6,12 @@
 
 use std::sync::Arc;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::format;
 use rf_core::recycle_bin::{self, BinSettings, BinSettingsEdit, BinSettingsStore, SaveError, SaveOutcome};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::t;
 use crate::theme::{self, Palette};
@@ -262,7 +261,7 @@ impl Render for BinSettingsDialog {
                             .rounded(px(4.))
                             .when(confirm, |d| d.bg(p.accent))
                             .when(!confirm, |d| d.border_1().border_color(p.text_secondary))
-                            .when(confirm, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))),
+                            .when(confirm, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text))),
                     )
                     .child(div().flex_1().min_w_0().child(if locked { t!("Silme onayını göster (bir ilke tarafından belirlenmiş)") } else { t!("Silme onayını göster") }))
                     .on_click(cx.listener(move |this, _, _, cx| {

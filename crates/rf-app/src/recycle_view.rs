@@ -13,13 +13,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures::{SinkExt, StreamExt};
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::scrollbar::Scrollbar;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::format;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::recycle::RecycleItem;
 
 use crate::actions::{CutItems, DeleteItems, DeletePermanently, ExtendFirst, ExtendLast, ExtendLeft, ExtendNext, ExtendPageDown, ExtendPageUp, ExtendPrev, ExtendRight, InvertSelection, PageDown, PageUp, SelectAll, SelectFirst, SelectLast, SelectLeft, SelectNext, SelectPrev, SelectRight};
@@ -832,7 +831,7 @@ fn button(id: &'static str, icon: L, label: &'static str, enabled: bool, p: &Pal
         .bg(p.hover)
         .when(enabled, |d| d.hover(|s| s.bg(p.pressed)).cursor_pointer())
         .when(!enabled, |d| d.opacity(0.5))
-        .child(Icon::new(icon).size(px(14.)))
+        .child(Icon::new(icon).size(icon::SM))
         .child(label)
 }
 
@@ -892,24 +891,15 @@ const TIP_PICTURE: u32 = 192;
 
 impl Render for BinPictureTip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_window(window);
-        let (dir, entry) = (self.dir.clone(), self.entry.clone());
-        let picture = self.images.update(cx, |c, cx| c.thumbnail(&dir, &entry, TIP_PICTURE, cx));
-        v_flex()
-            .p_2()
-            .gap_1()
-            .max_w(px(TIP_PICTURE as f32 + 16.))
-            .rounded(theme::RADIUS_SM)
-            .border_1()
-            .border_color(p.border)
-            // (solid: the rows showed through the window's see-through fill)
-            .bg({
-                let mut fill = theme::popup_fill(&p).unwrap_or(p.content_bg);
-                fill.a = 1.0;
-                fill
-            })
-            .text_xs()
-            .text_color(p.text_secondary)
+        use rf_ui::tokens::{space, typography};
+        let picture = self.images.update(cx, |c, cx| c.thumbnail(&self.dir, &self.entry, TIP_PICTURE, cx));
+        typography::CAPTION.apply(rf_ui::tooltip::card(cx))
+            .flex()
+            .flex_col()
+            .py(space::SM)
+            .gap(space::XS)
+            .max_w(px(TIP_PICTURE as f32) + space::SM.to_pixels(window.rem_size()) * 2.)
+            .text_color(cx.global::<rf_ui::Theme>().text_secondary)
             .child(match picture {
                 Some(im) => img(im).max_w(px(TIP_PICTURE as f32)).max_h(px(TIP_PICTURE as f32)).object_fit(ObjectFit::Contain).into_any_element(),
                 None => div().size(px(TIP_PICTURE as f32 / 2.)).into_any_element(),
@@ -919,20 +909,25 @@ impl Render for BinPictureTip {
 }
 
 /// The tip for a row, when its item is a picture or a video with a stored copy and thumbnails are on.
-fn picture_tip(images: &Entity<ImageCache>, it: &RecycleItem, cx: &App) -> Option<impl Fn(&mut Window, &mut App) -> AnyView + 'static> {
+fn picture_tip(images: &Entity<ImageCache>, rows: &Rows, i: usize, cx: &App) -> Option<impl Fn(&mut Window, &mut App) -> AnyView + 'static> {
     use crate::icons::Category;
+    let it = &rows[i];
     if it.is_dir || !matches!(row_category(it), Category::Image | Category::Video) || !cx.global::<crate::settings::Settings>().show_thumbnails {
         return None;
     }
-    let path = std::path::PathBuf::from(&it.parsing_path);
-    let (dir, name) = (path.parent()?.to_path_buf(), path.file_name()?.to_str()?.to_string());
-    let entry = rf_core::Entry::new(&name, rf_core::EntryKind::File, 0, 0, 0, 0);
-    let (images, label) = (images.clone(), SharedString::from(it.name.clone()));
+    // The immutable batch keeps the right item through a sort. Build the cache key only on hover.
+    let batch = rows.batches[i / BATCH].clone();
+    let images = images.clone();
     Some(move |_: &mut Window, cx: &mut App| -> AnyView {
-        let (images, dir, entry, name) = (images.clone(), dir.clone(), entry.clone(), label.clone());
+        let item = &batch[i % BATCH];
+        let path = std::path::Path::new(&item.parsing_path);
+        let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+            return cx.new(|_| gpui::EmptyView).into();
+        };
+        let entry = rf_core::Entry::new(file, rf_core::EntryKind::File, 0, 0, 0, 0);
         cx.new(|cx| {
             cx.observe(&images, |_, _, cx| cx.notify()).detach();
-            BinPictureTip { images, dir, entry, name }
+            BinPictureTip { images: images.clone(), dir: dir.to_path_buf(), entry, name: SharedString::from(&item.name) }
         })
         .into()
     })
@@ -1098,7 +1093,7 @@ impl Render for RecycleView {
                 .cursor_pointer()
                 .hover(|s| s.text_color(p.text))
                 .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
-                .when(sort_col == col, |d| d.child(Icon::new(if sort_desc { L::ChevronDown } else { L::ChevronUp }).size(px(12.)).flex_shrink_0()))
+                .when(sort_col == col, |d| d.child(Icon::new(if sort_desc { L::ChevronDown } else { L::ChevronUp }).size(icon::XS)))
                 .on_click(cx.listener(move |this, _, _, cx| this.sort_by(col, cx)));
             let cell = div().relative().h_full().child(label).child(resize);
             if col == Col::Name {
@@ -1135,7 +1130,7 @@ impl Render for RecycleView {
             .items_center()
             .border_b_1()
             .border_color(p.divider)
-            .child(Icon::new(L::Trash).size(px(18.)).text_color(p.text_secondary))
+            .child(Icon::new(L::Trash).size(icon::LG).text_color(p.text_secondary))
             .child(
                 v_flex()
                     .flex_1()
@@ -1152,18 +1147,7 @@ impl Render for RecycleView {
                         div().text_xs().text_color(if *problem { p.danger } else { p.text_secondary }).child(s.clone())
                     })),
             )
-            .child(
-                h_flex()
-                    .w(px(220.))
-                    .h(px(30.))
-                    .px_2()
-                    .gap_1()
-                    .items_center()
-                    .rounded(theme::RADIUS_SM)
-                    .bg(p.hover)
-                    .child(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary))
-                    .child(crate::text_menu::input(&search).appearance(false).cleanable(true)),
-            )
+            .child(crate::text_menu::bin_search(&search, &p))
             .child(
                 button("rb-restore", L::Undo2, t!("Geri yükle"), has_sel && !self.activity.blocked(), &p)
                     .when(has_sel && !self.activity.blocked(), |b| b.on_click(cx.listener(|this, _, _, cx| this.restore_selected(cx)))),
@@ -1211,7 +1195,7 @@ impl Render for RecycleView {
                             let sel = this.selected.contains(&i);
                             let shell_icon = bin_icon(&images, it, cx);
                             let thumb = bin_thumb(&images, it, cx);
-                            let tip = picture_tip(&images, it, cx);
+                            let tip = picture_tip(&images, &this.items, i, cx);
                             h_flex()
                                 .id(("rb", i))
                                 .group("rbrow")
@@ -1236,7 +1220,7 @@ impl Render for RecycleView {
                                             .into_any_element(),
                                         (None, Some(im)) => img(im).size(px(16.)).flex_shrink_0().into_any_element(),
                                         (None, None) => {
-                                            Icon::new(row_icon(it)).size(px(16.)).text_color(theme::kind_color(row_category(it), p.dark)).into_any_element()
+                                            Icon::new(row_icon(it)).size(icon::MD).text_color(theme::kind_color(row_category(it), p.dark)).into_any_element()
                                         }
                                     }),
                                 )
@@ -1413,7 +1397,7 @@ impl Render for RecycleView {
                             let view = me.clone();
                             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                                 // (over the list its own listener hears the move again: the same point twice changes nothing)
-                                if phase == gpui_kit::DispatchPhase::Capture {
+                                if phase == gpui::DispatchPhase::Capture {
                                     let _ = view.update(cx, |v, cx| v.band_moved(ev, cx));
                                 }
                             });
@@ -1446,6 +1430,9 @@ impl Render for RecycleView {
                 // (the wheel stays on its own axis: a plain wheel turned the rows AND moved the columns sideways, which GPUI does for a box
                 // that scrolls only sideways)
                 let width = self.name_width.unwrap_or(MIN_NAME_WIDTH) + self.location_width + self.deleted_width + self.size_width;
+                let show_rows = cx.global::<crate::settings::Settings>().show_scrollbar;
+                let mode = crate::folder_view::scrollbar_mode();
+                let columns_bar = Scrollbar::horizontal("recycle-column-scrollbar", &self.column_scroll, mode);
                 let padding = 2. * (6. + 12.) + 4. * 8. + ROW_PICTURE + if checkboxes { 16. + 8. } else { 0. };
                 div()
                     .relative()
@@ -1456,48 +1443,14 @@ impl Render for RecycleView {
                             v_flex().size_full().min_w(px(width + padding)).child(columns).child(body),
                         ),
                     )
-                    .child(Scrollbar::horizontal(&self.column_scroll).id("recycle-column-scrollbar").mode(crate::folder_view::scrollbar_mode()))
-                    // the rows' own scrollbar, as the file list has it (issue 1442: the Recycle Bin had none, only the wheel scrolled it);
-                    // over the visible part, whatever the columns' sideways scroll
-                    .when(cx.global::<crate::settings::Settings>().show_scrollbar, |d| {
-                        let rows = VisibleRows { rows: self.scroll.clone(), visible: self.column_scroll.clone() };
-                        d.child(Scrollbar::vertical(&rows).id("recycle-scrollbar").mode(crate::folder_view::scrollbar_mode()))
+                    .child(if show_rows { columns_bar.beside_rows(&self.scroll) } else { columns_bar })
+                    // The rows are as wide as all the columns. Keep their bar on the visible edge (issue 1442).
+                    .when(show_rows, |d| {
+                        d.child(Scrollbar::list("recycle-scrollbar", &self.scroll, mode).within_columns(&self.column_scroll))
                     })
                     .into_any_element()
             })
             .children(self.settings.clone())
-    }
-}
-
-/// The rows' scroll for the Recycle Bin's vertical scrollbar, placed over the part of the list that is on screen. The rows are as wide as
-/// all the columns and scroll sideways inside `visible` (the box that holds them), so the rows' own bounds reach past its right edge, and
-/// a scrollbar placed by them was drawn there, cut off (issue 1442). The scrolling itself is the rows'.
-#[derive(Clone)]
-struct VisibleRows {
-    rows: UniformListScrollHandle,
-    visible: ScrollHandle,
-}
-
-impl ScrollbarHandle for VisibleRows {
-    fn viewport_bounds(&self) -> Bounds<Pixels> {
-        let rows = self.rows.viewport_bounds();
-        let shown = self.visible.bounds();
-        if shown.size.width <= px(0.) {
-            return rows;
-        }
-        Bounds { origin: point(shown.origin.x, rows.origin.y), size: size(shown.size.width, rows.size.height) }
-    }
-
-    fn offset(&self) -> Point<Pixels> {
-        self.rows.offset()
-    }
-
-    fn set_offset(&self, offset: Point<Pixels>) {
-        self.rows.set_offset(offset);
-    }
-
-    fn content_size(&self) -> Size<Pixels> {
-        self.rows.content_size()
     }
 }
 
@@ -1574,7 +1527,7 @@ mod tests {
     #[test]
     fn a_zip_in_the_bin_is_drawn_as_an_archive_and_a_folder_as_a_folder() {
         use super::row_icon;
-        use gpui_kit::assets::IconName as L;
+        use rf_ui::IconName as L;
         let mut z = item("belgeler.zip", r"C:\x", 1, 1);
         assert!(matches!(row_icon(&z), L::FileArchive));
         z.name = "foto.JPG".into();

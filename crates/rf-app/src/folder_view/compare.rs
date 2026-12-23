@@ -18,10 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::Icon;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 use rf_core::Location;
 use rf_core::panecompare::{self, ContentCheck, ContentChecks, Item, Mark, Marks};
 use rf_core::treecompare::{self, Side, TreeItem, TreeSource};
@@ -359,7 +358,7 @@ pub(crate) fn badge(mark: Mark, vi: usize) -> Stateful<Div> {
         .flex_shrink_0()
         .px_0p5()
         .child(Icon::new(icon).size(px(13.)).text_color(color))
-        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(words).build(w, cx))
+        .tooltip(move |_, cx| rf_ui::tooltip::label(words, cx))
 }
 
 /// The two files DirectLook compares for an item with `mark` (issue 1912), the left (or top) pane's on the left whichever pane
@@ -379,10 +378,10 @@ pub(crate) fn summary_chips(s: &panecompare::Summary, busy: bool, p: &Palette) -
     }
     if s.total() == 0 {
         return vec![
-            gpui_kit::component::h_flex()
+            rf_ui::h_flex()
                 .gap_1()
                 .items_center()
-                .child(Icon::new(L::CircleCheck).size(px(12.)).text_color(rgb(0x30D158)))
+                .child(Icon::new(L::CircleCheck).size(icon::XS).text_color(rgb(0x30D158)))
                 .child(t!("Klasörler aynı"))
                 .into_any_element(),
         ];
@@ -393,14 +392,14 @@ pub(crate) fn summary_chips(s: &panecompare::Summary, busy: bool, p: &Palette) -
         .map(|(mark, n)| {
             let (icon, color, words) = look(mark);
             let words = if mark == Mark::Differs { t!("Farklı") } else { words };
-            gpui_kit::component::h_flex()
+            rf_ui::h_flex()
                 .id(("cmp-sum", mark as usize))
                 .gap_0p5()
                 .items_center()
                 .text_color(p.text_secondary)
-                .child(Icon::new(icon).size(px(12.)).text_color(color))
+                .child(Icon::new(icon).size(icon::XS).text_color(color))
                 .child(n.to_string())
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(words).build(w, cx))
+                .tooltip(move |_, cx| rf_ui::tooltip::label(words, cx))
                 .into_any_element()
         })
         .collect()
@@ -410,7 +409,7 @@ impl FolderView {
     /// The folder this pane compares: a plain folder, not a search, an archive or a place of the shell.
     pub(crate) fn compared_folder(&self) -> Option<&Path> {
         match self.location() {
-            Location::Path(p) if !crate::archive_view::is_browsable_path(p) => Some(p),
+            Location::Path(p) if !rf_core::hyperdrive::is_cloud(p) && !crate::archive_view::is_browsable_path(p) => Some(p),
             _ => None,
         }
     }
@@ -522,14 +521,14 @@ impl FolderView {
             return Vec::new();
         }
         let chip = |id: &'static str, icon: L, color: Hsla, words: String, tip: Option<String>| {
-            gpui_kit::component::h_flex()
+            rf_ui::h_flex()
                 .id(id)
                 .gap_1()
                 .items_center()
                 .text_color(p.text_secondary)
-                .child(Icon::new(icon).size(px(12.)).text_color(color))
+                .child(Icon::new(icon).size(icon::XS).text_color(color))
                 .child(words)
-                .when_some(tip, |el, tip| el.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)))
+                .when_some(tip, |el, tip| el.tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx)))
                 .into_any_element()
         };
         if t.pending.is_some() || t.found.is_none() {

@@ -9,10 +9,9 @@
 //! A card of its own and not an entry of the Dock page for the reason `status_card.rs` gives: an entry is one control on one field,
 //! and this is a list. The page puts it right under the switch that chooses our control centre.
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use super::cc_model::{self, Quick, Words};
 use crate::settings::{self, Settings};
@@ -41,7 +40,7 @@ pub(crate) fn card(p: &Palette, s: &Settings, live: bool) -> Div {
             .bg(hover)
             .text_sm()
             .when(!shown, |d| d.text_color(secondary))
-            .child(Icon::new(if shown { L::Check } else { L::EyeOff }).size(px(14.)))
+            .child(Icon::new(if shown { L::Check } else { L::EyeOff }).size(icon::SM))
             .child(label)
             .when(live, |d| {
                 d.cursor_pointer().hover(move |d| d.bg(pressed)).on_click(move |_, _, cx| settings::update(cx, move |s| s.dock_cc_hidden = cc_model::with_hidden(&s.dock_cc_hidden, key, shown)))

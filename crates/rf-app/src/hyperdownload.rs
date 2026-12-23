@@ -198,7 +198,7 @@ fn app_path(_exe: &str) -> Option<PathBuf> {
 }
 
 /// Shows a download HyperDownload already has (handed over by the browser) as a card, into the Downloads folder.
-pub fn follow(gid: String, cx: &mut gpui_kit::App) {
+pub fn follow(gid: String, cx: &mut gpui::App) {
     let dir = download_folder(cx.global::<crate::settings::Settings>()).unwrap_or_default();
     download_source(Source::Follow(gid), dir, cx)
 }
@@ -269,7 +269,7 @@ pub fn running() -> Option<Rpc> {
 }
 
 /// "Bağlantıdan indir…": asks for a link (one on the clipboard is filled in) and downloads it into `dir` with HyperDownload.
-pub fn ask_link(dir: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+pub fn ask_link(dir: PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
     use crate::prompt::{Button, Kind};
     let initial = cx.read_from_clipboard().and_then(|c| c.text()).map(|t| t.trim().to_string()).filter(|t| is_link(t)).unwrap_or_default();
     crate::prompt::show(
@@ -415,7 +415,7 @@ type Ask = (String, Vec<(String, u64)>, Vec<usize>, std::sync::mpsc::Sender<Opti
 
 /// Shows the torrent's files as a folder tree with check boxes over a main window (the one in front when it is one); "İndir" sends
 /// the ticked ones (`torrent_choice`). Without a main window the suggested files are taken.
-fn ask_files(name: String, files: Vec<(String, u64)>, suggested: Vec<usize>, reply: std::sync::mpsc::Sender<Option<Vec<usize>>>, cx: &mut gpui_kit::App) {
+fn ask_files(name: String, files: Vec<(String, u64)>, suggested: Vec<usize>, reply: std::sync::mpsc::Sender<Option<Vec<usize>>>, cx: &mut gpui::App) {
     let mains = crate::workspace::main_windows(cx);
     // (only a main window paints the choice: one in front that is Settings or DirectLook would leave the download waiting)
     let win = cx.active_window().filter(|w| mains.iter().any(|m| m.window_id() == w.window_id())).or_else(|| mains.first().copied());
@@ -464,7 +464,7 @@ pub fn base64(data: &[u8]) -> String {
 }
 
 /// A link pasted into a folder (Ctrl+V with a link and no files on the clipboard): asks whether to download it there.
-pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui::App) {
     use crate::prompt::{Button, Kind};
     let Some(win) = cx.active_window() else { return };
     let _ = win.update(cx, move |_, window, cx| {
@@ -486,16 +486,16 @@ pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
 }
 
 /// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
-pub fn download(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn download(url: String, dir: PathBuf, cx: &mut gpui::App) {
     download_source(Source::Link(url), dir, cx)
 }
 
 /// A `.torrent` file's download, into `dir`.
-pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui::App) {
     download_source(Source::TorrentFile(file), dir, cx)
 }
 
-pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
+pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
     let label = match &source {
         Source::Link(u) => label_of(u),
         Source::TorrentFile(p) => p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -521,7 +521,7 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
                 let id = card.load(std::sync::atomic::Ordering::Relaxed);
                 let _ = cx.update(|cx| {
                     let p = path.clone();
-                    let run: std::rc::Rc<dyn Fn(&mut gpui_kit::App)> = std::rc::Rc::new(move |_cx| {
+                    let run: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(move |_cx| {
                         crate::look::ipc::send(crate::look::ipc::Msg::Show(p.clone(), crate::look::ShowOpts::default()), true);
                     });
                     crate::status_center::set_live_action(cx, id, (crate::t!("İzle").to_string(), run));

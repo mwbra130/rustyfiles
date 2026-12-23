@@ -20,6 +20,7 @@ use rf_core::propcols::{self as pc, ChosenColumn, ChosenColumns, PropCache, Prop
 use rf_win::propcols as wp;
 
 use super::*;
+use rf_ui::tokens::icon;
 use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 
 /// The longest one file may take to answer.
@@ -255,6 +256,7 @@ impl FolderView {
     /// Whether the properties of this folder's files are read at all (a local folder): what a sort by a property needs, in any layout.
     pub(super) fn props_local(&self) -> bool {
         let Location::Path(p) = self.location() else { return false };
+        if rf_core::hyperdrive::is_cloud(p) { return false }
         // (network shares are left out: a handler opening files over the network is slow, and the
         // reader's attribute check has no time limit of its own. Asked once per folder, not per frame.)
         let mut memo = self.props.local.borrow_mut();
@@ -331,7 +333,7 @@ impl FolderView {
                     .when(right, |d| d.justify_end())
                     .overflow_hidden()
                     .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(label_of(&col.name)))
-                    .when(sorted.is_some(), |d| d.child(Icon::new(arrow).size(px(12.)).flex_shrink_0().text_color(p.text_secondary)))
+                    .when(sorted.is_some(), |d| d.child(Icon::new(arrow).size(icon::XS).text_color(p.text_secondary)))
                     .on_click(cx.listener(move |this, _, _, cx| this.props_header_click(&n2, cx)))
                     // picked up and dropped on another property column's header: it takes that one's place
                     .on_drag(PropMove(ix), |_, _, _, cx| cx.new(|_| ColumnGhost))

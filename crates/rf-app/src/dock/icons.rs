@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use gpui_kit::RenderImage;
+use gpui::RenderImage;
 use rf_win::dock::IconSource;
 
 /// How many times in all an icon is asked for before the placeholder stays for good.

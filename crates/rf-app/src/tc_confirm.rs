@@ -6,9 +6,9 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::v_flex;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
+use rf_ui::v_flex;
 use rf_win::fileops::Transfer;
 
 use crate::prompt::{Body, Button, Kind, text_box};
@@ -30,7 +30,7 @@ pub(crate) fn target_from_text(text: &str) -> Option<PathBuf> {
 /// Whether a target names a place that is not a folder on a disk, which is not made when it is missing (a phone's folder, an FTP
 /// server): only Windows' engine reaches those.
 fn is_shell_target(p: &Path) -> bool {
-    p.to_string_lossy().starts_with("::") || rf_win::ftp::is_remote(p)
+    rf_core::hyperdrive::is_cloud(p) || p.to_string_lossy().starts_with("::") || rf_win::ftp::is_remote(p)
 }
 
 /// Whether a typed target says where it is by itself: a whole path of a disk or a share, or a shell place. Pure.

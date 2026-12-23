@@ -497,7 +497,7 @@ rustyfiles 建立在其他人的成果之上，一路上借鑑了許多想法。
 
 [Files](https://github.com/files-community/Files) 展示了現代 Windows 檔案管理員可以是什麼樣子。它的功能清單是我們的核對表，它的設定與版面塑造了我們的，而它以 Files 取代 Explorer 作為預設檔案管理員的做法，也引導了我們。感謝 Files 社群。
 
-[GPUI](https://gpui.rs)，即 [Zed](https://github.com/zed-industries/zed) 編輯器的 UI 框架，在 Windows 上以 GPU 繪製 rustyfiles 的每一個像素，並讓如此快速的視窗成為可能。感謝 Zed 團隊的建置與分享，也感謝 [Longbridge](https://github.com/longbridge/gpui-kit) 提供 gpui-kit 這套我們所依賴的元件。
+[GPUI](https://gpui.rs)，即 [Zed](https://github.com/zed-industries/zed) 編輯器的 UI 框架，在 Windows 上以 GPU 繪製 rustyfiles 的每一個像素，並讓如此快速的視窗成為可能。感謝 Zed 團隊的建置與分享，也感謝 [Longbridge](https://github.com/longbridge) 提供我們在早期版本中使用的元件。
 
 DirectLook 承襲 macOS Quick Look 的理念，而 [QuickLook](https://github.com/QL-Win/QuickLook)（由 Paddy Xu 製作）率先將它帶到 Windows。rarchive 的 RAR 格式是從 Alexander Roshal 的 UnRAR 原始碼中學來的。
 

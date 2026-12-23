@@ -498,7 +498,7 @@ rustyfiles baut auf der Arbeit anderer Menschen auf und hat unterwegs viele Idee
 
 [Files](https://github.com/files-community/Files) zeigte, wie ein moderner Dateimanager für Windows aussehen kann. Sein Funktionsumfang war unsere Checkliste, seine Einstellungen und sein Layout haben unsere geprägt, und sein Ansatz, den Explorer als Standard-Dateimanager zu ersetzen, hat unseren geleitet. Danke an die Files-Community.
 
-[GPUI](https://gpui.rs), das UI-Framework des Editors [Zed](https://github.com/zed-industries/zed), zeichnet unter Windows jeden Pixel von rustyfiles auf der GPU und macht ein so schnelles Fenster möglich. Danke an das Zed-Team für den Bau und das Teilen, und an [Longbridge](https://github.com/longbridge/gpui-kit) für gpui-kit, die Komponenten, auf denen wir aufbauen.
+[GPUI](https://gpui.rs), das UI-Framework des Editors [Zed](https://github.com/zed-industries/zed), zeichnet unter Windows jeden Pixel von rustyfiles auf der GPU und macht ein so schnelles Fenster möglich. Danke an das Zed-Team für den Bau und das Teilen, und an [Longbridge](https://github.com/longbridge) für die Komponenten, die wir in früheren Versionen verwendet haben.
 
 DirectLook folgt der Idee von macOS Quick Look und von [QuickLook](https://github.com/QL-Win/QuickLook) von Paddy Xu, das sie als Erstes unter Windows brachte. rarchive hat das RAR-Format aus dem UnRAR-Quellcode von Alexander Roshal gelernt.
 

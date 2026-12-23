@@ -52,32 +52,35 @@ pub enum Noted {
     Apps,
 }
 
-/// Whether a name or an identity names the Windows lock screen app: its program and its package both carry `LockApp`.
-/// Locking the PC runs it in front, so without this it is noted like an app the user chose and stands in the recent
-/// apps after unlocking (issue 4161). It is never a recent app and it cannot be started from the island either.
-fn is_lock_screen(text: &str) -> bool {
-    text.to_lowercase().contains("lockapp")
+/// Whether a name or an identity names a Windows shell surface that is never a recent app. The lock screen carries
+/// `LockApp` in its program and its package: locking the PC runs it in front, so without this it is noted like an app
+/// the user chose and stands in the recent apps after unlocking (issue 4161). Windows Search carries `SearchHost`
+/// the same way: opening Search runs it in front and it then stood in the recent apps (issue 5111). Neither is an
+/// app the user chose and neither can be started from the island either.
+fn is_never_recent(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.contains("lockapp") || text.contains("searchhost")
 }
 
-/// Whether the dock app is the lock screen, by its key or its name or what it starts.
-fn app_is_lock_screen(app: &DockApp) -> bool {
-    is_lock_screen(&app.key)
-        || is_lock_screen(&app.name)
+/// Whether the dock app is such a shell surface, by its key or its name or what it starts.
+fn app_is_never_recent(app: &DockApp) -> bool {
+    is_never_recent(&app.key)
+        || is_never_recent(&app.name)
         || app.launch.as_ref().is_some_and(|launch| match launch {
-            super::model::Launch::Exe { path, .. } | super::model::Launch::Link(path) => is_lock_screen(&path.to_string_lossy()),
-            super::model::Launch::Packaged(id) => is_lock_screen(id),
+            super::model::Launch::Exe { path, .. } | super::model::Launch::Link(path) => is_never_recent(&path.to_string_lossy()),
+            super::model::Launch::Packaged(id) => is_never_recent(id),
         })
 }
 
-/// Whether a remembered app is the lock screen, by its key or the name and identities its pin keeps.
-fn recent_is_lock_screen(recent: &Recent) -> bool {
-    is_lock_screen(&recent.key)
-        || is_lock_screen(&recent.app.name)
-        || recent.app.aumid.as_deref().is_some_and(is_lock_screen)
-        || recent.app.exe.as_deref().is_some_and(is_lock_screen)
+/// Whether a remembered app is such a shell surface, by its key or the name and identities its pin keeps.
+fn recent_is_never_recent(recent: &Recent) -> bool {
+    is_never_recent(&recent.key)
+        || is_never_recent(&recent.app.name)
+        || recent.app.aumid.as_deref().is_some_and(is_never_recent)
+        || recent.app.exe.as_deref().is_some_and(is_never_recent)
         || match &recent.app.launch {
-            LaunchRec::Exe { path, .. } | LaunchRec::Link { path } => is_lock_screen(&path.to_string_lossy()),
-            LaunchRec::Packaged { id } => is_lock_screen(id),
+            LaunchRec::Exe { path, .. } | LaunchRec::Link { path } => is_never_recent(&path.to_string_lossy()),
+            LaunchRec::Packaged { id } => is_never_recent(id),
         }
 }
 
@@ -85,11 +88,11 @@ fn recent_is_lock_screen(recent: &Recent) -> bool {
 /// newest first and at most [`KEPT`] long. An app that cannot be started again is not kept.
 pub fn note(list: &mut Vec<Recent>, items: &[DockItem], now_ms: u64) -> Noted {
     let before: Vec<String> = list.iter().map(|r| r.key.clone()).collect();
-    // a lock screen entry saved before this rule is dropped rather than kept standing
-    list.retain(|r| !recent_is_lock_screen(r));
+    // a shell surface entry saved before this rule is dropped rather than kept standing
+    list.retain(|r| !recent_is_never_recent(r));
     for item in items {
         let DockItem::App(app) = item else { continue };
-        if !app.running() || app_is_lock_screen(app) {
+        if !app.running() || app_is_never_recent(app) {
             continue;
         }
         match list.iter_mut().find(|r| r.key == app.key) {
@@ -133,7 +136,7 @@ fn same_app(a: &DockApp, r: &Recent) -> bool {
 pub fn idle(list: &[Recent], items: &[DockItem], elsewhere: &[String], limit: usize) -> Vec<DockApp> {
     let shown: Vec<&DockApp> = items.iter().filter_map(|i| if let DockItem::App(a) = i { Some(a) } else { None }).collect();
     list.iter()
-        .filter(|r| !recent_is_lock_screen(r) && !elsewhere.contains(&r.key) && !shown.iter().any(|a| same_app(a, r)))
+        .filter(|r| !recent_is_never_recent(r) && !elsewhere.contains(&r.key) && !shown.iter().any(|a| same_app(a, r)))
         .take(limit)
         .map(|r| {
             let pin = r.app.to_pinned();
@@ -171,7 +174,7 @@ pub fn load(path: &Path, exists: impl Fn(&Path) -> bool) -> Vec<Recent> {
     let mut apps: Vec<Recent> = file
         .apps
         .into_iter()
-        .filter(|r| !recent_is_lock_screen(r))
+        .filter(|r| !recent_is_never_recent(r))
         .filter(|r| match &r.app.launch {
             LaunchRec::Exe { path, .. } | LaunchRec::Link { path } => exists(path),
             LaunchRec::Packaged { .. } => true,
@@ -272,6 +275,31 @@ mod tests {
         list.push(saved);
         assert!(idle(&list, &[], &[], SHOWN).iter().all(|a| a.name != "LockApp"), "never shown");
         let dir = std::env::temp_dir().join(format!("rf-recents-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(FILE);
+        save(&path, &list).unwrap();
+        assert_eq!(keys(&load(&path, |_| true)), ["a"], "dropped on load");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(note(&mut list, &[], 300), Noted::Apps);
+        assert_eq!(keys(&list), ["a"], "dropped on note");
+    }
+
+    #[test]
+    fn windows_search_is_never_a_recent_app() {
+        let mut list = Vec::new();
+        // opening Search puts SearchHost in front: it is not noted and the app beside it still is (issue 5111)
+        assert_eq!(note(&mut list, &[app("SearchHost", false, &[1], true), app("a", false, &[2], true)], 100), Noted::Apps);
+        assert_eq!(keys(&list), ["a"]);
+        assert_eq!(idle(&list, &[], &[], SHOWN).iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        // an entry saved before this rule leaves on the next note and on load: its name is Search and only
+        // the program it starts carries SearchHost
+        let mut saved = list[0].clone();
+        saved.key = r"c:\windows\systemapps\microsoftwindows.client.cbs_cw5n1h2txyewy\searchhost.exe".into();
+        saved.app.name = "Search".into();
+        saved.used_ms = 200;
+        list.push(saved);
+        assert!(idle(&list, &[], &[], SHOWN).iter().all(|a| a.name != "Search"), "never shown");
+        let dir = std::env::temp_dir().join(format!("rf-recents-search-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join(FILE);
         save(&path, &list).unwrap();

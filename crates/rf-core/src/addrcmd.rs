@@ -50,6 +50,14 @@ pub fn decide(text: &str, places: &[PathBuf], exists: &dyn Fn(&Path) -> bool) ->
     if readings.is_empty() { Intent::Neither } else { Intent::Command(readings) }
 }
 
+/// Text typed into the address field that can only be a search: a name pattern with `*` or `?` ("*jpg", "report?.docx") and no
+/// folder and no space in it ("notepad *.txt" stays a command). No path may hold those characters, so it used to end in "folder
+/// not found" (issue 5247).
+pub fn is_name_pattern(text: &str) -> bool {
+    let t = text.trim();
+    !t.is_empty() && t.contains(['*', '?']) && !t.contains(['\\', '/', ':']) && !t.contains(char::is_whitespace) && !looks_like_url(t)
+}
+
 /// `https://example.com`, `mailto:x`-style text is never a program. (The field has no web behaviour of its own: such text goes the
 /// way every other missing path goes.)
 pub fn looks_like_url(t: &str) -> bool {
@@ -300,6 +308,19 @@ pub fn tidy_typed_path(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_name_pattern_in_the_address_field_is_a_search() {
+        // issue 5247
+        assert!(super::is_name_pattern("*jpg"));
+        assert!(super::is_name_pattern(" report?.docx "));
+        assert!(!super::is_name_pattern("notepad *.txt"), "a command with a pattern argument stays a command");
+        assert!(!super::is_name_pattern("Documents"), "a plain name is a place or a command");
+        assert!(!super::is_name_pattern(r"C:\*.jpg"), "with a folder in it, it stays the path way");
+        assert!(!super::is_name_pattern(r"\\?\C:\x"), "the long path prefix is no pattern");
+        assert!(!super::is_name_pattern("https://example.com/?q=1"));
+        assert!(!super::is_name_pattern(""));
+    }
+
 
     /// Issue 2203: a link in Settings did nothing. An address is no shell item and has no folder.
     #[test]

@@ -33,7 +33,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::grow::Corner;
 use rf_win::dock::grow_panels;
 use rf_win::dock::layout::Rect;
@@ -217,12 +217,9 @@ struct StartHooks {
 
 impl Hooks for StartHooks {
     fn on_open(&self, dark: bool, cx: &mut App) {
-        // the input field's colours come from the component theme: make it the panel's tone
-        apply_input_theme(dark, cx);
         let _ = self.handle.update(cx, |v, window, cx| v.on_open(dark, window, cx));
     }
-    fn on_reopen(&self, dark: bool, cx: &mut App) {
-        apply_input_theme(dark, cx);
+    fn on_reopen(&self, _dark: bool, cx: &mut App) {
         let _ = self.handle.update(cx, |v, window, cx| v.on_reopen(window, cx));
     }
     fn on_shown(&self, dark: bool, cx: &mut App) {
@@ -607,6 +604,24 @@ pub fn palette(cx: &App) -> Palette {
     Palette::of(panel(cx).map_or_else(|| dark_now(cx), |p| p.dark))
 }
 
+/// An accent or font update must keep the open panel's tone (issue 4160).
+pub(crate) fn panel_theme(cx: &App) -> Option<crate::theme::Palette> {
+    panel(cx).filter(|p| p.open.is_some()).map(|p| panel_palette(p.dark))
+}
+
+fn panel_palette(dark: bool) -> crate::theme::Palette {
+    if super::look::follows_app_theme() {
+        // One bar's hints take the app's colours. Start's input sits on the panel's own glass.
+        let mut palette = super::look::app_theme(dark);
+        palette.dark = dark;
+        palette
+    } else if dark {
+        crate::theme::Palette::dark()
+    } else {
+        crate::theme::Palette::light()
+    }
+}
+
 fn open_panel(id: PanelId, cx: &mut App) {
     super::sys_menu::close(CloseCause::ForegroundLost, cx);
     // the dock whose island asked is the one the panel sits above: everything below asks about THAT monitor
@@ -689,6 +704,9 @@ fn open_panel(id: PanelId, cx: &mut App) {
         p.serial
     };
     start_state_changed(id, true, cx);
+    // Reversing the close animation can reopen Start in a different tone.
+    let palette = panel_palette(dark);
+    palette.install(cx.global::<rf_ui::Theme>().font_family.clone(), cx);
     if reversal {
         hooks.on_reopen(dark, cx);
     } else {
@@ -1180,15 +1198,4 @@ pub fn only_panels_left(cx: &App) -> bool {
     mine.extend(super::lang_hint::window_ids(cx));
     let open: Vec<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
     crate::shell::cover::only_these_left(&open, &mine, &crate::shell::cover::window_ids(cx))
-}
-
-/// The component theme (the text field's colours) follows the panel's tone, not the app's theme setting: the dock process has no
-/// other component to disagree.
-fn apply_input_theme(dark: bool, cx: &mut App) {
-    use gpui_kit::component::theme::{Theme, ThemeMode};
-    Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-    Theme::update(cx, |t| t.background = gpui_kit::transparent_black());
-    if std::path::Path::new(r"C:\Windows\Fonts\SegUIVar.ttf").exists() {
-        Theme::update(cx, |t| t.font_family = "Segoe UI Variable Text".into());
-    }
 }

@@ -19,7 +19,7 @@ mod view;
 
 use std::time::Duration;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::hyperisland::{self as rules, Activity, Form, Island};
 use rf_win::dock::hyperisland::notice::{Action, Notice};
 use rf_win::dock::layout::Rect;

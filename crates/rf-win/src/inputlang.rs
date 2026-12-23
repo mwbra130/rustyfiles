@@ -18,6 +18,8 @@
 //! asked of the IME's own window of the keyboard's thread (`ImmGetDefaultIMEWnd`, `WM_IME_CONTROL`), as the language bar's helpers do;
 //! the question is sent with a short time limit and gives up on a window that does not answer, so a hung program costs nothing.
 
+pub mod search;
+
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LCIDToLocaleName, LOCALE_SISO639LANGNAME2, LOCALE_SLOCALIZEDDISPLAYNAME};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;

@@ -574,7 +574,7 @@ rustyfiles опирается на труд других людей и по пу
 
 [GPUI](https://gpui.rs), UI-фреймворк редактора [Zed](https://github.com/zed-industries/zed), рисует каждый пиксель rustyfiles
 в Windows на GPU и делает возможным окно такой скорости. Спасибо команде Zed за то, что создала его и поделилась им,
-а также [Longbridge](https://github.com/longbridge/gpui-kit) за gpui-kit, компоненты, на которых мы строим.
+а также [Longbridge](https://github.com/longbridge) за компоненты, которые мы использовали в предыдущих версиях.
 
 DirectLook следует идее macOS Quick Look, а [QuickLook](https://github.com/QL-Win/QuickLook) от Paddy Xu первым принёс её
 в Windows. rarchive изучил формат RAR по исходному коду UnRAR Александра Рошаля.

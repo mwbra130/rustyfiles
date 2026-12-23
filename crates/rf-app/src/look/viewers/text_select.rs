@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use gpui_kit::{HighlightStyle, Hsla};
+use gpui::{HighlightStyle, Hsla};
 
 /// A place in the text: a line, and a byte offset in that line as it is drawn (tabs opened to four spaces). [`END`] is the end of
 /// the line, however long the line is in the file.
@@ -199,9 +199,9 @@ mod tests {
 
     #[test]
     fn the_selection_splits_the_colours_under_it() {
-        let red = HighlightStyle { color: Some(gpui_kit::rgb(0xff0000).into()), ..Default::default() };
-        let blue = HighlightStyle { color: Some(gpui_kit::rgb(0x0000ff).into()), ..Default::default() };
-        let bg: Hsla = gpui_kit::rgb(0x00ff00).into();
+        let red = HighlightStyle { color: Some(gpui::rgb(0xff0000).into()), ..Default::default() };
+        let blue = HighlightStyle { color: Some(gpui::rgb(0x0000ff).into()), ..Default::default() };
+        let bg: Hsla = gpui::rgb(0x00ff00).into();
         let sel = |s: HighlightStyle| HighlightStyle { background_color: Some(bg), ..s };
         let out = with_selection(vec![(0..4, red), (6..10, blue)], 2..8, bg);
         assert_eq!(out, vec![(0..2, red), (2..4, sel(red)), (4..6, sel(HighlightStyle::default())), (6..8, sel(blue)), (8..10, blue)]);

@@ -501,7 +501,7 @@ rustyfiles repose sur le travail d'autres personnes et a emprunté beaucoup d'id
 
 [Files](https://github.com/files-community/Files) a montré à quoi peut ressembler un gestionnaire de fichiers moderne pour Windows. Son jeu de fonctionnalités nous a servi de liste de contrôle, ses paramètres et sa mise en page ont façonné les nôtres, et son approche pour remplacer l'Explorateur comme gestionnaire de fichiers par défaut a guidé la nôtre. Merci à la communauté Files.
 
-[GPUI](https://gpui.rs), le framework d'interface de l'éditeur [Zed](https://github.com/zed-industries/zed), dessine chaque pixel de rustyfiles sous Windows sur le GPU, et rend possible une fenêtre aussi rapide. Merci à l'équipe de Zed pour l'avoir construit et partagé, et à [Longbridge](https://github.com/longbridge/gpui-kit) pour gpui-kit, les composants sur lesquels nous nous appuyons.
+[GPUI](https://gpui.rs), le framework d'interface de l'éditeur [Zed](https://github.com/zed-industries/zed), dessine chaque pixel de rustyfiles sous Windows sur le GPU, et rend possible une fenêtre aussi rapide. Merci à l'équipe de Zed pour l'avoir construit et partagé, et à [Longbridge](https://github.com/longbridge) pour les composants que nous utilisions dans les versions précédentes.
 
 DirectLook reprend l'idée de Quick Look sur macOS, et [QuickLook](https://github.com/QL-Win/QuickLook) de Paddy Xu, qui l'a apporté en premier sous Windows. rarchive a appris le format RAR à partir du code source d'UnRAR d'Alexander Roshal.
 

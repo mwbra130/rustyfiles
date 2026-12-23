@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::look::Popup;
 use rf_core::Entry;
 use rf_win::dock::island;
 use rf_win::dock::layout::Rect;
@@ -665,6 +666,7 @@ impl Render for HoverTipView {
             return div().size_full().into_any_element();
         };
         let p = Palette::for_window(window);
+        let surface = if self.glass.is_some() { Popup::Glass } else { Popup::Card };
         let card = crate::folder_view::item_tip_card(&d.entry, d.path.as_ref(), d.folder_size.clone(), &d.media, d.git, &p, window, self.tip_w);
         let probe = self.probe.clone();
         let generation = self.generation;
@@ -676,7 +678,7 @@ impl Render for HoverTipView {
             .flex_col()
             .items_start()
             .rounded(theme::RADIUS)
-            .bg(self.glass.as_ref().map_or(p.card_bg, |g| glass_watch::panel_fill(p.dark, g.fallback())))
+            .bg(p.popup_fill(surface, self.glass.as_ref()))
             .border_1()
             .border_color(p.border)
             .px(px(10.))

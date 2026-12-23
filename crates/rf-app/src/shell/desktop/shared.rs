@@ -10,7 +10,7 @@
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::desktop::store::Store;
 
 use super::view::DesktopView;

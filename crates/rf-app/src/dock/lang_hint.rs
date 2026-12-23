@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::lang_hint::{self as rules, Anchor, SwitchWatch};
 use rf_win::dock::layout::Rect;
 use rf_win::dock::panel as geo;

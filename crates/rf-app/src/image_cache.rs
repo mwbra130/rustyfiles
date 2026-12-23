@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui_kit::*;
+use gpui::*;
 use rf_core::Entry;
 use rf_win::thumbs::{Bgra, Kind, Request, Response, ThumbPool, folder_has_own_icon, has_unique_icon};
 
@@ -126,6 +126,10 @@ fn file_picture_key(pane: bool, dir: &Path, name: &str, modified_ms: &impl Hash,
     // (a program's or a shortcut's picture is asked for again after F5, as its row icon is)
     let generation = if rf_win::thumbs::has_own_picture(name) { FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
     key_of(&[&(if pane { "pane" } else { "thumb" }), &dir, &name, modified_ms, &size, &generation])
+}
+
+fn shell_state_key(parsing: &str, px: u32, state: u8, fit: Option<u32>) -> u64 {
+    key_of(&[&"shell-state", &parsing, &px, &state, &fit])
 }
 
 /// Changes when the icons of customised folders are to be asked for again (`refresh_folder_icons`).
@@ -907,16 +911,20 @@ impl ImageCache {
 
     /// [`shell_icon_state`](Self::shell_icon_state) for a picture drawn `px` big in the interface's pixels (see [`Self::shell_icon_ui`]).
     pub fn shell_icon_state_ui(&mut self, parsing: &str, px: u32, state: u8, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        self.shell_icon_state(parsing, ui_px(px), state, cx)
+        self.shell_icon_state(parsing, ui_px(px), state, None, cx)
     }
 
     /// [`shell_icon`](Self::shell_icon) for a place whose picture depends on a state the shell keeps (the Recycle Bin: full or empty).
     /// The state is part of the key, so a picture made for one state is never shown for the other and a change of state asks the
     /// shell again; `shell_icon` itself keeps one picture for ever.
-    pub fn shell_icon_state(&mut self, parsing: &str, px: u32, state: u8, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
-        let key = key_of(&[&"shell-state", &parsing, &px, &state]);
-        let path = std::path::PathBuf::from(parsing);
-        let r = self.lookup(key, || Request::new(key, path, px, Kind::Thumbnail), true);
+    /// The desktop gives the box in physical pixels so even a larger shell bitmap is filtered before painting.
+    pub fn shell_icon_state(&mut self, parsing: &str, px: u32, state: u8, fit: Option<u32>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let key = shell_state_key(parsing, px, state, fit);
+        let r = self.lookup(key, || {
+            let mut req = Request::new(key, PathBuf::from(parsing), px, Kind::Thumbnail);
+            req.fit = fit;
+            req
+        }, true);
         self.evict_over_budget();
         self.release_evicted(cx);
         r
@@ -1216,6 +1224,17 @@ mod tests {
     }
     use std::collections::HashMap;
     use std::path::Path;
+
+    #[test]
+    fn a_fitted_system_icon_keeps_its_own_size_and_state() {
+        use super::shell_state_key;
+        let key = shell_state_key("bin", 48, 1, Some(48));
+        assert_eq!(key, shell_state_key("bin", 48, 1, Some(48)));
+        assert_ne!(key, shell_state_key("bin", 48, 1, None));
+        assert_ne!(key, shell_state_key("bin", 48, 1, Some(36)));
+        assert_ne!(key, shell_state_key("bin", 60, 1, Some(60)));
+        assert_ne!(key, shell_state_key("bin", 48, 2, Some(48)));
+    }
 
     /// A row's icon is asked at the pixels it is drawn at, so that Windows hands over the drawing made for that size.
     #[test]

@@ -18,7 +18,7 @@ use crate::dock::backdrop::IslandGlass;
 use crate::dock::cal_view::{self, CalView};
 use crate::dock::host::{Kind, MonId};
 use crate::dock::notif_view::{self, NotifView};
-use gpui_kit::*;
+use gpui::*;
 
 /// The clock's panel.
 pub const CALENDAR: PanelId = PanelId("calendar");

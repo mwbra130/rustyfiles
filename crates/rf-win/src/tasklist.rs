@@ -130,7 +130,7 @@ pub fn is_helper(title: &str, width: i32, height: i32, minimized: bool, seen_rea
     !minimized && (crate::switcher::rules::is_speck(width, height) && !seen_real || title.is_empty() && (width <= 0 || height <= 0))
 }
 
-fn cloaked(h: HWND) -> bool {
+pub(crate) fn cloaked(h: HWND) -> bool {
     let mut v: u32 = 0;
     unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4) }.is_ok() && v != 0
 }

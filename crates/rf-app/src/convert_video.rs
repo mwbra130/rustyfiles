@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use gpui_kit::gpui::{App, SharedString, Window};
-use gpui_kit::assets::IconName as L;
+use gpui::{App, SharedString, Window};
+use rf_ui::IconName as L;
 use rf_convert::video::{self, VideoJob, VideoOptions, VideoQuality, VideoTarget};
 
 use crate::fluent_menu::{Item, MenuIcon};

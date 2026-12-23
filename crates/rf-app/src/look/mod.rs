@@ -14,8 +14,7 @@ pub mod window;
 
 use std::path::PathBuf;
 
-use gpui_kit::component::TitleBar;
-use gpui_kit::*;
+use gpui::*;
 
 use crate::look::config::LookSettings;
 use crate::settings::LookBackdrop;
@@ -163,17 +162,17 @@ impl LookManager {
                 (f32::from(b.origin.x) - work.x).abs() < 2.0 && (f32::from(b.origin.y) - work.y).abs() < 2.0
             })
             .map(|d| d.id());
-        let options = WindowOptions {
+        let options = gpui::WindowOptions {
             display_id,
-            window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(r.x), px(r.y)), size: gpui_kit::size(px(r.w), px(r.h)) })),
-            window_min_size: Some(gpui_kit::size(px(320.), px(180.))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(r.x), px(r.y)), size: gpui::size(px(r.w), px(r.h)) })),
+            window_min_size: Some(gpui::size(px(320.), px(180.))),
             window_background: backdrop(&s),
             focus: s.look_focus_on_open,
-            ..TitleBar::window_options()
+            ..rf_ui::title_bar::window_options()
         };
         // (a name of its own on Linux: the compositor's rules can float the preview instead of tiling it beside the list, issue 2)
         #[cfg(target_os = "linux")]
-        let options = WindowOptions { app_id: Some("com.rustyfiles.directlook".into()), ..options };
+        let options = gpui::WindowOptions { app_id: Some("com.rustyfiles.directlook".into()), ..options };
         let show_in_taskbar = s.look_show_in_taskbar;
         match cx.open_window_sync(options, move |window, cx| {
             let hwnd = window::hwnd_of(window);

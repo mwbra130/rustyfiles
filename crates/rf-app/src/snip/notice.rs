@@ -8,10 +8,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use super::finish::{self, Made};
 use super::plan::{self, Headline, Outcome, TextRead};
@@ -256,7 +255,7 @@ impl Render for NoticeView {
                     .justify_center()
                     .rounded_full()
                     .bg(if good { look.accent } else { look.pal.field_fill().hsla() })
-                    .child(Icon::new(mark).size(px(16.)).text_color(if good { look.on_accent } else { look.pal.text().hsla() })),
+                    .child(Icon::new(mark).size(icon::MD).text_color(if good { look.on_accent } else { look.pal.text().hsla() })),
             )
             .child(
                 v_flex()
@@ -314,7 +313,7 @@ impl Render for NoticeView {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .active(move |s| s.bg(pressed))
-                    .child(Icon::new(L::X).size(px(14.)).text_color(look.pal.text_secondary().hsla()))
+                    .child(Icon::new(L::X).size(icon::SM).text_color(look.pal.text_secondary().hsla()))
                     .on_click(cx.listener(|_, _, _, cx| cx.defer(super::close_notice))),
             )
     }

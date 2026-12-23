@@ -3,17 +3,19 @@
 //! inside the app they travel as `PathBuf`s, so backslashes that `Path::join` adds are
 //! normalized here. Blocking: call off the UI thread.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use rf_core::Entry;
 use windows::Win32::Networking::WinInet::{
     FTP_TRANSFER_TYPE_BINARY, FtpCreateDirectoryW, FtpDeleteFileW, FtpFindFirstFileW, FtpGetFileW, FtpPutFileW, FtpRemoveDirectoryW,
     FtpRenameFileW, FtpSetCurrentDirectoryW, INTERNET_DEFAULT_FTP_PORT,
     INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_PASSIVE, INTERNET_FLAG_RELOAD, INTERNET_OPEN_TYPE_PRECONFIG,
-    INTERNET_SERVICE_FTP, InternetCloseHandle, InternetConnectW, InternetFindNextFileW, InternetOpenW,
+    INTERNET_SERVICE_FTP, InternetCloseHandle, InternetConnectW, InternetFindNextFileW, InternetGetLastResponseInfoA, InternetOpenW,
 };
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PSTR};
 
 use crate::wide::wide;
 
@@ -71,6 +73,64 @@ impl FtpUrl {
     }
 }
 
+/// A name and a password.
+type Login = (String, String);
+
+/// What an address says about signing in: its server, and the name and password in it.
+type Key = (String, u16, Option<String>, Option<String>);
+
+/// Logins the user typed ([`set_login`]), until the program closes; never written anywhere. Every operation opens a connection of its
+/// own, so one that were forgotten after the listing would be asked for again by each download.
+fn logins() -> &'static Mutex<HashMap<Key, Login>> {
+    static LOGINS: OnceLock<Mutex<HashMap<Key, Login>>> = OnceLock::new();
+    LOGINS.get_or_init(Default::default)
+}
+
+impl FtpUrl {
+    /// The whole login of the address, so that one typed again with another password is tried as typed.
+    fn key(&self) -> Key {
+        (self.host.to_ascii_lowercase(), self.port, self.user.clone(), self.pass.clone())
+    }
+
+    /// `host`, or `host:port` when it is not FTP's own port.
+    fn server(&self) -> String {
+        if self.port == INTERNET_DEFAULT_FTP_PORT { self.host.clone() } else { format!("{}:{}", self.host, self.port) }
+    }
+}
+
+/// Signs in with `user` and `password` from now on, wherever `url`'s server is used with the login `url` has (or lacks).
+pub fn set_login(url: &str, user: String, password: String) {
+    if let Some(u) = FtpUrl::parse(url) {
+        logins().lock().unwrap().insert(u.key(), (user, password));
+    }
+}
+
+/// A server wants a login before its folder can be listed (issues 2149, 4785). Carried in the listing's error text, as an SFTP
+/// server's question is; the address stays out of it, for it can hold a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub url: String,
+    pub server: String,
+    /// The name in the address: only the password is asked for.
+    pub user: Option<String>,
+    /// The server's answer to a password that was sent, when there was one.
+    pub refused: Option<String>,
+}
+
+const MARK: &str = "\u{1}ftp:";
+
+impl Question {
+    /// The question the error text of the listing of `url` carries, if it carries one.
+    pub fn decode(error: &str, url: &str) -> Option<Question> {
+        let refused = match error.strip_prefix(MARK)?.split_once('\n')? {
+            ("wrong", answer) => Some(answer.to_string()),
+            _ => None,
+        };
+        let u = FtpUrl::parse(url)?;
+        Some(Question { url: url.to_string(), server: u.server(), user: u.user, refused })
+    }
+}
+
 struct Handle(*mut core::ffi::c_void);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -111,22 +171,77 @@ fn last_err(what: &str) -> std::io::Error {
     std::io::Error::new(e.kind(), format!("{what}: {}", describe(e)))
 }
 
+/// Why there is no connection.
+enum Refused {
+    /// The server answered no. `login`: it wants a login, or another one than it was given.
+    Server { answer: String, login: bool, error: std::io::Error },
+    Other(std::io::Error),
+}
+
+impl From<Refused> for std::io::Error {
+    fn from(r: Refused) -> Self {
+        match r {
+            Refused::Server { error, .. } | Refused::Other(error) => error,
+        }
+    }
+}
+
+/// Whether a connection that failed with `code` failed for want of the right login. An anonymous one that is not let in is told so
+/// by WinINet in the same words as a server that is full or takes no unencrypted login: there the server's answer decides.
+fn wants_login(code: i32, answer: &str, anonymous: bool) -> bool {
+    match code {
+        12013 | 12014 => !answer.starts_with("421"),
+        12003 | 12015 => anonymous && ["530", "430", "332", "532"].iter().any(|c| answer.starts_with(c)),
+        _ => false,
+    }
+}
+
+/// The last line the server answered with, short and without control characters: it is shown to the user.
+fn last_answer() -> String {
+    let (mut code, mut buf) = (0u32, vec![0u8; 4096]);
+    let mut len = buf.len() as u32;
+    if unsafe { InternetGetLastResponseInfoA(&mut code, Some(PSTR(buf.as_mut_ptr())), &mut len) }.is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf[..(len as usize).min(buf.len())]).into_owned();
+    let last = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
+    last.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
 /// (session, connection) — the session must outlive the connection; keep both.
 fn connect(u: &FtpUrl) -> std::io::Result<(Handle, Handle)> {
+    Ok(sign_in(u, logins().lock().unwrap().get(&u.key()).cloned())?)
+}
+
+/// [`connect`] with the login the user typed, or without one with the address's.
+fn sign_in(u: &FtpUrl, typed: Option<Login>) -> Result<(Handle, Handle), Refused> {
     let agent = wide("rustyfiles");
     let session = Handle(unsafe { InternetOpenW(PCWSTR(agent.as_ptr()), INTERNET_OPEN_TYPE_PRECONFIG.0, PCWSTR::null(), PCWSTR::null(), 0) });
     if session.0.is_null() {
-        return Err(last_err("InternetOpen"));
+        return Err(Refused::Other(last_err("InternetOpen")));
     }
     let host = wide(&u.host);
-    let user = u.user.as_deref().map(wide);
-    let pass = u.pass.as_deref().map(wide);
+    let (user, pass) = match &typed {
+        Some((user, pass)) => (Some(user.as_str()), Some(pass.as_str())),
+        None => (u.user.as_deref(), u.pass.as_deref()),
+    };
+    let (user, pass) = (user.map(wide), pass.map(wide));
     let p = |w: &Option<Vec<u16>>| w.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
     let conn = Handle(unsafe {
         InternetConnectW(session.0, PCWSTR(host.as_ptr()), u.port, p(&user), p(&pass), INTERNET_SERVICE_FTP, INTERNET_FLAG_PASSIVE, None)
     });
     if conn.0.is_null() {
-        return Err(last_err(crate::tr::tr("FTP bağlantısı")));
+        let what = crate::tr::tr("FTP bağlantısı");
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or_default();
+        let error = last_err(what);
+        if !matches!(code, 12003 | 12013..=12015) {
+            return Err(Refused::Other(error));
+        }
+        let answer = last_answer();
+        let login = wants_login(code, &answer, user.is_none());
+        // (the server's own words: WinINet has one text for a full server and for one that takes only encrypted logins)
+        let error = if login || answer.is_empty() { error } else { std::io::Error::other(format!("{what}: {answer}")) };
+        return Err(Refused::Server { answer, login, error });
     }
     Ok((session, conn))
 }
@@ -136,6 +251,29 @@ pub fn list(url: &str) -> std::io::Result<Vec<Entry>> {
     let u = parsed(url)?;
     let (_s, conn) = connect(&u)?;
     list_on(&conn, &u.path)
+}
+
+/// [`list`] for a folder on show: the error is a [`Question`] when the server wants a login.
+pub fn list_or_ask(url: &str) -> std::io::Result<Vec<Entry>> {
+    let u = parsed(url)?;
+    let typed = logins().lock().unwrap().get(&u.key()).cloned();
+    match sign_in(&u, typed.clone()) {
+        Ok((_s, conn)) => list_on(&conn, &u.path),
+        Err(Refused::Server { answer, login, error }) => {
+            // a refused login is not tried again (unless another folder's question was answered meanwhile): a server may turn a name
+            // away without asking for its password, and the next refresh has to ask for another
+            let mut kept = logins().lock().unwrap();
+            if typed.is_some() && kept.get(&u.key()) == typed.as_ref() {
+                kept.remove(&u.key());
+            }
+            if !login {
+                return Err(error);
+            }
+            let sent = typed.is_some() || u.pass.as_ref().is_some_and(|p| !p.is_empty());
+            Err(std::io::Error::other(format!("{MARK}{}\n{answer}", if sent { "wrong" } else { "ask" })))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn parsed(url: &str) -> std::io::Result<FtpUrl> {
@@ -402,6 +540,84 @@ mod tests {
         for bad in ["", ".", "..", "a/b", r"a\b", r"..\..\evil", "C:evil", "CON", "nul.txt", "foo.", "foo ", "a\0b"] {
             assert!(safe_leaf_name(bad).is_err(), "expected {bad:?} to be rejected");
         }
+    }
+
+    #[test]
+    fn only_a_refused_login_asks_for_one() {
+        // what WinINet and the servers said when they were tried
+        assert!(wants_login(12014, "530 Login incorrect.", false));
+        assert!(wants_login(12015, "530 Login incorrect.", true), "no anonymous login");
+        assert!(wants_login(12003, "530 This server does not allow anonymous", true));
+        assert!(!wants_login(12015, "421 Too many connections", true));
+        assert!(!wants_login(12014, "421 Too many connections", false));
+        assert!(!wants_login(12003, "530 Non-anonymous sessions must use encryption.", false), "no password would help");
+        assert!(!wants_login(12003, "503 Use AUTH first.", true));
+        assert!(!wants_login(12029, "", true), "no server there");
+    }
+
+    #[test]
+    fn a_question_leaves_the_password_out_of_its_text() {
+        let q = Question::decode(&format!("{MARK}ask\n"), "ftp://me@h:2121/a").unwrap();
+        assert_eq!((q.server.as_str(), q.user.as_deref(), q.refused), ("h:2121", Some("me"), None));
+        let q = Question::decode(&format!("{MARK}wrong\n530 No"), "ftp://h/a").unwrap();
+        assert_eq!((q.server.as_str(), q.user, q.refused.as_deref()), ("h", None, Some("530 No")));
+        assert_eq!(Question::decode("FTP: 530 No", "ftp://h/a"), None);
+    }
+
+    /// A server that answers logins only, for as many connections as come; `me` with the password `right` gets in.
+    fn login_server() -> u16 {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut out = s.try_clone().unwrap();
+                    let _ = out.write_all(b"220 hi\r\n");
+                    let mut user = String::new();
+                    for line in BufReader::new(s).lines().map_while(Result::ok) {
+                        let answer = match line.split_once(' ').unwrap_or((&line, "")) {
+                            ("USER", "stranger") => "530 No such user.",
+                            ("USER", u) => {
+                                user = u.to_string();
+                                "331 password please"
+                            }
+                            ("PASS", "right") if user == "me" => "230 in",
+                            ("PASS", _) => "530 Login incorrect.",
+                            _ => "500 no",
+                        };
+                        if out.write_all(format!("{answer}\r\n").as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// Issues 2149 and 4785: a server that wants a login said "wrong password" and nothing asked for one.
+    #[test]
+    fn a_login_is_asked_for_and_then_used_by_everything() {
+        let port = login_server();
+        for url in [format!("ftp://127.0.0.1:{port}/d"), format!("ftp://me@127.0.0.1:{port}/d")] {
+            let asked = || Question::decode(&list_or_ask(&url).unwrap_err().to_string(), &url);
+            assert_eq!(asked().expect("asks").refused, None, "{url}: nothing was typed yet");
+            // (a transfer to it cannot ask: it says what is wrong in words)
+            assert!(Question::decode(&list(&url).unwrap_err().to_string(), &url).is_none());
+            set_login(&url, "me".into(), "bad".into());
+            assert_eq!(asked().expect("asks again").refused.as_deref(), Some("530 Login incorrect."));
+            assert_eq!(asked().expect("asks").refused, None, "a refused login is not kept");
+            set_login(&url, "stranger".into(), "right".into());
+            assert!(list_or_ask(&url).unwrap_err().to_string().contains("530 No such user."), "the server's own words");
+            assert_eq!(asked().expect("asks again").refused, None, "a name turned away is not kept either");
+            set_login(&url, "me".into(), "right".into());
+            assert!(connect(&parsed(&url).unwrap()).is_ok());
+            assert!(connect(&parsed(&child_url(&url, "a.txt")).unwrap()).is_ok(), "an item of the folder");
+            assert!(asked().is_none(), "signed in: what fails now is the listing, which this server has not");
+        }
+        // an address typed with a password of its own is tried as typed
+        assert!(connect(&parsed(&format!("ftp://me:bad@127.0.0.1:{port}/d")).unwrap()).is_err());
     }
 
     /// Needs a local server: `python -m pyftpdlib -p 2121 -d <dir>` and RF_FTP_TEST=ftp://127.0.0.1:2121

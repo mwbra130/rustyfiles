@@ -2,8 +2,8 @@
 //! Turkish system — or tab), quoted fields are parsed, the first row is the header. The first
 //! 2 000 rows; the table scrolls both ways.
 
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 
 use crate::look::viewer::{Prepared, Probe, Viewer};
 

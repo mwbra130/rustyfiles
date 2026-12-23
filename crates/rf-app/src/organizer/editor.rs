@@ -4,14 +4,13 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::organize::rule::parse_ext_list;
 use rf_core::organize::summary::{SizeUnit, show_path};
 use rf_core::organize::{Action, Cmp, Condition, Dest, FileFact, FileKind, Join, NameOp, ProtectedPaths, Rule, RuleProblem, TEMPLATE_VARS, TimeField};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::select_box::{Choice, select_box_fill, select_box_h};
 use crate::t;
@@ -508,7 +507,7 @@ fn checkbox(id: &'static str, label: SharedString, on: bool, p: &Palette) -> Sta
                 .border_1()
                 .border_color(if on { p.accent } else { p.text_tertiary })
                 .when(on, |d| d.bg(p.accent))
-                .when(on, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))),
+                .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text))),
         )
         .child(label)
 }
@@ -532,8 +531,8 @@ fn button(id: &'static str, label: &'static str, primary: bool, p: &Palette) -> 
         .child(label)
 }
 
-fn input_box(input: &Entity<InputState>, p: &Palette) -> Div {
-    div().h(px(32.)).px_2().flex().items_center().rounded(theme::RADIUS_SM).bg(p.content_bg).border_1().border_color(p.border).child(crate::text_menu::input(input).appearance(false))
+fn input_box(input: &Entity<InputState>, p: &Palette) -> rf_ui::input::Input {
+    crate::text_menu::input(input).form(p.content_bg)
 }
 
 fn label(p: &Palette, text: &'static str) -> Div {
@@ -720,8 +719,8 @@ impl Render for EditorView {
                             .cursor_pointer()
                             .tab_index(0)
                             .hover(|s| s.bg(p.hover))
-                            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Koşulu kaldır")).build(w, cx))
-                            .child(Icon::new(L::X).size(px(14.)))
+                            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Koşulu kaldır"), cx))
+                            .child(Icon::new(L::X).size(icon::SM))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if i < this.conds.len() {
                                     this.conds.remove(i);
@@ -853,7 +852,7 @@ impl Render for EditorView {
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .child(Icon::new(L::Sparkles).size(px(14.)).flex_shrink_0().text_color(p.accent))
+                                .child(Icon::new(L::Sparkles).size(icon::SM).text_color(p.accent))
                                 .child(div().flex_shrink_0().text_color(p.text_secondary).child(e.label))
                                 .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(e.text)),
                         )
@@ -889,7 +888,7 @@ impl Render for EditorView {
             .items_center()
             .border_b_1()
             .border_color(p.divider)
-            .child(Icon::new(L::WandSparkles).size(px(18.)).text_color(p.text_secondary))
+            .child(Icon::new(L::WandSparkles).size(icon::LG).text_color(p.text_secondary))
             .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(if self.id == 0 { t!("Yeni kural") } else { t!("Kuralı düzenle") }));
         let footer = h_flex()
             .px_6()
@@ -945,7 +944,7 @@ impl Render for EditorView {
 
 #[cfg(test)]
 mod tests {
-    // (not `super::*`: the glob of the UI kit above carries its own `test` attribute)
+    // Explicit imports keep GPUI's test attribute from shadowing #[test].
     use super::{FIELD_COL, Field, UNIT_COL, value_hint};
 
     /// Each field's example is what is typed for that field: a number for a size and for a number of days, nothing for the kinds

@@ -8,7 +8,7 @@
 //!
 //! The names are the Turkish source texts, translated where they are drawn (`crate::i18n::t`), as the old page list was.
 
-use gpui_kit::assets::IconName as L;
+use rf_ui::IconName as L;
 
 use crate::settings_view::Page;
 

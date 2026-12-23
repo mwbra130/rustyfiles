@@ -1,13 +1,10 @@
-//! Watching the glass engine for a surface of ours that sits on it (a dock island, a popup menu): the small state machine that decides
-//! between "the glass is there" and "paint a plain fill of your own", and the popup's own use of it.
-//!
-//! The decisions are in [`Machine`] (pure: the engine's report and the time are arguments). The dock's islands wrap it in
-//! `dock::backdrop::IslandGlass` (with retries); [`PopupGlass`] is the popup's: it attaches the popup window once, watches the engine
-//! and, when the engine fails, keeps the plain fill until the popup closes (a popup is short-lived, a retry would only flicker).
+//! The dock retries lost glass. Popups keep their plain panel until they close.
+//! This module owns the native attachments and the dock's separate material policy.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use gpui_kit::{Context, Task, Window, WindowBackgroundAppearance};
+use gpui::{Context, Task, Window, WindowBackgroundAppearance};
+use rf_ui::glass::{Phase as PopupPhase, poll_every};
 use rf_win::glass::GlassState;
 
 /// How long to wait before trying again after the 1st, 2nd and 3rd failure. After the third retry fails the surface keeps its own fill
@@ -96,59 +93,42 @@ impl Machine {
     }
 }
 
-/// What a popup paints over the glass and what it paints until the glass is there. Over the glass it is only a wash (the picture
-/// behind is blurred under it, and the sheet's menus are dense frosted glass, not clear): black at 28 % in the dark theme, white at
-/// 45 % in the light one. While there is no glass (starting, failed) it is a plain panel, dark `0x1C1C1E` at 82 % and light
-/// `0xF5F5F7` at 86 %: a popup is never see-through with nothing behind it.
-pub fn panel_fill(dark: bool, fallback: bool) -> gpui_kit::Hsla {
-    let (rgb, a) = match (dark, fallback) {
-        (true, true) => (0x1C1C1E, 0.82),
-        (false, true) => (0xF5F5F7, 0.86),
-        (true, false) => (0x000000, 0.28),
-        (false, false) => (0xFFFFFF, 0.45),
-    };
-    let mut c: gpui_kit::Hsla = gpui_kit::rgb(rgb).into();
-    // when glass is disabled via `RUSTYFILES_NO_BACKDROP` the plain panel is all there ever is: opaque, so that it reads
-    c.a = if fallback && !crate::settings::glass_available() { 1.0 } else { a };
-    c
+pub fn panel_fill(dark: bool, fallback: bool) -> gpui::Hsla {
+    rf_ui::glass::panel_fill(dark, fallback, crate::settings::glass_available(), None)
 }
 
 /// [`panel_fill`] for the dock's popups: with Settings > Dock > "Flat background" a popup that has no glass is a solid panel, not
 /// the dense see-through one (there is nothing blurred behind it, and the switch asks for no glass at all).
-pub fn dock_panel_fill(dark: bool, fallback: bool) -> gpui_kit::Hsla {
-    let flat = crate::dock::look::plain() || crate::dock::look::popup_no_glass();
-    if crate::dock::look::follows_app_theme() && fallback {
+pub fn dock_panel_fill(dark: bool, fallback: bool) -> gpui::Hsla {
+    let plain = crate::dock::look::plain();
+    let flat = plain || crate::dock::look::popup_no_glass();
+    if crate::dock::look::follows_app_theme() {
+        if !fallback {
+            let theme_dark = match crate::settings::theme_override() {
+                crate::settings::ThemePref::Light => false,
+                crate::settings::ThemePref::Dark | crate::settings::ThemePref::Black => true,
+                crate::settings::ThemePref::System => dark,
+            };
+            return rf_ui::glass::panel_fill(dark, false, true, crate::themes::popup_card(theme_dark));
+        }
         let p = crate::dock::look::app_theme(dark);
-        let (rgb, _) = crate::dock::look::solid_bar_rgb(&p);
-        let mut c: gpui_kit::Hsla = gpui_kit::rgb(rgb).into();
-        c.a = if crate::dock::look::plain() || !crate::settings::glass_available() { 1.0 } else { 0.94 };
+        let mut c = if !flat && p.custom_card {
+            p.card_bg
+        } else {
+            gpui::rgb(crate::dock::look::solid_bar_rgb(&p).0).into()
+        };
+        c.a = if plain || !crate::settings::glass_available() { 1.0 } else { rf_ui::tokens::popup::DOCK_WASH };
         return c;
     }
     flat_panel_fill(dark, fallback, flat)
 }
 
-fn flat_panel_fill(dark: bool, fallback: bool, flat: bool) -> gpui_kit::Hsla {
+fn flat_panel_fill(dark: bool, fallback: bool, flat: bool) -> gpui::Hsla {
     let mut c = panel_fill(dark, fallback);
     if fallback && flat {
         c.a = 1.0;
     }
     c
-}
-
-/// How long a popup whose glass is still starting goes without its plain fill (issue 2147). The engine draws its first frame some
-/// 25 ms after the window is attached, and the watch that tells the view comes every 50 ms: the plain fill was the first thing seen
-/// on every opening (the Start panel opened dark and flat, then turned to glass). Only a glass that is still not running after this
-/// long gets the plain fill, as one that failed does at once.
-pub const STARTING_CLEAR_MS: u64 = 250;
-
-/// Whether a popup paints its plain fill: not over a running glass, not while its glass is starting (for [`STARTING_CLEAR_MS`]),
-/// always when the glass failed or was never attached. Pure.
-pub fn popup_plain(phase: Phase, starting_ms: u64) -> bool {
-    match phase {
-        Phase::Running => false,
-        Phase::Starting => starting_ms >= STARTING_CLEAR_MS,
-        Phase::Failed { .. } => true,
-    }
 }
 
 /// The glass behind one popup window (menu level, dropdown list, flyout). Lives in the popup's view: dropping it, or [`release`],
@@ -157,12 +137,8 @@ pub fn popup_plain(phase: Phase, starting_ms: u64) -> bool {
 /// [`release`]: PopupGlass::release
 pub struct PopupGlass {
     hwnd: isize,
-    machine: Machine,
+    phase: PopupPhase,
     started: Instant,
-    /// The engine has been told about the window (and must be told to let go of it).
-    attached: bool,
-    /// Failed or never attached: the popup keeps its plain fill and the engine is not asked again.
-    gave_up: bool,
 }
 
 impl PopupGlass {
@@ -227,9 +203,7 @@ impl PopupGlass {
         }
         // (a window kept from an earlier glass may still carry its capture exclusion: issue 2125)
         rf_win::glass::lift_leftover_exclusion(hwnd);
-        let mut g = PopupGlass { hwnd, machine: Machine::default(), started: Instant::now(), attached: false, gave_up: true };
-        g.machine.attach_failed(0);
-        g
+        PopupGlass { hwnd, phase: PopupPhase::Failed, started: Instant::now() }
     }
 
     fn start_with(hwnd: isize, dark: bool, round: bool) -> PopupGlass {
@@ -237,11 +211,9 @@ impl PopupGlass {
     }
 
     fn start_with_options(hwnd: isize, dark: bool, round: bool, shaped: Option<rf_win::glass::GlassOptions>) -> PopupGlass {
-        let mut g = PopupGlass { hwnd, machine: Machine::default(), started: Instant::now(), attached: false, gave_up: false };
+        let mut g = PopupGlass { hwnd, phase: PopupPhase::Failed, started: Instant::now() };
         // (respect `RUSTYFILES_NO_BACKDROP` without tying HyperGlass to Windows 11's `DWMWA_SYSTEMBACKDROP_TYPE`, see `dock/backdrop.rs`)
         if hwnd == 0 || !crate::settings::glass_available() {
-            g.machine.attach_failed(0);
-            g.gave_up = true;
             return g;
         }
         crate::glass::set_liquid_popup(hwnd, true);
@@ -257,7 +229,7 @@ impl PopupGlass {
             None => rf_win::glass::attach(hwnd, dark),
         };
         if attached {
-            g.attached = true;
+            g.phase = PopupPhase::Starting;
         } else {
             let why = match rf_win::glass::state(hwnd) {
                 GlassState::Failed(why) => why,
@@ -266,59 +238,51 @@ impl PopupGlass {
             log::warn!("popup glass: {why}");
             crate::glass::note_failure(&why);
             rf_win::glass::detach(hwnd); // clears the failed entry
-            g.machine.attach_failed(0);
-            g.gave_up = true;
         }
         g
     }
 
     /// True while the popup has to paint its plain fill (the glass failed or never was, or has been starting for too long).
     pub fn fallback(&self) -> bool {
-        popup_plain(self.machine.phase, self.started.elapsed().as_millis() as u64)
+        self.phase.fallback()
     }
 
-    /// Nothing more to watch (the glass failed for good).
     pub fn done(&self) -> bool {
-        self.gave_up
+        self.phase == PopupPhase::Failed
     }
 
-    /// The glass runs: it is looked at slowly (a lost device is noticed within half a second); before that, quickly.
-    pub fn settled(&self) -> bool {
-        self.machine.settled()
-    }
-
-    /// One look at the engine. True when the popup's picture has to change (its fill appeared or went).
-    pub fn tick(&mut self) -> bool {
-        if self.gave_up || !self.attached {
+    fn tick(&mut self) -> bool {
+        if self.done() {
             return false;
         }
-        let before = self.fallback();
-        let now_ms = self.started.elapsed().as_millis() as u64;
-        match self.machine.observe(&rf_win::glass::state(self.hwnd), now_ms) {
-            Act::GiveUp(why) => {
-                log::warn!("popup glass: giving up, the popup keeps its own fill: {why}");
+        let report = match rf_win::glass::state(self.hwnd) {
+            GlassState::Running => PopupPhase::Running,
+            GlassState::Starting => PopupPhase::Starting,
+            GlassState::Failed(why) => {
+                log::warn!("popup glass: {why}");
                 crate::glass::note_failure(&why);
-                self.release_glass();
-                self.gave_up = true;
+                PopupPhase::Failed
             }
-            // (a popup never waits for a retry: it has given up above, for good)
-            Act::Retry | Act::Nothing => {}
-        }
-        before != self.fallback()
-    }
-
-    fn release_glass(&mut self) {
-        if self.attached {
+            GlassState::Off => {
+                log::warn!("popup glass: the engine no longer holds this window");
+                PopupPhase::Failed
+            }
+        };
+        if report == PopupPhase::Failed {
             rf_win::glass::detach(self.hwnd);
-            self.attached = false;
         }
+        self.phase.observe(report, self.started.elapsed())
     }
 
     /// Takes the glass off the window and the liquid mark with it. Safe to call twice, and without glass.
     pub fn release(&mut self) {
-        self.release_glass();
+        if !self.done() {
+            rf_win::glass::detach(self.hwnd);
+            self.phase = PopupPhase::Failed;
+        }
         if self.hwnd != 0 {
             crate::glass::set_liquid_popup(self.hwnd, false);
+            self.hwnd = 0;
         }
     }
 }
@@ -496,32 +460,11 @@ impl Drop for WindowGlass {
     }
 }
 
-/// How often a popup looks at the engine: quickly until the glass runs, then slowly.
-pub fn poll_every(settled: bool) -> Duration {
-    Duration::from_millis(if settled { 500 } else { 50 })
-}
-
-/// A background task of a popup's view that watches its glass and redraws the view when its fill appears or goes. It ends when the
-/// glass is given up or the view is gone (dropping the task stops it too).
 pub fn watch<T: 'static>(cx: &mut Context<T>, glass: fn(&mut T) -> Option<&mut PopupGlass>) -> Task<()> {
-    cx.spawn(async move |this, cx| {
-        loop {
-            let Ok((more, settled)) = this.update(cx, |t, cx| match glass(t) {
-                Some(g) => {
-                    if g.tick() {
-                        cx.notify();
-                    }
-                    (!g.done(), g.settled())
-                }
-                None => (false, true),
-            }) else {
-                break;
-            };
-            if !more {
-                break;
-            }
-            cx.background_executor().timer(poll_every(settled)).await;
-        }
+    rf_ui::glass::watch(cx, move |view| {
+        let g = glass(view)?;
+        let changed = g.tick();
+        Some((g.phase, changed))
     })
 }
 
@@ -591,25 +534,6 @@ mod tests {
     }
 
     #[test]
-    fn a_popup_without_glass_paints_a_plain_fill_and_over_glass_a_wash() {
-        let near = |c: gpui_kit::Hsla, a: f32| (c.a - a).abs() < 1e-6;
-        // no glass yet (or never): the plain panel, dark 0x1C1C1E at 82 %, light 0xF5F5F7 at 86 %
-        let (d, l) = (panel_fill(true, true), panel_fill(false, true));
-        assert!(near(d, 0.82) && near(l, 0.86));
-        let (d, l) = (gpui_kit::Rgba::from(d), gpui_kit::Rgba::from(l));
-        let ch = |v: u32| v as f32 / 255.0;
-        for (got, want) in [(d.r, ch(0x1C)), (d.g, ch(0x1C)), (d.b, ch(0x1E)), (l.r, ch(0xF5)), (l.g, ch(0xF5)), (l.b, ch(0xF7))] {
-            assert!((got - want).abs() < 0.004, "{got} vs {want}");
-        }
-        // over the glass: black at 28 % (dark), white at 45 % (light)
-        let (d, l) = (panel_fill(true, false), panel_fill(false, false));
-        assert!(near(d, 0.28) && near(l, 0.45));
-        assert_eq!((d.l, l.l), (0.0, 1.0));
-        // the fallback is always the denser one: a popup is never see-through with nothing behind it
-        assert!(panel_fill(true, true).a > panel_fill(true, false).a && panel_fill(false, true).a > panel_fill(false, false).a);
-    }
-
-    #[test]
     fn with_a_flat_dock_a_popup_without_glass_is_solid_and_one_over_glass_is_not_touched() {
         for dark in [true, false] {
             assert_eq!(flat_panel_fill(dark, true, true).a, 1.0);
@@ -626,21 +550,5 @@ mod tests {
         g.release();
         g.release();
         assert!(!crate::glass::liquid(0));
-    }
-
-    #[test]
-    fn a_popup_looks_quickly_until_the_glass_runs() {
-        assert!(poll_every(false) < poll_every(true));
-    }
-
-    /// Issue 2147: a popup opens without its plain fill while its glass starts, and gets the fill only when the glass failed or has
-    /// not come in a quarter of a second.
-    #[test]
-    fn a_starting_glass_does_not_show_the_plain_fill_first() {
-        assert!(!popup_plain(Phase::Starting, 0), "the first frames of an opening");
-        assert!(!popup_plain(Phase::Starting, STARTING_CLEAR_MS - 1));
-        assert!(popup_plain(Phase::Starting, STARTING_CLEAR_MS), "a glass that does not come");
-        assert!(!popup_plain(Phase::Running, 10_000));
-        assert!(popup_plain(Phase::Failed { at_ms: 0 }, 0), "a failed glass: the fill at once");
     }
 }

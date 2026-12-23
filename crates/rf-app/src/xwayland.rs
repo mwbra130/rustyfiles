@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::{App, GraphicalEnvironment, WindowBounds, WindowingRequest};
+use gpui::{App, GraphicalEnvironment, WindowBounds, WindowingRequest};
 
 use crate::workspace::WindowStart;
 

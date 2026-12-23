@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::*;
+use gpui::*;
 
 /// The kept rows of `key`, when there are `n` of them (a dialog whose rows changed since does not get stale ones).
 pub fn rows(cx: &App, key: &str, n: usize) -> Option<Vec<usize>> {
@@ -43,7 +43,7 @@ pub fn prepare(cx: &App, key: &str, cells: &[&Rc<Cell<usize>>]) -> (crate::promp
     let (check, keep) = check();
     let key = key.to_string();
     let reset = kept.then(|| crate::prompt::SideButton {
-        icon: gpui_kit::assets::IconName::RotateCcw,
+        icon: rf_ui::IconName::RotateCcw,
         tip: crate::t!("Varsayılanı sıfırla").into(),
         run: Rc::new(move |cx: &mut App| {
             for (c, v) in &first {

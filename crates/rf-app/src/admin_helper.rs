@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::{App, AppContext, SharedString};
+use gpui::{App, AppContext, SharedString};
 use parking_lot::Mutex;
 
 use crate::t;

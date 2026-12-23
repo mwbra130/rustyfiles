@@ -10,10 +10,9 @@
 
 use std::sync::mpsc::Sender;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::t;
 use crate::theme::{self, Palette};
@@ -275,8 +274,8 @@ impl ChoiceView {
                 .items_center()
                 .justify_center()
                 .when(on, |d| d.bg(p.accent))
-                .when(mark == Mark::All, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text)))
-                .when(mark == Mark::Some, |d| d.child(Icon::new(L::Minus).size(px(12.)).text_color(p.accent_text)));
+                .when(mark == Mark::All, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text)))
+                .when(mark == Mark::Some, |d| d.child(Icon::new(L::Minus).size(icon::XS).text_color(p.accent_text)));
             let chevron = div()
                 .id(("tc-chev", n))
                 .size(px(18.))
@@ -287,7 +286,7 @@ impl ChoiceView {
                 .rounded(px(4.))
                 .when(folder, |d| {
                     d.hover(|s| s.bg(p.hover))
-                        .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(px(14.)).text_color(p.text_secondary))
+                        .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(icon::SM).text_color(p.text_secondary))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             cx.stop_propagation();
                             v.tree.open[n] = !v.tree.open[n];

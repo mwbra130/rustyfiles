@@ -109,6 +109,32 @@ pub fn letter_present(letter: char) -> bool {
     l.is_ascii_uppercase() && unsafe { GetLogicalDrives() } & (1 << (l as u32 - 'A' as u32)) != 0
 }
 
+/// The WinFsp installer normally writes the 32-bit registry view. A leftover
+/// key alone cannot supply the FUSE layer to a native rclone process.
+pub fn winfsp_installed() -> bool {
+    let dll = if cfg!(target_arch = "aarch64") { "winfsp-a64.dll" } else { "winfsp-x64.dll" };
+    [r"SOFTWARE\WOW6432Node\WinFsp", r"SOFTWARE\WinFsp"].iter().any(|key| {
+        windows_registry::LOCAL_MACHINE.open(*key).and_then(|k| k.get_string("InstallDir"))
+            .map(PathBuf::from).is_ok_and(|dir| dir.is_absolute() && dir.join("bin").join(dll).is_file())
+    })
+}
+
+fn free_letters(present: u32, reserved: u32) -> Vec<char> {
+    // A zero mask is a failed GetLogicalDrives call. Leave A through C alone.
+    if present == 0 { return Vec::new(); }
+    ('D'..='Z').rev().filter(|&c| (present | reserved) & letter_bit(c).unwrap() == 0).collect()
+}
+
+/// A disconnected network mapping can come back at sign-in. Keep its letter
+/// even when it is missing from the current drive mask.
+pub fn free_mount_letters(reserved: u32) -> Vec<char> {
+    let remembered = windows_registry::CURRENT_USER.open("Network")
+        .and_then(|k| k.keys().map(|keys| keys.filter(|key| key.len() == 1)
+            .filter_map(|key| key.chars().next().and_then(letter_bit)).fold(0, |m, bit| m | bit)))
+        .unwrap_or_default();
+    free_letters(drive_mask(), reserved | remembered | hidden() | policy_hidden())
+}
+
 /// Lists drive letters. Volume info can stall on disconnected network / empty optical drives,
 /// so call this off the UI thread.
 pub fn list_drives() -> Vec<Drive> {
@@ -316,6 +342,16 @@ pub fn external_bus(letter: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{letter_bit, letters_of_mask, list_drives_except, mask_of_letters, policy_hidden};
+
+    #[test]
+    fn mounts_skip_used_reserved_and_system_letters() {
+        let c = letter_bit('C').unwrap();
+        assert_eq!(super::free_letters(c, 0)[0], 'Z');
+        assert_eq!(super::free_letters(c | mask_of_letters(&["Z", "X"]), mask_of_letters(&["Y", "W"]))[0], 'V');
+        assert_eq!(super::free_letters(c, !15), ['D']);
+        assert!(super::free_letters(c, !7).is_empty());
+        assert!(super::free_letters(0, 0).is_empty());
+    }
 
     /// Network paths are slow without touching the network; a file on the system disk is not.
     #[test]

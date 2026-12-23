@@ -7,12 +7,11 @@
 
 use std::sync::Arc;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::propcols::{self as pc, Category, ChooserRow, ChosenColumns};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::propcols::{Listing, PropInfo};
 
 use crate::folder_view::prop_cols;
@@ -258,16 +257,8 @@ impl Render for ChooserView {
                             .gap_3()
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("Sütunları seç")))
                             .child(
-                                div()
-                                    .h(px(34.))
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .rounded(theme::RADIUS_SM)
-                                    .bg(p.content_bg)
-                                    .border_1()
-                                    .border_color(p.accent)
-                                    .child(crate::text_menu::input(&self.input).appearance(false).prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary))),
+                                crate::text_menu::input(&self.input).dialog(p.content_bg, p.accent)
+                                    .prefix(Icon::new(L::Search).size(icon::SM).text_color(p.text_secondary)),
                             ),
                     )
                     .child(list)

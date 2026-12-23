@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::parts::{Part, Why};
 
@@ -242,7 +242,7 @@ pub fn poll(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    // (not `super::*`: the glob of gpui_kit up there brings a `test` of its own that would shadow `#[test]`)
+    // Explicit imports keep GPUI's test attribute from shadowing #[test].
     use super::{AtomicU64, Duration, Instant, Mutex, NOTED, PAGE_GIVES_UP, FILE, Part, Why, decode, encode, merge, note, why_of_fault, wants_looking, write_ordered};
     use std::sync::atomic::Ordering;
 

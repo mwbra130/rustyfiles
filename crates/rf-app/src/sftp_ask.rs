@@ -1,7 +1,7 @@
 //! What an SFTP server's listing waits on (issue 1379), asked in the app's own dialogs: the server's key the first time it is met,
 //! and a password when none of the user's keys was taken. Answered, the folder is listed again.
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::sftp::Question;
 
 use crate::folder_view::FolderView;
@@ -80,6 +80,6 @@ pub fn ask(q: Question, view: WeakEntity<FolderView>, window: &mut Window, cx: &
 }
 
 /// The folder of a question answered "no" or put away: it says so, in place of "waiting for an answer".
-fn cancelled(view: &WeakEntity<FolderView>, cx: &mut AsyncApp) {
+pub(crate) fn cancelled(view: &WeakEntity<FolderView>, cx: &mut AsyncApp) {
     let _ = view.update(cx, |v, cx| v.show_error(t!("Sign-in cancelled. Refresh to try again.").to_string(), cx));
 }

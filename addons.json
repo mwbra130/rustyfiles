@@ -37,6 +37,31 @@
       "icon": "https://raw.githubusercontent.com/gelenmedya/hyperdownload/main/assets/hyperdownload-256.png"
     },
     {
+      "id": "hyperdrive",
+      "name": "hyperdrive",
+      "version": "1.76.1",
+      "license": "MIT",
+      "by": "community",
+      "author": "Nick Craig-Wood and the rclone contributors",
+      "source": "https://github.com/rclone/rclone",
+      "icon": "https://rclone.org/img/rclone-120x120.png",
+      "summary": "Browse cloud folders and transfer files with Google Drive, OneDrive, Dropbox and other providers.",
+      "description": "hyperdrive is rustyfiles' cloud add-on; it runs rclone (MIT, by Nick Craig-Wood and the rclone contributors), downloaded from rclone.org. Open cloud folders in tabs and follow transfers in the Status Center. Removing hyperdrive keeps your accounts in the separate rclone configuration.",
+      "usage": "After installation, turn on Show hyperdrive accounts here. Add an account, then select it in the sidebar.",
+      "files": {
+        "x64": {
+          "url": "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-amd64.zip",
+          "sha256": "dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8",
+          "size": 31728496
+        },
+        "arm64": {
+          "url": "https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-windows-arm64.zip",
+          "sha256": "66b5f01604aa913284689a6b0c1111523c4d8317d47650232cf995a9fe50f805",
+          "size": 28584004
+        }
+      }
+    },
+    {
       "id": "hypertask",
       "name": "HyperTask",
       "version": "0.3.0",
@@ -219,6 +244,31 @@
       "summary": "A living notch at the top of the screen: music and video with lyrics, clipboard history, Pomodoro, to-dos, a shelf for files and system HUDs",
       "description": "A notch at the top edge of the screen that opens when you hover it. Music shows the cover, controls, volume and synced lyrics, looked up on LRCLIB only when you open them. A video, also one in the browser, shows its thumbnail, 10 seconds back and forward and a button that brings its window to the front. The clipboard history keeps the text you copy, with pins; copies that password managers mark as private are never recorded, and it stays in memory unless you choose to keep it. There is a Pomodoro timer, a water reminder, to-dos with a month planner, a shelf where you drop files to carry them, the battery of your wireless devices, and HUDs for volume, brightness, Caps Lock and keyboard language. It hides while a program is full screen. Frost and Liquid glass styles, or one that follows rustyfiles' own backdrop and accent. It draws nothing while nothing moves: 0 % CPU at rest. Nothing else leaves the PC. In English and Spanish, with the language and light or dark look of rustyfiles (or of Windows); both can be changed in its Settings.",
       "usage": "Install it, then Open it. The first time it asks, on the notch, whether to start with Windows; nothing is set until you answer. Hover the top edge of the screen; the wheel or the dots change pages. Open again (or run notchi.exe --settings) for Settings; notchi.exe --quit closes it. Pressing Open after an update replaces the running version. It never updates itself: rustyfiles does. Settings and data are in %APPDATA%\\Notchi."
+    },
+    {
+      "id": "rustygroups",
+      "name": "RustyGroups",
+      "version": "0.9.0",
+      "license": "MIT",
+      "by": "community",
+      "author": "k1rkman",
+      "experimental": true,
+      "source": "https://github.com/k1rkman/rustygroups",
+      "files": {
+        "x64": {
+          "url": "https://github.com/k1rkman/rustygroups/releases/download/v0.9.0/rustygroups-0.9.0-x64.zip",
+          "sha256": "20a169b2da4a8b0ffc20382639afedbe2268758d84a70069dd59c220357adfd0",
+          "size": 322008
+        }
+      },
+      "uninstall": "--uninstall",
+      "icon": "https://github.com/k1rkman/rustygroups/releases/download/v0.9.0/rustygroups-256.png",
+      "summary": "Named zones that group the icons of your desktop, or show a folder",
+      "description": "Named zones on the desktop that group its shortcuts, files and system icons, or show a folder. Grouped files stay in the Desktop folder: a zone only hides them on the desktop while it shows them, and they are back when it closes. Each zone has its own name, opacity and place, sticks to the screen's edges and to other zones, can roll up to its title and can stay hidden until the pointer comes over it. Icons have the size of the desktop's and go in the order you drag them to. Zones stay just above the desktop of rustyfiles (or Explorer) and under every window, also after Win+D. It uses no network. In English and Romanian.",
+      "usage": "Install it, then Open it: a first, empty zone shows. Drag icons from the desktop into it; This PC, the Recycle Bin and the shortcuts of all users are under right click, Add from the desktop. Drag the title to move a zone and the edges to size it; double click the title to roll it up. Right click has everything else: new zone, rename, opacity, show a folder, start with Windows (off until you turn it on) and close. Open again shows where hidden zones are. A shortcut of all users needs the administrator's consent once. Settings are in %APPDATA%\\rustygroups.",
+      "screenshots": [
+        "https://raw.githubusercontent.com/k1rkman/rustygroups/v0.9.0/assets/zones.png"
+      ]
     }
   ]
 }

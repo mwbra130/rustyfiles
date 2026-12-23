@@ -4,7 +4,7 @@
 //! [`super::geometry::Mapping`]. The numbers come from the 100 % figures (a 75 pixel cell for the 48 pixel icon, which is the one
 //! size seen on a real machine, `rf_core::desktop::grid`) times the display scale, rounded half up like the grid's own.
 //!
-//! The tile is the cell shrunk by a margin and as tall as its content: the picture on top, then one or two lines of label. On the
+//! The tile is the cell shrunk by a margin and as tall as its content: the picture and normally one or two lines of label. On the
 //! bare square grid (75 pixels for the 48 pixel icon) a cell cannot hold the picture and two lines of text, so the tile of a
 //! two-line label reaches a few pixels past its cell; on Windows' own desktop grid (75 x 99, `Spacing::WINDOWS_11`) it fits.
 //!
@@ -19,6 +19,15 @@
 
 use rf_core::desktop::geom::Rect;
 use rf_core::desktop::grid::{GridMetrics, scaled};
+
+use super::label::NORMAL_LINES;
+
+pub(super) struct TileBounds {
+    pub rect: Rect,
+    pub hit: Rect,
+    pub icon_y: u32,
+    pub label_y: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TileLayout {
@@ -85,18 +94,29 @@ impl TileLayout {
         Rect::from_size(cell_left + self.margin as i32, cell_top + self.margin as i32, self.tile_w, self.height(lines))
     }
 
-    /// What a click or the rubber band must touch before the label's lines are known: as tall as a two-line tile.
-    pub fn hit(&self, cell_left: i32, cell_top: i32) -> Rect {
-        self.hit_for(cell_left, cell_top, 2)
+    /// Only the expanded name may cover the next row and take clicks there. Near the taskbar
+    /// put the whole name above the picture, keeping the picture at exactly the same canvas point.
+    pub(super) fn bounds(&self, cell: Rect, lines: usize, work: Rect) -> TileBounds {
+        let rect = self.rect(cell.left, cell.top, lines);
+        let rise = self.gap + self.line_h * lines as u32;
+        if lines > NORMAL_LINES && rect.bottom > work.bottom && rect.top - rise as i32 >= work.top {
+            let above = rect.offset(0, -(rise as i32));
+            return TileBounds { rect: above, hit: above, icon_y: self.top + rise, label_y: self.top };
+        }
+        TileBounds { rect, hit: self.hit_for(cell.left, cell.top, lines), icon_y: self.top, label_y: self.label_top() }
     }
 
-    /// What a click or the rubber band must touch for a label of `lines` lines: the tile, but never lower than where the next row's
-    /// tile begins. A two-line tile is taller than its cell, so without the cut the last few pixels of its label would also be the
-    /// first few pixels of the item below, and a click there would go to whichever is on top.
+    /// What a click or the rubber band must touch before the label's lines are known: as tall as a two-line tile.
+    pub fn hit(&self, cell_left: i32, cell_top: i32) -> Rect {
+        self.hit_for(cell_left, cell_top, NORMAL_LINES)
+    }
+
+    /// A normal two-line tile can be taller than its cell. Leave the first pixels of the next
+    /// row to the item below unless a long name has been brought to the front.
     pub fn hit_for(&self, cell_left: i32, cell_top: i32, lines: usize) -> Rect {
         let mut r = self.rect(cell_left, cell_top, lines);
         let limit = cell_top + self.pitch_y as i32 + self.margin as i32;
-        if self.pitch_y > 0 && r.bottom > limit {
+        if lines <= NORMAL_LINES && self.pitch_y > 0 && r.bottom > limit {
             r.bottom = limit;
         }
         r
@@ -156,6 +176,32 @@ mod tests {
         assert_eq!(w.hit(0, 0), w.rect(0, 0, 2));
         assert_eq!(t.hit_for(0, 0, 1), t.rect(0, 0, 1), "a one-line label's tile (73 tall from y = 1) fits in its cell: no cut");
         assert!(t.hit(0, 0).height() > t.hit_for(0, 0, 1).height());
+    }
+
+    #[test]
+    fn the_expanded_name_takes_clicks_over_the_next_row_and_stays_clear_of_the_taskbar() {
+        for scale in [100, 125, 150] {
+            let t = TileLayout::new(metrics(IconSize::Medium, scale), scale);
+            let cell = Rect::from_size(0, 700, t.tile_w, t.pitch_y);
+            let work = Rect::new(0, 0, 1920, 1080);
+            let normal = t.bounds(cell, 2, work);
+            assert_eq!(normal.hit, t.hit(cell.left, cell.top));
+            let below = t.bounds(cell, 8, work);
+            let above = t.bounds(cell, 8, Rect { bottom: normal.rect.bottom, ..work });
+            assert!(below.label_y > below.icon_y);
+            assert!(above.label_y < above.icon_y);
+            assert!(above.rect.bottom <= normal.rect.bottom);
+            assert!(above.hit.top < normal.hit.top);
+            assert!(below.hit.bottom > normal.hit.bottom);
+            for b in [above, below] {
+                assert_eq!(b.rect.top + b.icon_y as i32, normal.rect.top + normal.icon_y as i32);
+                assert_eq!(b.rect.width(), normal.rect.width());
+                assert_eq!(b.rect, b.hit);
+                let first = b.rect.top + b.label_y as i32;
+                assert!(b.hit.contains(b.rect.left + 1, first));
+                assert!(b.hit.contains(b.rect.left + 1, first + 8 * t.line_h as i32 - 1));
+            }
+        }
     }
 
     #[test]

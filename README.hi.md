@@ -495,7 +495,7 @@ rustyfiles अन्य लोगों के काम पर आधारि�
 
 [Files](https://github.com/files-community/Files) ने दिखाया कि Windows के लिए एक आधुनिक फ़ाइल प्रबंधक कैसा हो सकता है। इसकी सुविधाओं का सेट हमारी चेकलिस्ट थी, इसकी सेटिंग्स और इसके लेआउट ने हमारी सेटिंग्स को आकार दिया, और डिफ़ॉल्ट फ़ाइल प्रबंधक के रूप में एक्सप्लोरर को बदलने के इसके दृष्टिकोण ने हमारा मार्गदर्शन किया। Files समुदाय को धन्यवाद।
 
-[GPUI](https://gpui.rs), [Zed](https://github.com/zed-industries/zed) संपादक का इंटरफ़ेस फ़्रेमवर्क, GPU पर Windows में rustyfiles के प्रत्येक पिक्सेल को ड्रॉ करता है और इतनी तेज़ विंडो को संभव बनाता है। इसे बनाने और साझा करने के लिए Zed टीम को धन्यवाद, और जिन घटकों पर हमने निर्माण किया है, उन gpui-kit के लिए [Longbridge](https://github.com/longbridge/gpui-kit) को धन्यवाद।
+[GPUI](https://gpui.rs), [Zed](https://github.com/zed-industries/zed) संपादक का इंटरफ़ेस फ़्रेमवर्क, GPU पर Windows में rustyfiles के प्रत्येक पिक्सेल को ड्रॉ करता है और इतनी तेज़ विंडो को संभव बनाता है। इसे बनाने और साझा करने के लिए Zed टीम को धन्यवाद, और पिछले संस्करणों में इस्तेमाल किए गए घटकों के लिए [Longbridge](https://github.com/longbridge) को धन्यवाद।
 
 DirectLook macOS के Quick Look और Paddy Xu के [QuickLook](https://github.com/QL-Win/QuickLook) के विचार का अनुसरण करता है, जो इसे सबसे पहले Windows पर लाए थे। rarchive ने Alexander Roshal के UnRAR सोर्स कोड से RAR फ़ॉर्मेट सीखा।
 

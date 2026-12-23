@@ -10,7 +10,7 @@ use rf_win::shellfolder::ShellChild;
 use crate::t;
 
 /// A short message in the Status Center: what was asked for cannot be done in a shell folder.
-pub fn read_only_notice(cx: &mut gpui_kit::App) {
+pub fn read_only_notice(cx: &mut gpui::App) {
     crate::status_center::start(cx, t!("Bu klasör salt okunur").to_string(), |_| {
         Err(anyhow::anyhow!(t!("Telefon gibi cihazlardaki öğeler burada değiştirilemez; kopyalayıp başka bir klasöre yapıştırabilirsiniz.")))
     });
@@ -47,7 +47,7 @@ pub fn device_copy_pending() -> bool {
     PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
-pub fn copy_items(cx: &mut gpui_kit::App, items: Vec<ShellChild>, cut: bool) {
+pub fn copy_items(cx: &mut gpui::App, items: Vec<ShellChild>, cut: bool) {
     if items.is_empty() {
         return;
     }
@@ -101,7 +101,7 @@ impl crate::folder_view::FolderView {
     /// items, found by their parsing names (they have no path), or for the folder's background.
     /// The shell carries out what is chosen (copy, delete on the device, properties…); the
     /// listing is read again afterwards.
-    pub fn show_shell_folder_menu(&mut self, background: bool, cx: &mut gpui_kit::Context<Self>) {
+    pub fn show_shell_folder_menu(&mut self, background: bool, cx: &mut gpui::Context<Self>) {
         let rf_core::history::Location::Shell { parsing, .. } = self.location().clone() else { return };
         let mut sel: Vec<u32> = self.selected.iter().copied().collect();
         sel.sort_unstable();
@@ -137,7 +137,7 @@ impl crate::folder_view::FolderView {
 /// (by the server's own transfer, Windows' FTP folder cannot be asked for that through its engine) and those copies go on the
 /// clipboard; a cut deletes them from the server once a paste has moved the copies away (issue 223: the clipboard got the `ftp://`
 /// addresses, which no paste can use).
-pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
+pub fn copy_ftp(cx: &mut gpui::App, items: Vec<(String, bool)>, cut: bool) {
     if items.is_empty() {
         return;
     }

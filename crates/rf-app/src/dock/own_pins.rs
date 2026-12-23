@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::ownpins::{self, Changed};
 use rf_win::dock::pinorder::Placed;
 use rf_win::dock::{DockApp, PinnedApp};
@@ -258,7 +258,7 @@ pub fn pin_left_start_app(app: rf_win::apps::App, cx: &mut App) {
     .detach();
 }
 
-fn left_done(done: Result<Changed, ownpins::ChangeError>, cx: &mut gpui_kit::AsyncApp) {
+fn left_done(done: Result<Changed, ownpins::ChangeError>, cx: &mut gpui::AsyncApp) {
     match done {
         Ok(Changed::Written) => {
             log::info!("dock: the left island got a launcher of its own");

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use crate::hyperdrive::{CloudPath, is_cloud};
 
 /// Where a tab is pointing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -89,8 +90,18 @@ impl Location {
         }
     }
 
+    pub fn cloud_address(&self) -> Option<&Path> {
+        match self {
+            Location::Path(p) if cfg!(windows) && is_cloud(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Cloud entries have no filesystem or FTP path. Only navigation and the
+    /// add-on may consume their address, even when it is invalid or disabled.
     pub fn path(&self) -> Option<&Path> {
         match self {
+            Location::Path(p) | Location::Search { root: p, .. } if cfg!(windows) && is_cloud(p) => None,
             Location::Path(p) => Some(p),
             // (a search with no folder, started on Home, has no folder for commands: issue 377)
             Location::Search { root, .. } if !root.as_os_str().is_empty() => Some(root),
@@ -100,6 +111,9 @@ impl Location {
 
     /// Parent for the "Up" button.
     pub fn parent(&self) -> Option<Location> {
+        if let Some(p) = self.cloud_address() {
+            return Some(CloudPath::parse(p).and_then(|c| c.parent()).map_or(Self::Home, |c| Self::Path(c.address())));
+        }
         match self {
             // `\\server\share` → `\\server` (lists the server's shares)
             Location::Path(p) if unc_share_root(p).is_some() => unc_share_root(p).map(Location::Path),
@@ -218,6 +232,9 @@ pub fn pin_name(p: &Path) -> String {
 
 /// "C:\" → "C:", "C:\Users\x" → "x"; on Unix "/" stays "/".
 pub fn display_name(p: &Path) -> String {
+    if cfg!(windows) && let Some(folder) = CloudPath::parse(p) {
+        return folder.name().to_string();
+    }
     match p.file_name() {
         Some(n) => redact_credentials(&n.to_string_lossy()),
         None => {
@@ -259,6 +276,9 @@ pub fn redact_credentials(s: &str) -> String {
 /// up, and going BACK to the folder one came down from (issue 40: "Back navigation does not restore selection of the previously
 /// opened subfolder"). `None` when `to` is another place, or `from` has no name in it (a drive's root, a place that is no path).
 pub fn came_from(from: &Location, to: &Location) -> Option<String> {
+    if from.cloud_address().is_some() && from.parent().as_ref() == Some(to) {
+        return child_toward(from, to);
+    }
     let (child, parent) = (from.path()?, to.path()?);
     let spelled = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
     if spelled(child.parent()?) != spelled(parent) {
@@ -271,6 +291,15 @@ pub fn came_from(from: &Location, to: &Location) -> Option<String> {
 /// one to select after going up to `to` in one step, as a click on a folder of the address bar does (issue 1003). `None` when `to`
 /// is not above `from`.
 pub fn child_toward(from: &Location, to: &Location) -> Option<String> {
+    if let Some(address) = from.cloud_address() {
+        let from = CloudPath::parse(address)?;
+        let to = CloudPath::parse(to.cloud_address()?)?;
+        if from.remote() != to.remote() {
+            return None;
+        }
+        let rest = if to.path().is_empty() { from.path() } else { from.path().strip_prefix(to.path())?.strip_prefix('/')? };
+        return rest.split('/').next().filter(|s| !s.is_empty()).map(str::to_owned);
+    }
     let (from, to) = (from.path()?, to.path()?);
     let spelled = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
     let target = spelled(to);
@@ -435,6 +464,27 @@ mod tests {
         assert_eq!(up("ftp://host"), Some(Location::Home));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn cloud_history_keeps_the_root_out_of_file_operations() {
+        let root = Location::Path("rclone:Work:".into());
+        let photos = Location::Path("rclone:Work:Photos".into());
+        let mut history = History::new(root.clone());
+        history.navigate(Location::Path(r"RCLONE:Work:\Photos\İzmir".into()));
+        assert_eq!(history.current().parent(), Some(photos.clone()));
+        assert_eq!(photos.parent(), Some(root.clone()));
+        assert_eq!(root.parent(), Some(Location::Home));
+        assert_eq!(child_toward(history.current(), &root).as_deref(), Some("Photos"));
+        assert_eq!(came_from(history.current(), &photos).as_deref(), Some("İzmir"));
+        assert_eq!(photos.title(), "Photos");
+        history.back();
+        assert_eq!(history.current(), &root);
+        history.forward();
+        assert_eq!(history.current(), &Location::Path("rclone:Work:Photos/İzmir".into()));
+        assert!(history.current().path().is_none());
+        assert!(Location::Path("rclone:C:foo".into()).path().is_none());
+    }
+
     #[test]
     fn url_site_roots_go_home() {
         let up = |s: &str| Location::Path(PathBuf::from(s)).parent();
@@ -511,6 +561,9 @@ mod tests {
 pub fn clean_path(p: &Path) -> PathBuf {
     const B: char = '\\';
     let Some(s) = p.to_str() else { return p.to_path_buf() };
+    if cfg!(windows) && is_cloud(p) {
+        return CloudPath::parse(p).map_or_else(|| p.to_path_buf(), |c| c.address());
+    }
     let lower = s.to_ascii_lowercase();
     let verbatim = s.starts_with("\\\\?\\") || s.starts_with("\\\\.\\");
     if s.contains("://") || lower.starts_with("shell:") || s.starts_with("::") || verbatim {

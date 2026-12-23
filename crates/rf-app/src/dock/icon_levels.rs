@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use gpui_kit::{App, RenderImage};
+use gpui::{App, RenderImage};
 use rf_win::dock::iconpick;
 
 /// How many icon sets the store keeps before it lets go of the ones no item of the dock uses.

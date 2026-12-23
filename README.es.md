@@ -586,7 +586,7 @@ enfoque para reemplazar al Explorador como gestor de archivos predeterminado gui
 
 [GPUI](https://gpui.rs), el framework de interfaz del editor [Zed](https://github.com/zed-industries/zed), dibuja cada píxel
 de rustyfiles en Windows en la GPU y hace posible una ventana tan rápida. Gracias al equipo de Zed por crearlo y compartirlo,
-y a [Longbridge](https://github.com/longbridge/gpui-kit) por gpui-kit, los componentes sobre los que construimos.
+y a [Longbridge](https://github.com/longbridge) por los componentes que usamos en versiones anteriores.
 
 DirectLook sigue la idea de Quick Look de macOS, y [QuickLook](https://github.com/QL-Win/QuickLook) de Paddy Xu, que lo llevó
 primero a Windows. rarchive aprendió el formato RAR del código fuente de UnRAR de Alexander Roshal.

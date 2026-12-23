@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::look::hook::{HookHandle, LookEvent};
 use rf_win::look::keys::LookAction;
 use rf_win::look::target::TargetKind;

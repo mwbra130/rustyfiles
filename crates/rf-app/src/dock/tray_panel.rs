@@ -8,7 +8,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::layout::Rect;
 
 use super::{Hooks, PanelId, Side, Slot, host, host_global, open_hidden, panel};

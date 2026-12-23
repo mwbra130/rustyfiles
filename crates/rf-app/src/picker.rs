@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use futures::StreamExt;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, tokens::icon};
+use rf_ui::input::{InputEvent, InputState};
+use gpui::*;
 use rf_core::Location;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rustyfiles_dialog::proto::{Mode, Request, Response, first_ext, read_msg, write_msg};
 
 use crate::folder_view::FolderView;
@@ -189,7 +189,7 @@ fn use_windows_dialog(ws: &mut Workspace, window: &mut Window, cx: &mut Context<
 
 /// The button for it, beside the pin; only when the dialog named its app.
 fn windows_dialog_button(s: &PickSession, p: &Palette, cx: &mut Context<Workspace>) -> Option<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     if app_key(&s.req).is_empty() {
         return None;
     }
@@ -209,8 +209,8 @@ fn windows_dialog_button(s: &PickSession, p: &Palette, cx: &mut Context<Workspac
             .border_color(p.border)
             .bg(p.card_bg)
             .hover(|d| d.bg(p.hover))
-            .child(Icon::new(L::AppWindow).size(px(16.)).text_color(p.text_secondary))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(Icon::new(L::AppWindow).size(icon::MD).text_color(p.text_secondary))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
             .on_click(cx.listener(|ws, _, window, cx| use_windows_dialog(ws, window, cx)))
             .into_any_element(),
     )
@@ -224,7 +224,7 @@ fn app_key(req: &Request) -> String {
 /// The pin button of the dialog's strip: the app's Open / Save window always starts in the folder shown now, or (pressed again
 /// there) starts where the app asks again. Only when the dialog named its app.
 fn start_pin(ws: &Workspace, s: &PickSession, p: &Palette, cx: &mut Context<Workspace>) -> Option<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     let key = app_key(&s.req);
     if key.is_empty() {
         return None;
@@ -253,8 +253,8 @@ fn start_pin(ws: &Workspace, s: &PickSession, p: &Palette, cx: &mut Context<Work
             .border_color(p.border)
             .bg(p.card_bg)
             .hover(|d| d.bg(p.hover))
-            .child(Icon::new(L::Pin).size(px(16.)).text_color(if here { accent } else { icon_color }))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(Icon::new(L::Pin).size(icon::MD).text_color(if here { accent } else { icon_color }))
+            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
             .on_click(move |_, _, cx| {
                 let (key, dir) = (key.clone(), dir.clone());
                 crate::settings::update(cx, move |st| {
@@ -401,7 +401,7 @@ mod size_tests {
 
     // (not `super::*`: GPUI's own `test` attribute would come with it)
     use super::{picker_size_for, placement_bounds};
-    use gpui_kit::{Bounds, point, px, size};
+    use gpui::{Bounds, point, px, size};
 
     #[test]
     fn the_pointer_snaps_only_in_the_save_dialog() {
@@ -493,12 +493,12 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
     // The user's placement preference decides where on that monitor's work area the dialog sits (issue 1022).
     let placement = cx.try_global::<crate::settings::Settings>().map(|s| s.dialog_placement).unwrap_or_default();
     let bounds = placement_bounds(placement, display_area(display, cx), picker_size(display, cx));
-    let options = WindowOptions {
+    let options = gpui::WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: display,
         window_min_size: Some(size(px(640.), px(400.))),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
-        ..gpui_kit::component::TitleBar::window_options()
+        ..rf_ui::title_bar::window_options()
     };
     // the folders open in rustyfiles' own windows come along as tabs (issue 226), after the one the dialog starts in
     let start_path = start.path().map(Path::to_path_buf);
@@ -510,7 +510,7 @@ fn open_window(pipe: File, req: Request, cx: &mut App) {
     let pipe = RefCell::new(Some(pipe));
     let shown_hwnd = Rc::new(Cell::new(0isize));
     let sh = shown_hwnd.clone();
-    let opened = crate::look::window::open_root_window_now(options, cx, move |window, cx| {
+    let opened = rf_ui::root::open(options, cx, move |window, cx| {
         window.set_window_title(&title);
         let hwnd = crate::look::window::hwnd_of(window);
         sh.set(hwnd);
@@ -909,7 +909,7 @@ pub(crate) fn suggest_key(s: &PickSession, ev: &KeyDownEvent, window: &mut Windo
 
 /// The list of suggestions, over the name box (the box is at the window's bottom).
 fn suggestions(s: &Rc<PickSession>, p: &Palette) -> Option<AnyElement> {
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     let shown = s.suggest.borrow();
     if shown.names.is_empty() {
         return None;
@@ -928,7 +928,7 @@ fn suggestions(s: &Rc<PickSession>, p: &Palette) -> Option<AnyElement> {
             .when(shown.at == Some(i), |d| d.bg(p.selection))
             .hover(|d| d.bg(p.hover))
             .cursor_pointer()
-            .child(Icon::new(if *dir { L::Folder } else { L::File }).size(px(14.)).text_color(if *dir { p.accent } else { p.text_secondary }))
+            .child(Icon::new(if *dir { L::Folder } else { L::File }).size(icon::SM).text_color(if *dir { p.accent } else { p.text_secondary }))
             .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name.clone()))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
@@ -1313,7 +1313,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
     // less its label), then the window's switches, the file type, and the buttons at the right.
     //   [ 🗎 name ……………………………………………………… ]
     //   [pin][Windows]  [ file type ▾ ]        [ Save ] [ Cancel ]
-    use gpui_kit::assets::IconName as L;
+    use rf_ui::IconName as L;
     let icon = if s.req.mode == Mode::Folder { L::Folder } else { L::File };
     let prefix = div().pl_1().pr_1().text_color(p.text_secondary).child(Icon::new(icon).size(px(15.)));
     let name_row = h_flex()
@@ -1327,7 +1327,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .border_color(p.border)
         .child(div().flex_1().min_w_0().child(
             // (right-to-left names: the selection lit where the letters are, as in the other boxes, #2015)
-            crate::rtl::selection(&s.name, rems(0.875), crate::text_menu::input(&s.name).appearance(false).prefix(prefix)),
+            crate::text_menu::input(&s.name).appearance(false).prefix(prefix),
         ))
         .relative()
         .key_context(crate::actions::PICK_NAME_CTX)
@@ -1346,8 +1346,8 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
         .border_color(p.border)
         .bg(p.card_bg)
         .hover(|d| d.bg(p.hover))
-        .child(Icon::new(L::FolderOpen).size(px(16.)).text_color(p.text_secondary))
-        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Quick jump (Ctrl+G)")).build(w, cx))
+        .child(Icon::new(L::FolderOpen).size(icon::MD).text_color(p.text_secondary))
+        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Quick jump (Ctrl+G)"), cx))
         .on_click(cx.listener(|ws, _, window, cx| ws.toggle_quick_jump(window, cx)));
     let action_row = h_flex()
         .w_full()

@@ -14,7 +14,7 @@
 //! | `tile` | where the picture and the label sit in a cell | table |
 //! | `select` | click / Ctrl / Shift / rubber band, the arrows over a sparse grid | table |
 //! | `typeahead` | type-to-select | table |
-//! | `label` | two lines, the middle of the second goes | table |
+//! | `label` | two lines normally, up to eight for the focused selection | table |
 //! | `label_shadow` | the shadow that keeps a name readable on any picture; its contrast arithmetic | table |
 //! | `names` | the name under an icon | table |
 //! | `rename_check` | what may be typed in the rename box | table |
@@ -59,13 +59,13 @@ mod view;
 pub use args::PreviewArgs;
 pub use view::{DesktopView, Hosted};
 
-use gpui_kit::*;
+use gpui::*;
 
 /// The key context of the view: the file list's own, so that every key the user has bound for the file list (and every override in
 /// `settings.toml`) works on the desktop too, plus the desktop's own.
 pub const CTX: &str = "FolderView DesktopView";
 
-gpui_kit::actions!(rustyfiles_desktop, [ExtendLeft, ExtendRight, ExtendHome, ExtendEnd, IconsLarge, IconsMedium, IconsSmall]);
+gpui::actions!(rustyfiles_desktop, [ExtendLeft, ExtendRight, ExtendHome, ExtendEnd, IconsLarge, IconsMedium, IconsSmall]);
 
 /// Keys of the desktop that the file list does not have: Shift+Left / Right extend the selection (the file list's Left and Right do
 /// something else in its views, so it has no Shift form of them), and so do Shift+Home / End (to the first / last item). Ctrl+Shift+2,
@@ -144,7 +144,7 @@ pub fn open_preview(args: PreviewArgs, cx: &mut App) {
         window_min_size: Some(size(px(480.), px(320.))),
         ..Default::default()
     };
-    match crate::look::window::open_root_window_now(opts, cx, move |window, cx| cx.new(|cx| DesktopView::new(args, window, cx))) {
+    match rf_ui::root::open(opts, cx, move |window, cx| cx.new(|cx| DesktopView::new(args, window, cx))) {
         Ok((handle, _)) => cx.set_global(PreviewWindow(handle)),
         Err(e) => log::error!("desktop preview: {e:#}"),
     }

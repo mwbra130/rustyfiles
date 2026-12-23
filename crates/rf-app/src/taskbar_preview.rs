@@ -6,9 +6,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::tasklist::{self, Task};
 
 use crate::theme::{self, Palette};
@@ -35,12 +34,12 @@ pub fn open(cx: &mut App) {
         Some(d) => Bounds::new(point(d.origin.x + (d.size.width - w) / 2., d.origin.y + d.size.height - h - px(64.)), size(w, h)),
         None => Bounds::new(point(px(100.), px(100.)), size(w, h)),
     };
-    let opts = WindowOptions {
+    let opts = gpui::WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_background: crate::theme::window_material(WindowBackgroundAppearance::MicaBackdrop),
-        ..gpui_kit::component::TitleBar::window_options()
+        ..rf_ui::title_bar::window_options()
     };
-    let r = crate::look::window::open_root_window_now(opts, cx, |window, cx| {
+    let r = rf_ui::root::open(opts, cx, |window, cx| {
         window.set_window_title("rustyfiles bar (preview)");
         let own = crate::look::window::hwnd_of(window);
         cx.new(|cx| {
@@ -147,9 +146,9 @@ impl Render for BarPreview {
         for (ix, g) in self.groups.iter().enumerate() {
             let active = g.windows.iter().any(|w| w.hwnd == self.front);
             let title: SharedString = g.windows.first().map(|w| w.title.clone()).unwrap_or_default().into();
-            let tip = g.windows.iter().map(|w| w.title.clone()).collect::<Vec<_>>().join("\n");
+            let bar = cx.entity().downgrade();
             let icon: AnyElement = match g.exe.as_ref().and_then(|e| self.icons.get(e)).cloned().flatten() {
-                Some(img) => gpui_kit::img(img).size(px(24.)).into_any_element(),
+                Some(img) => gpui::img(img).size(px(24.)).into_any_element(),
                 None => div()
                     .size(px(24.))
                     .rounded(px(6.))
@@ -173,7 +172,11 @@ impl Render for BarPreview {
                     .when(active, |d| d.bg(p.hover))
                     .hover(|s| s.bg(p.hover))
                     .active(|s| s.bg(p.pressed))
-                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                    .tooltip(move |_, cx| {
+                        let Some(group) = bar.upgrade().and_then(|b| b.read(cx).groups.get(ix)) else { return cx.new(|_| gpui::EmptyView).into() };
+                        let tip = group.windows.iter().map(|w| w.title.as_str()).collect::<Vec<_>>().join("\n");
+                        rf_ui::tooltip::text(tip, cx)
+                    })
                     .child(icon)
                     // running mark: wide and accent when in front, a dot otherwise; a number
                     // for more than one window

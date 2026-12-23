@@ -10,7 +10,7 @@ publish.workspace = true
 anyhow.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "qoi", "avif"] }
 rf-jxl = { path = "../rf-jxl" }
-# (Markdown as GitHub writes it, for the text conversions; already in the tree through gpui-component)
+# Markdown as GitHub writes it, for the text conversions
 markdown = "1.0.0"
 calamine = "0.40.0"
 rust_xlsxwriter = "0.105.0"

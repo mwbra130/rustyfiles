@@ -11,5 +11,5 @@ pub fn set(lang: Lang) {
     rf_i18n::set(lang);
     // Arabic, Hebrew and Persian read from the right: every window is laid out mirrored (rf-gpui's `set_layout_rtl`), but for the
     // Dock's islands, which keep theirs (`Window::keep_left_to_right`). The windows are drawn again by the settings change.
-    gpui_kit::set_layout_rtl(lang.resolve().is_rtl());
+    gpui::set_layout_rtl(lang.resolve().is_rtl());
 }

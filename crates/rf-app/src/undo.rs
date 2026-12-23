@@ -5,7 +5,7 @@ use crate::t;
 use crate::status_center::DeleteHistory;
 use std::path::PathBuf;
 
-use gpui_kit::*;
+use gpui::*;
 use parking_lot::Mutex;
 use rf_win::fileops::Transfer;
 

@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::taskbar_hide::{self, Config, TaskbarHider};
 
 use crate::dock::parts::{self, Part};

@@ -51,9 +51,14 @@ pub(crate) unsafe fn alloc(bytes: &[u8]) -> anyhow::Result<HGLOBAL> {
 
 /// Empties the clipboard (so a paste can't pick up what was there before).
 pub fn clear(owner: HWND) -> anyhow::Result<()> {
+    clear_with_sequence(owner).map(|_| ())
+}
+
+/// A private copy needs the sequence before another application can write.
+pub fn clear_with_sequence(owner: HWND) -> anyhow::Result<u32> {
     let _g = open(owner)?;
     unsafe { EmptyClipboard()? };
-    Ok(())
+    Ok(sequence())
 }
 
 /// Changes every time the clipboard's content changes.
@@ -332,6 +337,9 @@ pub fn get_files(owner: HWND) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>
                 }
             }
         }
+        // Cloud cuts live only in the application. A CF_HDROP from another
+        // program must never be taken for permission to move a remote file.
+        if out.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) { return Ok(None); }
         Ok(Some((out, kind)))
     }
 }

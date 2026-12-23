@@ -2,9 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::input::InputState;
-use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::dialog::{Colors, Dialog, Form};
+use rf_ui::input::InputState;
+use rf_ui::{h_flex, v_flex, tokens::{space, typography}};
 use crate::i18n::tx;
 use crate::program_launch::{Arg, accepts_program, launch, launch_error, split_arguments};
 use crate::settings::{self, Settings};
@@ -80,92 +81,125 @@ pub(crate) fn edit(index: Option<usize>, window: &mut Window, cx: &mut App) {
     let args = cx.new(|cx| InputState::new(window, cx).default_value(initial.arguments).placeholder("--input {selection}"));
     let icon = cx.new(|cx| InputState::new(window, cx).default_value(initial.icon.unwrap_or_default())
         .placeholder(tx("Program simgesini kullan", "Use the program's icon")));
-    let error: Entity<Option<String>> = cx.new(|_| None);
-    let in_menu = cx.new(|_| initial.in_menu);
-    let initial_focus = std::cell::Cell::new(true);
-    window.open_alert_dialog(cx, move |dialog, window, cx| {
-        if initial_focus.replace(false) {
-            label.focus_handle(cx).focus(window, cx);
-        }
-        let (label_in, program_in, args_in, icon_in, err, current) = (label.clone(), program.clone(), args.clone(), icon.clone(), error.clone(), current.clone());
-        let tooltip_in = tooltip.clone();
-        let menu_in = in_menu.clone();
-        let menu_flag = in_menu.clone();
-        let palette = crate::theme::Palette::for_window(window);
-        let browse = {
-            let icon = icon.clone();
-            crate::settings_view::button("browse-command-icon", &palette, tx("Gözat…", "Browse…"), move |window, cx| pick_icon(icon.clone(), window, cx))
+    let form = CommandEditor {
+        index, current, label, tooltip, program, args, icon, in_menu: initial.in_menu,
+        labels: Labels {
+            label: tx("Düğme adı (isteğe bağlı)", "Button label (optional)"),
+            tooltip: tx("Araç ipucu (isteğe bağlı)", "Tooltip (optional)"),
+            program: tx("Program yolu veya PATH üzerindeki adı", "Program path or name on PATH"),
+            args: tx("Bağımsız değişkenler (isteğe bağlı)", "Arguments (optional)"),
+            hint: tx(
+                "{folder} açık klasörü, {selection} seçilen her yolu ayrı bir bağımsız değişken olarak ekler.",
+                "{folder} passes the current folder. {selection} passes each selected path as a separate argument.",
+            ),
+            icon: tx("Simge (isteğe bağlı)", "Icon (optional)"),
+            browse: tx("Gözat…", "Browse…"),
+            menu: tx("Açılır menüde göster", "Show in menu"),
+        },
+    };
+    crate::workspace::show_dialog(tx("Araç çubuğu komutu", "Toolbar command"), form, window, cx);
+}
+
+// Resolve the translation keys once, along with the placeholders.
+struct Labels {
+    label: &'static str,
+    tooltip: &'static str,
+    program: &'static str,
+    args: &'static str,
+    hint: &'static str,
+    icon: &'static str,
+    browse: &'static str,
+    menu: &'static str,
+}
+
+struct CommandEditor {
+    index: Option<usize>,
+    current: Option<QuickCommand>,
+    label: Entity<InputState>,
+    tooltip: Entity<InputState>,
+    program: Entity<InputState>,
+    args: Entity<InputState>,
+    icon: Entity<InputState>,
+    in_menu: bool,
+    labels: Labels,
+}
+
+impl Focusable for CommandEditor {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.label.focus_handle(cx)
+    }
+}
+
+impl Form for CommandEditor {
+    fn field_row(&self, window: &Window, cx: &App) -> Option<usize> {
+        // The name and tooltip share the first row.
+        [(&self.label, 0), (&self.tooltip, 0), (&self.program, 1), (&self.args, 2), (&self.icon, 3)]
+            .into_iter().find_map(|(field, row)| field.focus_handle(cx).is_focused(window).then_some(row))
+    }
+
+    fn body(&self, window: &Window, cx: &mut Context<Dialog<Self>>) -> (Div, Colors) {
+        let p = crate::theme::Palette::for_window(window);
+        let labels = &self.labels;
+        let icon = self.icon.clone();
+        let browse = crate::settings_view::button("browse-command-icon", &p, labels.browse,
+            move |window, cx| pick_icon(icon.clone(), window, cx));
+        let editor = cx.weak_entity();
+        let switch = crate::settings_view::switch("command-in-menu", &p, self.in_menu, move |_, cx| {
+            let _ = editor.update(cx, |dialog, cx| {
+                dialog.form.in_menu = !dialog.form.in_menu;
+                cx.notify();
+            });
+        });
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            v_flex().min_w_0().gap(space::XS).child(label).child(crate::text_menu::input(input))
         };
-        dialog
-            .title(tx("Araç çubuğu komutu", "Toolbar command"))
-            .bg(palette.card_bg)
-            .width(px(500.))
-            .show_cancel(true)
-            .child(v_flex().gap_2()
-                .child(h_flex().gap_2()
-                    .child(v_flex().gap_2().flex_1().min_w_0()
-                        .child(tx("Düğme adı (isteğe bağlı)", "Button label (optional)"))
-                        .child(crate::text_menu::input(&label)))
-                    .child(v_flex().gap_2().flex_1().min_w_0()
-                        .child(tx("Araç ipucu (isteğe bağlı)", "Tooltip (optional)"))
-                        .child(crate::text_menu::input(&tooltip))))
-                .child(tx("Program yolu veya PATH üzerindeki adı", "Program path or name on PATH"))
-                .child(crate::text_menu::input(&program))
-                .child(tx("Bağımsız değişkenler (isteğe bağlı)", "Arguments (optional)"))
-                .child(crate::text_menu::input(&args))
-                .child(div().text_sm().child(tx(
-                    "{folder} açık klasörü, {selection} seçilen her yolu ayrı bir bağımsız değişken olarak ekler.",
-                    "{folder} passes the current folder. {selection} passes each selected path as a separate argument.",
-                )))
-                .child(tx("Simge (isteğe bağlı)", "Icon (optional)"))
-                .child(h_flex().items_center().gap_2().child(div().flex_1().min_w_0().child(crate::text_menu::input(&icon))).child(browse))
-                .child(h_flex()
-                    .w_full()
-                    .pt_1()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(div().text_sm().text_color(palette.text).child(tx("Açılır menüde göster", "Show in menu")))
-                    .child(crate::settings_view::switch("command-in-menu", &palette, *in_menu.read(cx), move |_, cx| {
-                        menu_flag.update(cx, |value, cx| {
-                            *value = !*value;
-                            cx.notify();
-                        });
-                        cx.refresh_windows();
-                    })))
-                .children(error.read(cx).clone().map(|msg| div().text_color(rgb(0xd84949)).child(msg))))
-            .on_ok(move |_, _, cx| {
-                let label = label_in.read(cx).value().trim().to_owned();
-                let program = program_in.read(cx).value().trim().trim_matches('"').to_owned();
-                let icon = icon_in.read(cx).value().trim().trim_matches('"').to_owned();
-                let message = if !valid_program(&program) {
-                    Some(tx("Programın adını veya tam yolunu girin.", "Enter a program name or absolute path."))
-                } else if !icon.is_empty() && !Path::new(&expand_path(&icon)).is_absolute() {
-                    Some(tx("Simge dosyasının tam yolunu girin.", "Enter the full path to an icon file."))
-                } else {
-                    None
-                };
-                if let Some(message) = message {
-                    err.update(cx, |error, cx| {
-                        *error = Some(message.into());
-                        cx.notify();
-                    });
-                    cx.refresh_windows();
-                    return false;
-                }
-                let command = QuickCommand {
-                    label, program, arguments: args_in.read(cx).value().to_string(),
-                    icon: (!icon.is_empty()).then_some(icon), tooltip: tooltip_in.read(cx).value().trim().to_owned(),
-                    in_menu: *menu_in.read(cx),
-                };
-                settings::update(cx, |s| match index {
-                    Some(i) if s.toolbar_commands.get(i) == current.as_ref() => s.toolbar_commands[i] = command,
-                    Some(_) => {}
-                    None => s.toolbar_commands.push(command),
-                });
-                true
-            })
-    });
+        let rows = v_flex().gap(space::SM)
+            .child(h_flex().flex_none().gap(space::SM).items_end()
+                .child(field(labels.label, &self.label).flex_1())
+                .child(field(labels.tooltip, &self.tooltip).flex_1()))
+            .child(field(labels.program, &self.program).flex_none())
+            .child(field(labels.args, &self.args).flex_none()
+                .child(typography::CAPTION.apply(div()).text_color(p.text_secondary).child(labels.hint)))
+            .child(h_flex().flex_none().gap(space::SM).items_end()
+                .child(field(labels.icon, &self.icon).flex_1()).child(browse))
+            .child(h_flex().flex_none().pt(space::XS).justify_between().gap(space::MD)
+                .child(labels.menu).child(switch));
+        (rows, p.dialog_colors())
+    }
+
+    fn submit(&self, cx: &mut App) -> Result<(), &'static str> {
+        let (program, icon) = command_paths(&self.program.read(cx).value(), &self.icon.read(cx).value())?;
+        let command = QuickCommand {
+            label: self.label.read(cx).value().trim().to_owned(), program,
+            arguments: self.args.read(cx).value().to_string(), icon,
+            tooltip: self.tooltip.read(cx).value().trim().to_owned(), in_menu: self.in_menu,
+        };
+        settings::update(cx, |s| save_command(&mut s.toolbar_commands, self.index, self.current.as_ref(), command));
+        Ok(())
+    }
+}
+
+fn save_command(commands: &mut Vec<QuickCommand>, index: Option<usize>, current: Option<&QuickCommand>, command: QuickCommand) {
+    // Another window may have removed or changed this row while the form was open.
+    if let Some(i) = index {
+        if let Some(row) = commands.get_mut(i) && Some(&*row) == current {
+            *row = command;
+        }
+    } else {
+        commands.push(command);
+    }
+}
+
+fn command_paths(program: &str, icon: &str) -> Result<(String, Option<String>), &'static str> {
+    let program = program.trim().trim_matches('"');
+    let icon = icon.trim().trim_matches('"');
+    if !valid_program(program) {
+        return Err(tx("Programın adını veya tam yolunu girin.", "Enter a program name or absolute path."));
+    }
+    if !icon.is_empty() && !Path::new(&expand_path(icon)).is_absolute() {
+        return Err(tx("Simge dosyasının tam yolunu girin.", "Enter the full path to an icon file."));
+    }
+    Ok((program.to_owned(), (!icon.is_empty()).then(|| icon.to_owned())))
 }
 
 fn pick_icon(input: Entity<InputState>, window: &Window, cx: &mut App) {
@@ -203,7 +237,29 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
 
-    use super::{Arg, QuickCommand, program_arguments, valid_program};
+    use super::{Arg, QuickCommand, command_paths, program_arguments, save_command, valid_program};
+
+    #[test]
+    fn the_editor_rejects_relative_paths_and_keeps_a_blank_icon_optional() {
+        assert!(command_paths("   ", "").is_err());
+        assert!(command_paths(r"tools\app.exe", "").is_err());
+        assert!(command_paths("tool", "icon.ico").is_err());
+        assert_eq!(command_paths(" \"tool\" ", "  "), Ok(("tool".into(), None)));
+        let icon = if cfg!(windows) { r"C:\My Icons\tool.ico" } else { "/My Icons/tool.ico" };
+        assert_eq!(command_paths("tool", &format!(" \"{icon}\" ")), Ok(("tool".into(), Some(icon.into()))));
+    }
+
+    #[test]
+    fn add_and_edit_keep_the_other_windows_changes() {
+        let original: QuickCommand = serde_json::from_str(r#"{"program":"tool"}"#).unwrap();
+        let mut commands = Vec::new();
+        save_command(&mut commands, None, None, original.clone());
+        let edited = QuickCommand { in_menu: true, ..original.clone() };
+        save_command(&mut commands, Some(0), Some(&original), edited.clone());
+        save_command(&mut commands, Some(0), Some(&original), original.clone());
+        save_command(&mut commands, Some(1), Some(&original), original.clone());
+        assert_eq!(commands, [edited]);
+    }
 
     #[test]
     fn an_icon_only_command_does_not_require_a_button_label() {

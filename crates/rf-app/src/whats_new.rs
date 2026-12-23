@@ -22,11 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use serde::Deserialize;
 
 use crate::settings_nav::{Place, Sub};
@@ -319,7 +318,7 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
                 .text_color(p.accent)
                 .hover(|s| s.opacity(0.8))
                 .on_click(move |_, _, _| open_notes(version.clone()))
-                .child(Icon::new(L::ExternalLink).size(px(14.)).text_color(p.accent))
+                .child(Icon::new(L::ExternalLink).size(icon::SM).text_color(p.accent))
                 .child(t!("Tüm sürüm notlarını GitHub'da oku")),
         );
     }
@@ -335,7 +334,7 @@ pub fn render(p: &Palette, cx: &App, scroll: &ScrollHandle) -> AnyElement {
                 .track_scroll(scroll)
                 .child(h_flex().w_full().justify_center().child(column)),
         )
-        .child(Scrollbar::vertical(scroll).id("whats-new-scrollbar").mode(ScrollbarMode::Always))
+        .child(Scrollbar::vertical("whats-new-scrollbar", scroll, ScrollbarMode::Always))
         .into_any_element()
 }
 
@@ -355,7 +354,7 @@ fn hero(p: &Palette, release: &Release, turkish: bool) -> AnyElement {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(L::Sparkles).size(px(16.)).text_color(p.accent))
+                .child(Icon::new(L::Sparkles).size(icon::MD).text_color(p.accent))
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.accent).child(format!("rustyfiles {}", release.version))),
         )
         .child(div().text_3xl().font_weight(FontWeight::BOLD).whitespace_normal().child(release.title.shown(turkish).to_string()))
@@ -401,7 +400,7 @@ fn card_view(p: &Palette, index: usize, card: &Card, turkish: bool) -> AnyElemen
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::new(icon).size(px(20.)).text_color(p.accent)),
+                .child(Icon::new(icon).size(icon::XL).text_color(p.accent)),
         )
         .child(words)
         .into_any_element()
@@ -413,7 +412,7 @@ fn older_release(p: &Palette, index: usize, release: &Release, turkish: bool) ->
         h_flex()
             .gap_3()
             .items_start()
-            .child(div().pt(px(2.)).child(Icon::new(icon_named(&card.icon).unwrap_or(L::Sparkles)).size(px(14.)).text_color(p.accent)))
+            .child(div().pt(px(2.)).child(Icon::new(icon_named(&card.icon).unwrap_or(L::Sparkles)).size(icon::SM).text_color(p.accent)))
             .child(
                 div()
                     .flex_1()
@@ -440,7 +439,7 @@ fn older_release(p: &Palette, index: usize, release: &Release, turkish: bool) ->
 
 #[cfg(test)]
 mod tests {
-    // (not `use super::*`: it would bring in gpui_kit's own `test` attribute, which shadows the standard one and never stops expanding)
+    // Explicit imports keep GPUI's test attribute from shadowing #[test].
     use super::{FILES, ITEM_MS, NEW_INSTALL_MS, Release, TOTAL_MS, Text, Decision, action_place, core_of, decide, entrance, icon_named, is_existing_install, pages, releases};
 
     fn page(version: &str) -> Release {

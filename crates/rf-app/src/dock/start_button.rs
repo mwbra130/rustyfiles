@@ -29,7 +29,7 @@
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::magnify::ease_in_out;
 
 use super::look::Tint;
@@ -721,7 +721,7 @@ pub fn custom_logo(img: Arc<RenderImage>, frames: [Frame; DIAGONALS], k: f32, _s
         .justify_center()
         .flex_none()
         .size(px(box_side))
-        .child(gpui_kit::img(img).size(px(draw_side)).object_fit(ObjectFit::Contain))
+        .child(gpui::img(img).size(px(draw_side)).object_fit(ObjectFit::Contain))
 }
 
 #[cfg(test)]

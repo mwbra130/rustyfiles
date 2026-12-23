@@ -6,8 +6,8 @@
 
 use std::ops::Range;
 
-use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::*;
+use rf_ui::{h_flex, v_flex};
+use gpui::*;
 
 use crate::theme::Palette;
 

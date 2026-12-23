@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{App, Window};
+use gpui::{App, Window};
 
 use crate::i18n::tx;
 

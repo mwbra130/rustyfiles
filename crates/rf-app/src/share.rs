@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::App;
+use gpui::App;
 
 use crate::t;
 

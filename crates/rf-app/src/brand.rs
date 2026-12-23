@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::RenderImage;
+use gpui::RenderImage;
 
 /// The wordmark's SVG: ink `#f2f0ec` for "rusty", ember for "files" and the logo's own colours.
 pub const WORDMARK: &str = include_str!("../assets/rustyfiles-wordmark.svg");

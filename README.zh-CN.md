@@ -534,8 +534,7 @@ rustyfiles 站在他人的成果之上，一路上借鉴了许多想法。
 它的设置与布局塑造了我们的版本，而它将资源管理器替换为默认文件管理器的思路也指引了我们。感谢 Files 社区。
 
 [GPUI](https://gpui.rs) 是 [Zed](https://github.com/zed-industries/zed) 编辑器的 UI 框架，它在 Windows 上以 GPU 绘制 rustyfiles 的每一个像素，
-使这样快速的窗口成为可能。感谢 Zed 团队构建并分享了它，也感谢 [Longbridge](https://github.com/longbridge/gpui-kit) 提供的 gpui-kit，
-即我们所依赖的组件。
+使这样快速的窗口成为可能。感谢 Zed 团队构建并分享了它，也感谢 [Longbridge](https://github.com/longbridge) 提供了我们在早期版本中使用的组件。
 
 DirectLook 沿用了 macOS Quick Look 的理念，还有由 Paddy Xu 开发、率先将其带到 Windows 的 [QuickLook](https://github.com/QL-Win/QuickLook)。
 rarchive 的 RAR 格式知识则来自 Alexander Roshal 的 UnRAR 源代码。

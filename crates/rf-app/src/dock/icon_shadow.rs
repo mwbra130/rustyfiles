@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::look::Palette;
 
@@ -25,5 +25,5 @@ pub fn of(icon: &RenderImage) -> Option<Arc<RenderImage>> {
 
 /// The layer as an element that fills its parent, to be put under the icon in a relative parent of the icon's size.
 pub fn layer(shadow: Arc<RenderImage>, opacity: f32) -> Img {
-    gpui_kit::img(shadow).absolute().top_0().left_0().size_full().opacity(opacity)
+    gpui::img(shadow).absolute().top_0().left_0().size_full().opacity(opacity)
 }

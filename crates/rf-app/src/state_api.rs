@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use gpui_kit::App;
+use gpui::App;
 use rf_core::history::Location;
 
 /// Whether the switch is on now; the pipe, once started, answers only while it is.
@@ -91,7 +91,7 @@ pub fn json(cx: &mut App) -> String {
         if w.is_picker() {
             continue;
         }
-        let pane = |v: &gpui_kit::Entity<crate::folder_view::FolderView>, cx: &App| {
+        let pane = |v: &gpui::Entity<crate::folder_view::FolderView>, cx: &App| {
             let v = v.read(cx);
             let loc = v.location();
             let path = loc.path().map(|p| p.to_string_lossy().into_owned());

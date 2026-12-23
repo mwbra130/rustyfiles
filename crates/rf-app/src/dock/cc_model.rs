@@ -5,7 +5,7 @@
 //! The words are passed a translator (`Words`) instead of reading the app's language, so a test can ask for both languages in the
 //! same run without touching the global one; every Turkish text used here has its English pair in `i18n_en` (a test checks that).
 
-use gpui_kit::assets::IconName as L;
+use rf_ui::IconName as L;
 use rf_win::sysstatus::audio::{AudioSnapshot, VolumeGlyph};
 use rf_win::sysstatus::bluetooth::{BluetoothSnapshot, Power};
 use rf_win::sysstatus::inuse::InUse;

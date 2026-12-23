@@ -11,12 +11,11 @@ use crate::t;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::rename::{self, CaseKind, Mode, RenameError, RenameItem, RenameSpec};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::theme::{self, Palette};
 
@@ -294,7 +293,7 @@ fn checkbox(id: &'static str, label: &'static str, on: bool, p: &Palette) -> Sta
                 .border_1()
                 .border_color(if on { p.accent } else { p.text_tertiary })
                 .when(on, |d| d.bg(p.accent))
-                .when(on, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))),
+                .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text))),
         )
         .child(label)
 }
@@ -354,7 +353,7 @@ impl Render for BulkRename {
             .items_center()
             .border_b_1()
             .border_color(p.divider)
-            .child(Icon::new(L::List).size(px(18.)).text_color(p.text_secondary))
+            .child(Icon::new(L::List).size(icon::LG).text_color(p.text_secondary))
             .child(
                 v_flex()
                     .flex_1()
@@ -371,7 +370,7 @@ impl Render for BulkRename {
                     .rounded(theme::RADIUS_SM)
                     .cursor_pointer()
                     .hover(|s| s.bg(p.hover))
-                    .child(Icon::new(L::X).size(px(14.)))
+                    .child(Icon::new(L::X).size(icon::SM))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(BulkRenameEvent::Close))),
             );
 
@@ -524,7 +523,7 @@ impl Render for BulkRename {
                                     .text_color(p.text_secondary)
                                     .child(old),
                             )
-                            .child(Icon::new(L::ArrowRight).size(px(14.)).text_color(p.text_tertiary))
+                            .child(Icon::new(L::ArrowRight).size(icon::SM).text_color(p.text_tertiary))
                             .child(match err {
                                 Some(e) => h_flex()
                                     .flex_1()

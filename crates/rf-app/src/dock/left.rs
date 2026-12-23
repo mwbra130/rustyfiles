@@ -10,10 +10,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::monitors::{Content, Search};
 use rf_win::weather::{Observation, Outcome};
 use rf_win::weather_location::LocatedWeather;
@@ -54,7 +53,7 @@ pub struct LeftIsland {
     icon_timer_armed: bool,
     /// A launcher that is pressed, and in the hand once the pointer has moved: what a drag to the middle island carries.
     carry: Option<Carry>,
-    carry_watch: Option<gpui_kit::Task<()>>,
+    carry_watch: Option<gpui::Task<()>>,
     /// The release that ended a carry is not a click on the launcher it began on.
     swallow_click: bool,
 }
@@ -727,7 +726,7 @@ impl Render for LeftIsland {
                     })
             })
             .when(!field_hidden, |d| d.cursor_pointer().hover(move |s| s.bg(pressed)).active(move |s| s.bg(plate)))
-            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).flex_shrink_0().text_color(secondary))
+            .child(Icon::new(L::Search).size(px(plan::FIELD_ICON * k)).text_color(secondary))
             // what is being typed in the panel above is shown here too; the panel's own field takes the keys (this window is never
             // activated, so it cannot)
             .when(!button, |d| {
@@ -787,7 +786,7 @@ impl Render for LeftIsland {
                             cx.defer(move |cx| super::panel::start_field_context_menu(pos, cx));
                         })
                 })
-                .child(Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day))).size(px(plan::WEATHER_ICON * k)).flex_shrink_0().text_color(pal.text().hsla()))
+                .child(Icon::new(picture_icon(plan::weather_picture(o.code, o.is_day))).size(px(plan::WEATHER_ICON * k)).text_color(pal.text().hsla()))
                 .child(text)
         });
 
@@ -812,7 +811,7 @@ impl Render for LeftIsland {
                     let (dw, dh) = super::look::running_dot_size(in_front);
                     let dot = pal.running_dot(in_front).hsla();
                     let face: AnyElement = match picture {
-                        Some(im) => gpui_kit::img(im).size(px(24. * k)).into_any_element(),
+                        Some(im) => gpui::img(im).size(px(24. * k)).into_any_element(),
                         None => text_14(div(), k).child(plan::initial(&app.name)).into_any_element(),
                     };
                     row = row.child(
@@ -910,7 +909,7 @@ mod tests {
 
     #[test]
     fn only_primary_clicks_activate_start_and_search() {
-        use gpui_kit::{ClickEvent, KeyboardClickEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, TouchClickEvent};
+        use gpui::{ClickEvent, KeyboardClickEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseUpEvent, TouchClickEvent};
         let mouse = |down, up| {
             ClickEvent::Mouse(MouseClickEvent {
                 down: MouseDownEvent { button: down, ..Default::default() },

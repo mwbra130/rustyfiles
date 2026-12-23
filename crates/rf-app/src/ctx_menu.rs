@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use futures::channel::oneshot;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_core::{Location, SortDir, SortKey};
 use rf_win::ctxmenu::{MenuOutcome, ShellItem, ShellTarget};
 use rf_win::fileops::Transfer;
@@ -161,6 +161,33 @@ fn cursor() -> (i32, i32) {
 impl FolderView {
     /// Opens our context menu for the selection (or the folder background) at the mouse.
     pub fn show_context_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.location().cloud_address().is_some() {
+            if self.loading || self.error.is_some() { return }
+            // Never ask a shell extension for verbs on a cloud address.
+            let me = cx.entity().downgrade();
+            let mut menu = Menu::default();
+            if background {
+                menu.items.extend([own_new_folder(&me), own_new_text(&me)]);
+            } else {
+                menu.items.push(Item::action(t!("Aç"), icon(L::FolderOpen), act(&me, |v, _, cx| v.open_from_menu(cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)));
+                menu.items.push(Item::action(t!("Kes"), icon(L::Scissors), act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))));
+                menu.items.push(Item::action(t!("Kopyala"), icon(L::Copy), act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
+                if self.selected.len() == 1 {
+                    menu.items.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(&me, |v, w, cx| v.begin_rename(w, cx))).hint("F2"));
+                }
+                menu.items.push(Item::action(t!("Sil"), icon(L::Trash), act(&me, |v, w, cx| v.delete_selected(false, w, cx))).hint("Del"));
+            }
+            if background || self.selected_is_single_dir() {
+                menu.items.push(Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(&me, move |v, w, cx| {
+                    if background { v.paste(w, cx); } else { v.paste_into_selected(w, cx); }
+                })).enabled(crate::ops::cloud_clipboard() || rf_win::clipboard::has_files()));
+            }
+            if background {
+                menu.items.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(&me, |v, _, cx| v.refresh(cx))));
+            }
+            fluent_menu::show_context(menu, window.mouse_position(), window, cx);
+            return;
+        }
         if matches!(self.location(), rf_core::history::Location::Shell { .. }) {
             if shift_down() {
                 self.show_shell_folder_menu(background, cx);
@@ -433,7 +460,7 @@ impl FolderView {
     }
 
     fn quick_clipboard(&self, me: &Me, with_items: bool) -> Vec<Quick> {
-        let paste_ok = rf_win::clipboard::can_paste();
+        let paste_ok = crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste();
         if !with_items {
             return vec![
                 Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))).key('p'),
@@ -578,7 +605,7 @@ impl FolderView {
                 click: None,
             });
         }
-        if explorer_theme && rf_win::clipboard::can_paste() {
+        if explorer_theme && (crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste()) {
             v.push(
                 Item::action(
                     t!("Yapıştır"),
@@ -918,9 +945,10 @@ impl FolderView {
                 &d,
             ));
         }
-        if single_dir && can_open_terminal(&target_dir) && crate::addons::installed(INALTERM).is_some() {
-            let d = target_dir.clone();
-            v.push(Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone())));
+        if single_dir && can_open_terminal(&target_dir) {
+            if let Some(row) = inalterm_row(&target_dir) {
+                v.push(row);
+            }
         }
         if self.home_target().is_some() {
             // Home's recent items: take one off this list (issue 2360). The file stays, and Windows' own recent items are left
@@ -1053,9 +1081,8 @@ impl FolderView {
                 .hint(crate::keymap_editor::menu_keys("Ctrl+Shift+`", cx)),
                 &d,
             ));
-            if crate::addons::installed(INALTERM).is_some() {
-                let d = dir.to_path_buf();
-                v.push(Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone())));
+            if let Some(row) = inalterm_row(dir) {
+                v.push(row);
             }
         }
         // the folder organizer: only where the folder has rules
@@ -1114,6 +1141,35 @@ fn with_admin_terminal(row: Item, dir: &std::path::Path) -> Item {
     }
     let d = dir.to_path_buf();
     row.side(L::ShieldCheck, terminal_labels().1, true, move |_, _| open_terminal_admin(d.clone()))
+}
+
+/// The terminal rows of a menu for `dir`: "Open in terminal" (named for the terminal chosen) with "as administrator" as its side
+/// button, and inalterm's own row where `inalterm_row` wants it. For the menus that are not the file list's (the sidebar), which
+/// had two rows of their own, always named for Windows Terminal (the user, 2026-12-23).
+pub(crate) fn terminal_rows(dir: &std::path::Path) -> Vec<Item> {
+    let d = dir.to_path_buf();
+    let mut rows = vec![with_admin_terminal(Item::action(terminal_labels().0, icon(L::SquareTerminal), move |_, _| open_terminal(d.clone())), dir)];
+    rows.extend(inalterm_row(dir));
+    rows
+}
+
+/// The "Open in inalterm" row beside the terminal's own, with its administrator button: only while inalterm is installed and is NOT
+/// the terminal chosen. When it is, the terminal row itself is inalterm's (`terminal_labels`) and a second one showed the same row
+/// twice (the user, 2026-12-23); and the row had no way to start inalterm as administrator.
+fn inalterm_row(dir: &std::path::Path) -> Option<Item> {
+    if !inalterm_row_wanted(crate::addons::installed(INALTERM).is_some(), rf_win::shell::is_inalterm_selected()) {
+        return None;
+    }
+    let (d, a) = (dir.to_path_buf(), dir.to_path_buf());
+    Some(
+        Item::action(t!("inalterm'de aç"), icon(L::SquareTerminal), move |_, _| open_in_inalterm(d.clone()))
+            .side(L::ShieldCheck, t!("inalterm'de yönetici olarak aç"), true, move |_, _| open_in_inalterm_admin(a.clone())),
+    )
+}
+
+/// Whether the menus get a row of inalterm's own next to the terminal row (see `inalterm_row`).
+fn inalterm_row_wanted(installed: bool, chosen_terminal: bool) -> bool {
+    installed && !chosen_terminal
 }
 
 /// The terminal rows' names: "Open in inalterm" while inalterm is rustyfiles' terminal (it replaces Windows Terminal's own row in
@@ -1299,6 +1355,7 @@ impl FolderView {
         let original_icons = explorer_theme && (new_menu || sort_menu || layout_menu);
         let context_style = matches!(&which, BarMenu::More) || original_icons;
         let items = match which {
+            BarMenu::New if self.location().cloud_address().is_some() => vec![own_new_folder(&me), own_new_text(&me)],
             BarMenu::New => {
                 let Some(dir) = self.current_dir() else { return };
                 let menu = Menu { quick: Vec::new(), items: own_new_items(&me) };
@@ -2208,21 +2265,26 @@ pub(crate) fn open_in_inalterm(d: PathBuf) {
     });
 }
 
+/// "Open in inalterm as administrator" (Windows asks for permission). Off the UI thread, as [`open_in_inalterm`].
+pub(crate) fn open_in_inalterm_admin(d: PathBuf) {
+    let args: Vec<String> = inalterm_args(&d, crate::i18n::active().code(), crate::settings::theme_override()).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    std::thread::spawn(move || {
+        if !can_open_terminal(&d) {
+            return;
+        }
+        let Some(exe) = crate::addons::program(INALTERM) else { return };
+        if let Err(e) = rf_win::shell::run_elevated(&exe, &args, &d) {
+            log::warn!("inalterm (admin): could not start {}: {e:#}", exe.display());
+        }
+    });
+}
+
 /// "Open in Terminal as administrator" (Windows asks for permission). Off the UI thread, as [`open_terminal`].
 pub(crate) fn open_terminal_admin(d: PathBuf) {
     // inalterm as the terminal chosen: it is the one that starts as administrator (the user, 2026-12-18: the row opened Windows
     // Terminal whatever was chosen)
     if rf_win::shell::is_inalterm_selected() && crate::addons::installed(INALTERM).is_some() {
-        let args: Vec<String> = inalterm_args(&d, crate::i18n::active().code(), crate::settings::theme_override()).iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        std::thread::spawn(move || {
-            if !can_open_terminal(&d) {
-                return;
-            }
-            let Some(exe) = crate::addons::program(INALTERM) else { return };
-            if let Err(e) = rf_win::shell::run_elevated(&exe, &args, &d) {
-                log::warn!("inalterm (admin): could not start {}: {e:#}", exe.display());
-            }
-        });
+        open_in_inalterm_admin(d);
         return;
     }
     std::thread::spawn(move || {
@@ -2631,7 +2693,7 @@ mod terminal_tests {
 
     #[test]
     fn only_ctrl_shift_click_opens_the_terminal_as_administrator() {
-        use gpui_kit::Modifiers;
+        use gpui::Modifiers;
         let held = |control, shift, alt| Modifiers { control, shift, alt, ..Default::default() };
         assert_eq!(super::wants_admin_terminal(&held(true, true, false)), !cfg!(target_os = "linux"));
         assert_eq!(super::wants_admin_terminal(&held(true, true, true)), !cfg!(target_os = "linux"));
@@ -3419,6 +3481,14 @@ mod first_wait_tests {
 
 #[cfg(test)]
 mod shell_group_menu_tests {
+    #[test]
+    fn inalterm_gets_a_row_of_its_own_only_when_it_is_not_the_terminal() {
+        // (when it is the terminal chosen, the terminal row already is inalterm's: a second one doubled it, the user 2026-12-23)
+        assert!(super::inalterm_row_wanted(true, false));
+        assert!(!super::inalterm_row_wanted(true, true));
+        assert!(!super::inalterm_row_wanted(false, false));
+    }
+
     use super::group_keys;
     use crate::folder_view::GroupBy;
 

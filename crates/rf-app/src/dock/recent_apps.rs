@@ -63,7 +63,7 @@ fn writes_now(noted: Noted, since_last: Option<Duration>) -> bool {
 /// `items` (the island's, as shaped by the settings) with the recent apps placed in, after their running apps were noted.
 /// `elsewhere`: the keys of the apps that run on any monitor, so that an app running on another dock is not offered as recent.
 /// Before the file is read nothing is placed (the next refresh has it).
-pub fn with_recents(items: Vec<DockItem>, elsewhere: &[String], cx: &gpui_kit::App) -> Vec<DockItem> {
+pub fn with_recents(items: Vec<DockItem>, elsewhere: &[String], cx: &gpui::App) -> Vec<DockItem> {
     let (recent, to_write) = {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         if !st.loaded {

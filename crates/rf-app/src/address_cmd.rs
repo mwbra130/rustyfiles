@@ -146,18 +146,35 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // "*jpg": no path can hold it, so it is a search of the open folder (on Home, of every indexed drive), as typed into
+        // the search box, instead of "folder not found" (issue 5247)
+        if !from_completion && self.picker.is_none() && rf_core::addrcmd::is_name_pattern(&text) {
+            self.run_search(text.trim().to_string(), window, cx);
+            cx.notify();
+            return;
+        }
         let Some(loc) = parse_location(&text) else {
             self.focus_active(window, cx);
             cx.notify();
             return;
         };
+        // Even a disabled account must never reach relative resolution or the command runner.
+        if loc.cloud_address().is_some() {
+            #[cfg(windows)]
+            if self.picker.is_none() && crate::hyperdrive::enabled() {
+                self.navigate(loc, window, cx);
+            }
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
         let typed = match &loc {
             Location::Path(p) => p.clone(),
             _ => PathBuf::new(),
         };
         let tab = self.active_tab().clone();
         let open_dir = match tab.read(cx).location() {
-            Location::Path(p) if !rf_win::ftp::is_remote(p) && rf_win::network::server_root(p).is_none() && crate::archive_view::split(p).is_none() => Some(p.clone()),
+            Location::Path(p) if !rf_core::hyperdrive::is_cloud(p) && !rf_win::ftp::is_remote(p) && rf_win::network::server_root(p).is_none() && crate::archive_view::split(p).is_none() => Some(p.clone()),
             _ => None,
         };
         if self.picker.is_some() {

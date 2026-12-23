@@ -12,7 +12,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::App;
+use gpui::App;
 
 /// The family name the setting stores and the theme asks for.
 pub const INAL_SANS: &str = "Inal Sans";

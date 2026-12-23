@@ -6,7 +6,7 @@
 //! The drags switch it on and off ([`show`], [`clear`]); the islands draw it ([`overlay`], one call in each one's render). It is
 //! two small values and nothing else: at rest nothing is drawn and no frame is asked for.
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::look::Palette;
 
@@ -116,7 +116,7 @@ pub fn overlay(hint: Hint, pal: Palette, glass: Option<[Pixels; 4]>, radius: Pix
                         .items_center()
                         .justify_center()
                         .bg(outline(pal, alpha))
-                        .child(gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Plus).size(px(13.)).text_color(pal.fallback_fill().hsla())),
+                        .child(rf_ui::Icon::new(rf_ui::IconName::Plus).size(px(13.)).text_color(pal.fallback_fill().hsla())),
                 )
         })
     };

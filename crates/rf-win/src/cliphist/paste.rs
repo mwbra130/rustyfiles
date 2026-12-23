@@ -40,9 +40,14 @@ const WAIT_MAX_MS: u64 = 500;
 /// Steps 2 to 5 of the paste. The order matters: the entry is on the clipboard before anything can refuse, so a refusal leaves the
 /// user one Ctrl+V away.
 pub fn paste_steps(env: &dyn Env, kept: &Kept, target: isize) -> PasteResult {
+    paste_steps_with(env, kept, target, || {})
+}
+
+fn paste_steps_with(env: &dyn Env, kept: &Kept, target: isize, written: impl FnOnce()) -> PasteResult {
     if !env.write(kept) {
         return PasteResult::Failed;
     }
+    written();
     if env.foreground() != target {
         return PasteResult::NotForeground;
     }
@@ -67,11 +72,27 @@ pub fn paste_steps(env: &dyn Env, kept: &Kept, target: isize) -> PasteResult {
 
 /// The real thing, with the listener's window as the clipboard owner.
 pub fn paste(kept: &Kept, target: isize, listener: &Listener) -> PasteResult {
-    paste_steps(&SystemEnv { listener }, kept, target)
+    paste_steps(&SystemEnv { listener: Some(listener), owner: listener.owner() }, kept, target)
+}
+
+/// The hidden panel can own an excluded text write without starting clipboard history.
+pub fn paste_text(text: String, target: isize, owner: isize, listener: Option<&Listener>) -> PasteResult {
+    paste_text_with(text, target, owner, listener, || {})
+}
+
+/// The emoji panel can remember the choice before waiting for modifiers. A failed
+/// SendInput and a failed clipboard write otherwise have the same result.
+pub fn paste_text_with(text: String, target: isize, owner: isize, listener: Option<&Listener>, written: impl FnOnce()) -> PasteResult {
+    let owner = listener.map_or(windows::Win32::Foundation::HWND(owner as *mut _), Listener::owner);
+    if owner.0.is_null() {
+        return PasteResult::Failed;
+    }
+    paste_steps_with(&SystemEnv { listener, owner }, &Kept::Text(text), target, written)
 }
 
 struct SystemEnv<'a> {
-    listener: &'a Listener,
+    listener: Option<&'a Listener>,
+    owner: windows::Win32::Foundation::HWND,
 }
 
 impl Env for SystemEnv<'_> {
@@ -92,9 +113,11 @@ impl Env for SystemEnv<'_> {
                 self.0.end_own_write();
             }
         }
-        self.listener.begin_own_write();
-        let _mark = Mark(self.listener);
-        write_clipboard(self.listener.owner(), kept).is_ok()
+        let _mark = self.listener.map(|listener| {
+            listener.begin_own_write();
+            Mark(listener)
+        });
+        write_clipboard(self.owner, kept).is_ok()
     }
 
     fn modifiers_down(&self) -> bool {
@@ -377,6 +400,17 @@ mod tests {
         f.higher = true;
         assert_eq!(paste_steps(&f, &text(), 7), PasteResult::TargetElevated);
         assert_eq!((f.written.get(), f.sent.get()), (1, 0));
+    }
+
+    #[test]
+    fn a_choice_counts_once_only_if_the_clipboard_was_written() {
+        let mut f = Fake::new(8);
+        let count = Cell::new(0);
+        let written = || count.set(count.get() + 1);
+        assert_eq!(paste_steps_with(&f, &text(), 7, written), PasteResult::NotForeground);
+        f.fail_write = true;
+        assert_eq!(paste_steps_with(&f, &text(), 7, written), PasteResult::Failed);
+        assert_eq!(count.get(), 1);
     }
 
     #[test]

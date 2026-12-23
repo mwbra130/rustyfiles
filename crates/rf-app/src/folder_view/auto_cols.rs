@@ -23,7 +23,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::format;
 
 use super::FolderView;

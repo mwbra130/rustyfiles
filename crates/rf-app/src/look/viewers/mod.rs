@@ -14,7 +14,6 @@ pub mod info;
 pub mod markdown;
 pub mod pdf;
 pub mod rd_video;
-pub(crate) mod rtl_markdown;
 pub mod text;
 mod text_select;
 pub mod video;

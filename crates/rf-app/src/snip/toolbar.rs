@@ -5,10 +5,9 @@
 //!
 //! It never takes the foreground (see `mod.rs`): a click on a button is a click, and nothing changes hands.
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex};
 use rf_win::snip::model::Mode;
 
 use super::State;
@@ -87,7 +86,7 @@ impl Render for ToolbarView {
                     .cursor_pointer()
                     .when(on, |d| d.bg(look.accent).text_color(look.on_accent))
                     .when(!on, |d| d.hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed)))
-                    .child(Icon::new(icon).size(px(16.)))
+                    .child(Icon::new(icon).size(icon::MD))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx))),
             );
@@ -103,8 +102,8 @@ impl Render for ToolbarView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .active(move |s| s.bg(pressed))
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Kapat")).build(w, cx))
-                .child(Icon::new(L::X).size(px(16.)))
+                .tooltip(move |_, cx| rf_ui::tooltip::label(t!("Kapat"), cx))
+                .child(Icon::new(L::X).size(icon::MD))
                 .on_click(cx.listener(|_, _, _, cx| cx.defer(super::cancel))),
         )
     }

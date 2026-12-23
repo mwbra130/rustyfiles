@@ -8,7 +8,7 @@
 //! of every glass's picture of the screen (it lies on the bar's glass, which must not see it). Opened when the bar is out, closed when
 //! it starts to go, when the decorations are off or out of season. Nothing moves in it: it is drawn once when it opens.
 
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::layout::Rect;
 
 use super::host::{self, MonId};

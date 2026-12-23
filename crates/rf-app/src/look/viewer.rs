@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui_kit::{AnyElement, App, Modifiers, SharedString, Window};
+use gpui::{AnyElement, App, Modifiers, SharedString, Window};
 
 /// Dosyanın başından okunan bayt sayısı (tür tanıma için).
 pub const HEAD_LEN: usize = 16 * 1024;

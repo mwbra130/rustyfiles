@@ -18,11 +18,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::look::Popup;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::glass_watch::{self, PopupGlass};
 use crate::liquid::{self, Glide, Metrics};
@@ -310,14 +310,12 @@ pub struct MenuView {
     focus: FocusHandle,
     /// Set when the levels live in their own Acrylic popup windows.
     popup: Option<PopupState>,
-    /// The menu was opened from a window that shows glass (or from a popup that does): the liquid look, whose rows have other
-    /// measures, so the layout reads it too.
-    liquid: bool,
+    surface: Popup,
+    dark: bool,
     /// File-list context menus use Explorer-style icons when that theme is enabled.
     explorer_context: bool,
     /// Windows' own glyphs for the menu's pictures: in the Explorer look, or asked for on their own (issue 407).
     windows_icons: bool,
-    background: WindowBackgroundAppearance,
     /// Some popups borrow the Explorer surface while keeping the app's original icons.
     original_icons: bool,
     /// The menu is at least this wide (see [`show_wide`]); 0 for the usual width.
@@ -438,9 +436,8 @@ fn show_ex(
     if host(cx).is_some() {
         close(window, cx);
     }
-    let material = cx.global::<crate::settings::Settings>().menu_material;
-    let auto_liquid = auto_liquid.unwrap_or_else(|| crate::glass::liquid(crate::look::window::hwnd_of(window)));
-    let (liquid, background) = material.resolve(auto_liquid, explorer_context, crate::settings::materials_available(), crate::settings::glass_available());
+    let palette = Palette::for_window(window);
+    let surface = theme::popup(cx, auto_liquid.unwrap_or(palette.liquid), explorer_context);
     let restore = window.focused(cx);
     let main = window.window_handle();
     let menu = if cx.global::<crate::settings::Settings>().menu.quick_as_rows { quick_into_rows(menu) } else { menu };
@@ -458,10 +455,10 @@ fn show_ex(
         hover_gen: 0,
         focus: cx.focus_handle(),
         popup: None,
-        liquid,
+        surface,
+        dark: palette.dark,
         explorer_context,
         windows_icons: explorer_context || cx.global::<crate::settings::Settings>().menu_windows_icons,
-        background,
         original_icons,
         min_w,
         glides: RefCell::new(BTreeMap::new()),
@@ -818,7 +815,7 @@ fn run_in_main(run: Run, window: &mut Window, cx: &mut App) {
 /// Opens / rebuilds / closes level windows to match the menu state. False if the root popup
 /// could not be created.
 fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
-    let (wanted, have, dark, liquid, display, background) = {
+    let (wanted, have, dark, display, surface) = {
         let m = view.read(cx);
         let Some(pp) = &m.popup else { return false };
         let display = pp.display;
@@ -829,19 +826,7 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
             .map(|(lv, r)| LevelKey { root_gen: m.root_gen, path: m.open[..lv].to_vec(), bounds: *r })
             .collect();
         let have: Vec<(AnyWindowHandle, LevelKey)> = pp.wins.borrow().clone();
-        (
-            wanted,
-            have,
-            matches!(cx.window_appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark),
-            m.liquid,
-            display,
-            m.background,
-        )
-    };
-    let dark = match crate::settings::theme_override() {
-        crate::settings::ThemePref::Light => false,
-        crate::settings::ThemePref::Dark | crate::settings::ThemePref::Black => true,
-        crate::settings::ThemePref::System => dark,
+        (wanted, have, m.dark, display, m.surface)
     };
     let keep = have.iter().zip(&wanted).take_while(|(h, w)| h.1 == **w).count();
     let mut wins: Vec<(AnyWindowHandle, LevelKey)> = have[..keep].to_vec();
@@ -850,7 +835,7 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
     // menu never takes it, so its first level opens unfocused like a submenu), then drop
     // the stale ones
     for (lv, key) in wanted.iter().enumerate().skip(keep) {
-        match open_level(view.clone(), lv, key.bounds, lv == 0 && !passive, dark, liquid, display, background, passive, cx) {
+        match open_level(view.clone(), lv, key.bounds, lv == 0 && !passive, dark, display, surface, passive, cx) {
             Some(h) => wins.push((h, key.clone())),
             None if lv == 0 => return false,
             None => break,
@@ -877,13 +862,12 @@ fn open_level(
     bounds: Bounds<Pixels>,
     focus: bool,
     dark: bool,
-    liquid: bool,
     display: Option<DisplayId>,
-    background: WindowBackgroundAppearance,
+    surface: Popup,
     passive: bool,
     cx: &mut App,
 ) -> Option<AnyWindowHandle> {
-    let opaque = matches!(background, WindowBackgroundAppearance::Opaque);
+    let liquid = surface.glass();
     // Settings › "ClearType text": an opaque menu's window is opaque too, and Windows rounds its corners. Only Windows 11 rounds a
     // window's corners: on Windows 10 that opaque square window showed its four corners white around the rounded panel (issue 4333),
     // so there the menu keeps the transparent window whose corners clear, as the flyouts do.
@@ -898,16 +882,7 @@ fn open_level(
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        // The panel is opaque. Its rounded corners must clear to transparent instead of white; with "ClearType text" the window is
-        // opaque too, so that GPUI draws its text with ClearType (it does only in an opaque window), and Windows rounds its corners
-        // (`set_rounded_no_border` below).
-        window_background: if opaque && os_corners {
-            WindowBackgroundAppearance::Opaque
-        } else if opaque {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            theme::window_material(background)
-        },
+        window_background: surface.background(!os_corners),
         // GPUI draws a window that is not the active one at 30 frames a second at most (`inactive_frame_interval`, 33 ms), and a
         // submenu's window never is: the keys stay with the first level. Its highlight then came up to 33 ms after the pointer and
         // its glide ran in three or four steps, two rows behind a moving pointer (Discord, 2026-12-10: measured with the pointer of a
@@ -917,7 +892,7 @@ fn open_level(
     };
     let r = cx.open_window_sync(opts, move |w, cx| {
         let hwnd = theme::style_popup(w, cx, dark, liquid);
-        if opaque && os_corners {
+        if surface == Popup::Card && os_corners {
             rf_win::window::set_rounded_no_border(hwnd);
         }
         if passive {
@@ -930,7 +905,7 @@ fn open_level(
         if !focus {
             rf_win::window::look_active(hwnd);
         }
-        cx.new(|cx| LevelView::new(view, level, liquid.then_some(dark), opaque, passive, w, cx))
+        cx.new(|cx| LevelView::new(view, level, surface, dark, passive, w, cx))
     });
     match r {
         Ok(h) => Some(h.into()),
@@ -945,7 +920,7 @@ fn open_level(
 struct LevelView {
     menu: Entity<MenuView>,
     level: usize,
-    opaque: bool,
+    surface: Popup,
     passive: bool,
     focus: FocusHandle,
     /// The glass behind this level's window, in the liquid look.
@@ -955,12 +930,11 @@ struct LevelView {
 }
 
 impl LevelView {
-    /// `liquid`: `Some(dark)` to sit on glass, `None` for the Acrylic window.
     fn new(
         menu: Entity<MenuView>,
         level: usize,
-        liquid: Option<bool>,
-        opaque: bool,
+        surface: Popup,
+        dark: bool,
         passive: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -991,9 +965,9 @@ impl LevelView {
         if level == 0 && !passive {
             window.focus(&focus, cx);
         }
-        let glass = liquid.map(|dark| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
+        let glass = surface.glass().then(|| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
         let watch = glass.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        Self { menu, level, opaque, passive, focus, glass, _watch: watch, _subs: subs }
+        Self { menu, level, surface, passive, focus, glass, _watch: watch, _subs: subs }
     }
 }
 
@@ -1010,17 +984,12 @@ impl Render for LevelView {
         if self.menu.read(cx).glide_busy(level) {
             window.request_animation_frame();
         }
-        // Solid menus take their colors from the theme.
-        let surface = if self.opaque {
-            div().size_full().rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg()
-        } else {
-            let fill = self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| theme::popup_fill(&p));
-            div().size_full().when_some(fill, |d, f| d.bg(f))
-        };
-        surface
+        self.surface.panel(div(), p.border)
+            .size_full()
+            .bg(p.popup_fill(self.surface, self.glass.as_ref()))
             .track_focus(&self.focus)
             // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
-            .font_family(gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+            .font_family(cx.global::<rf_ui::Theme>().font_family.clone())
             .text_color(p.text)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.menu.update(cx, |m, cx| m.on_key(ev, window, cx));
@@ -1085,7 +1054,7 @@ pub fn shell_menu_icon(icon: &rf_win::ctxmenu::ShellIcon, cx: &mut App) -> MenuI
 /// Tints a monochrome BGRA mask (`alpha = 0` transparent background, `alpha = 255` foreground ink)
 /// in `color`, returning straight-alpha BGRA bytes for GPUI `RenderImage`.
 fn tint_monochrome_bgra(mask_bgra: &[u8], color: Hsla) -> Vec<u8> {
-    let c: gpui_kit::Rgba = color.into();
+    let c: gpui::Rgba = color.into();
     let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let (r, g, b, a) = (ch(c.r), ch(c.g), ch(c.b), ch(c.a));
     let mut out = Vec::with_capacity(mask_bgra.len());
@@ -1102,7 +1071,7 @@ fn tint_monochrome_bgra(mask_bgra: &[u8], color: Hsla) -> Vec<u8> {
 
 fn shell_mask_image(icon: &rf_win::ctxmenu::ShellIcon, color: Hsla, cx: &mut App) -> Option<Arc<RenderImage>> {
     use std::hash::{Hash, Hasher};
-    let c: gpui_kit::Rgba = color.into();
+    let c: gpui::Rgba = color.into();
     let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let rgba_key = (ch(c.r), ch(c.g), ch(c.b), ch(c.a));
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1159,7 +1128,7 @@ fn level_height(items: &[Item], quick: bool, m: &Metrics) -> f32 {
 /// padding (issue 1877: the last row's highlight 3 px from the bottom border against 5 px at the sides). The glass
 /// panels have no border and open at `level_height` itself.
 fn popup_height(items: &[Item], quick: bool, m: &Metrics, opaque: bool) -> f32 {
-    level_height(items, quick, m) + if opaque { 2. } else { 0. }
+    level_height(items, quick, m) + if opaque { 2. * f32::from(rf_ui::tokens::BORDER) } else { 0. }
 }
 
 /// Where the first level of a menu of height `h` stands inside `ay..=bottom` when it is opened at `py`: under the pointer when it
@@ -1441,7 +1410,7 @@ impl MenuView {
                 // a list taller than the screen scrolls with the highlight (discussion 1868: only the mouse moved it). In the liquid
                 // look the highlight's capsule is the list's first child, so the rows come one later.
                 if let Some((lv, ix)) = self.hl {
-                    self.scroll_of(lv).scroll_to_item(ix + usize::from(self.liquid));
+                    self.scroll_of(lv).scroll_to_item(ix + usize::from(self.surface.glass()));
                 }
                 cx.notify();
             }
@@ -1516,7 +1485,7 @@ impl MenuView {
     }
 
     fn render_quick(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let m = liquid::metrics(self.liquid);
+        let m = liquid::metrics(self.surface.glass());
         let explorer_toolbar = self.explorer_context && self.quick.len() >= 4;
         let mut row = h_flex().h(px(quick_row_h())).px_1().items_center();
         if explorer_toolbar {
@@ -1539,7 +1508,7 @@ impl MenuView {
                     .items_center()
                     .justify_center()
                     .rounded(px(4.))
-                    .tooltip(move |w, cx| menu_tooltip(tip.clone(), w, cx))
+                    .tooltip(move |_, cx| menu_tooltip(tip.clone(), cx))
                     .text_color(if q.enabled { p.text } else { p.text_tertiary })
                     .when(q.enabled, |d| {
                         d.hover(|s| s.bg(p.hover))
@@ -1591,7 +1560,7 @@ impl MenuView {
 
     /// Whether the capsule of level `lv` is still on its way.
     fn glide_busy(&self, lv: usize) -> bool {
-        if !self.liquid {
+        if !self.surface.glass() {
             return false;
         }
         let key = self.open.get(..lv).unwrap_or(&self.open).to_vec();
@@ -1606,7 +1575,7 @@ impl MenuView {
     /// `column`: the level reserves the leading tick column (liquid look, some row ticked).
     fn render_row(&self, level: usize, ix: usize, item: &Item, column: bool, side_col: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let highlighted = self.hl == Some((level, ix)) || self.open.get(level) == Some(&ix);
-        let m = liquid::metrics(self.liquid);
+        let m = liquid::metrics(self.surface.glass());
         match item {
             // (no row shrinks: in a level that scrolls, the list squeezed its rows to fit instead, and a submenu then opened beside
             // where its row would have been; issue 175)
@@ -1620,7 +1589,7 @@ impl MenuView {
             Item::Action { label, icon, hint, enabled, checked, side, .. } => {
                 let enabled = *enabled;
                 let side = side_col.then(|| side.as_ref().filter(|_| enabled).map(|s| side_button(level, ix, s, p, cx)));
-                let content = if self.liquid {
+                let content = if self.surface.glass() {
                     // the tick is in the leading column and the icon keeps its place after it
                     row_content(
                         label.clone(),
@@ -1655,7 +1624,7 @@ impl MenuView {
                     .h(px(m.row_h))
                     .flex_shrink_0()
                     // (the liquid highlight is the capsule behind the rows, not a fill of the row)
-                    .when(!self.liquid, |d| d.rounded(px(4.)).when(highlighted && enabled, |d| d.bg(p.hover)).when(enabled, |d| d.active(|s| s.bg(p.pressed))))
+                    .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted && enabled, |d| d.bg(p.hover)).when(enabled, |d| d.active(|s| s.bg(p.pressed))))
                     .on_hover(cx.listener(move |m, on: &bool, _, cx| {
                         if *on {
                             m.hover_row(level, ix, false, cx)
@@ -1676,7 +1645,7 @@ impl MenuView {
                         .px_2()
                         .map(|d| if crate::settings::compact_menus() { d.gap_2() } else { d.gap_3() })
                         .items_center()
-                        .rounded(px(if self.liquid { m.hl_h / 2.0 } else { 4.0 }))
+                        .rounded(px(if self.surface.glass() { m.hl_h / 2.0 } else { 4.0 }))
                         .hover(|d| d.bg(p.hover))
                         .active(|d| d.bg(p.pressed))
                         .map(|d| if crate::settings::compact_menus() { d.text_size(compact_text()) } else { d.text_sm() })
@@ -1717,7 +1686,7 @@ impl MenuView {
                 .id(("mr", level * 1000 + ix))
                 .h(px(m.row_h))
                 .flex_shrink_0()
-                .when(!self.liquid, |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.hover)))
+                .when(!self.surface.glass(), |d| d.rounded(px(4.)).when(highlighted, |d| d.bg(p.hover)))
                 .on_hover(cx.listener(move |m, on: &bool, _, cx| {
                     if *on {
                         m.hover_row(level, ix, true, cx)
@@ -1800,7 +1769,7 @@ fn side_button(level: usize, ix: usize, s: &Side, p: &Palette, cx: &mut Context<
     let id = level * 1000 + ix;
     // the shimmer (the gradient moves inside the icon): a light copy of the icon seen through narrow windows that
     // slide across it, so the light runs inside the icon's own lines; three windows of falling strength make the band a gradient
-    let light = gpui_kit::Hsla { l: (accent.l + 0.28).min(0.95), s: (accent.s * 0.7).min(1.0), ..accent };
+    let light = gpui::Hsla { l: (accent.l + 0.28).min(0.95), s: (accent.s * 0.7).min(1.0), ..accent };
     let cycle = Duration::from_millis(2400);
     let shimmer: Option<AnyElement> = moving.then(|| {
         let mut layer = div().absolute().top_0().left_0().size(px(16.)).overflow_hidden();
@@ -1823,7 +1792,7 @@ fn side_button(level: usize, ix: usize, s: &Side, p: &Palette, cx: &mut Context<
                 .absolute()
                 .top_0()
                 .size(px(16.))
-                .child(Icon::new(s.icon).size(px(16.)).text_color(light))
+                .child(Icon::new(s.icon).size(icon::MD).text_color(light))
                 .with_animation(("side-shine-icon", id * 10 + k), Animation::new(cycle).repeat(), move |d, t| d.left(px(-at(t))));
             layer = layer.child(window.child(icon));
         }
@@ -1839,8 +1808,8 @@ fn side_button(level: usize, ix: usize, s: &Side, p: &Palette, cx: &mut Context<
         .justify_center()
         .cursor_pointer()
         .hover(|d| d.bg(p.pressed))
-        .child(div().relative().size(px(16.)).child(Icon::new(s.icon).size(px(16.)).text_color(accent)).children(shimmer))
-        .tooltip(move |window, cx| menu_tooltip(tip.clone(), window, cx))
+        .child(div().relative().size(px(16.)).child(Icon::new(s.icon).size(icon::MD).text_color(accent)).children(shimmer))
+        .tooltip(move |_, cx| menu_tooltip(tip.clone(), cx))
         // (the row under it must not take the press as its own)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |_, _, window, cx| {
@@ -1874,12 +1843,12 @@ fn row_content(
         MenuIcon::Tinted(l, c) => lucide_menu_icon(l, explorer_context, original_icons, Some(c)),
         MenuIcon::Image(img) => div()
             .when(!enabled, |d| d.opacity(0.45))
-            .child(gpui_kit::img(img).size(icon_size()))
+            .child(gpui::img(img).size(icon_size()))
             .into_any_element(),
         MenuIcon::Mask(mask) => {
             let color = if enabled { p.text } else { p.text_tertiary };
             match shell_mask_image(&mask, color, cx) {
-                Some(img) => div().child(gpui_kit::img(img).size(icon_size())).into_any_element(),
+                Some(img) => div().child(gpui::img(img).size(icon_size())).into_any_element(),
                 None => div().into_any_element(),
             }
         }
@@ -1899,7 +1868,7 @@ fn row_content(
         // the room the side buttons were there to save); no row has both
         .when(lead, |d| {
             let ticked = (tick == liquid::TickSlot::Tick)
-                .then(|| Icon::new(L::Check).size(px(14.)).text_color(if enabled { p.text } else { p.text_tertiary }).into_any_element());
+                .then(|| Icon::new(L::Check).size(icon::SM).text_color(if enabled { p.text } else { p.text_tertiary }).into_any_element());
             d.child(div().w(px(liquid::TICK_COL)).ml(px(-6.)).flex_shrink_0().flex().items_center().justify_center().children(lead_side.flatten().or(ticked)))
         })
         .child(div().w(icon_size()).flex_shrink_0().flex().items_center().justify_center().child(icon_el))
@@ -1912,12 +1881,8 @@ fn row_content(
 
 /// A tooltip in a menu: with compact menus its text is the menu's 12 px, not the tooltips' usual 14. It folds inside the panel: a menu's
 /// window is the menu and nothing more, so a tip wider than the menu was cut off at the window's edge (issue 1878).
-fn menu_tooltip(tip: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
-    let tip = tip.into();
-    // (the panel's width less the tip's own margin and padding, and a little slack)
-    let room = px(menu_w() - 48.);
-    let tooltip = gpui_kit::component::tooltip::Tooltip::element(move |_, _| div().max_w(room).child(tip.clone()));
-    if crate::settings::compact_menus() { tooltip.text_size(compact_text()).build(window, cx) } else { tooltip.build(window, cx) }
+fn menu_tooltip(tip: SharedString, cx: &mut App) -> AnyView {
+    rf_ui::tooltip::menu(tip, px(menu_w()), crate::settings::compact_menus(), cx)
 }
 
 fn lucide_menu_icon(icon: L, explorer_context: bool, original_icons: bool, tint: Option<Hsla>) -> AnyElement {
@@ -1948,7 +1913,7 @@ impl MenuView {
     /// Whether the panels are drawn with the opaque `border_1` panel (the in-window fallback and the Solid popups), as
     /// opposed to the borderless glass ones: their windows are `popup_height` tall, these are `level_height` tall.
     fn bordered(&self) -> bool {
-        matches!(self.background, WindowBackgroundAppearance::Opaque)
+        self.surface == Popup::Card
     }
 
     /// Rects of every visible level inside `area`, for a menu opened at `anchor` (same space:
@@ -1957,7 +1922,7 @@ impl MenuView {
     /// before the first frame.
     fn layout(&self, area: Bounds<Pixels>, anchor: Point<Pixels>) -> Vec<Bounds<Pixels>> {
         let levels = self.levels();
-        let m = liquid::metrics(self.liquid);
+        let m = liquid::metrics(self.surface.glass());
         let (ax, ay) = (f32::from(area.origin.x), f32::from(area.origin.y));
         let (right, bottom) = (ax + f32::from(area.size.width), ay + f32::from(area.size.height));
         let max_h = (bottom - ay - 2. * EDGE).max(m.row_h);
@@ -2024,7 +1989,7 @@ impl MenuView {
 
     /// Content of one level (quick row + rows), scrolling when taller than `max_h`.
     fn render_level(&self, lv: usize, items: &Rc<Vec<Item>>, p: &Palette, max_h: Option<f32>, cx: &mut Context<Self>) -> AnyElement {
-        let m = liquid::metrics(self.liquid);
+        let m = liquid::metrics(self.surface.glass());
         let quick = lv == 0 && !self.quick.is_empty();
         let full = level_height(items, quick, &m);
         // `max_h` is the window's height on the popup path, borders included (see `popup_height`): a level that exactly
@@ -2037,10 +2002,10 @@ impl MenuView {
         let mut list =
             v_flex().id(("menu-list", lv)).relative().when(scroll, |d| d.max_h(px(list_max)).overflow_y_scroll().track_scroll(&handle));
         // the leading tick column: only in the liquid look, only when some row of this level is ticked
-        let column = liquid::has_tick_column(self.liquid, items.iter().any(|i| matches!(i, Item::Action { checked: true, .. })));
+        let column = liquid::has_tick_column(self.surface.glass(), items.iter().any(|i| matches!(i, Item::Action { checked: true, .. })));
         // the leading side column: when some row of this level has a side button
         let side_col = items.iter().any(|i| matches!(i, Item::Action { side: Some(_), enabled: true, .. }));
-        if self.liquid {
+        if self.surface.glass() {
             // one capsule behind the rows (the list's first child), gliding from row to row
             if let Some(top) = self.capsule_top(lv, items, &m) {
                 list = list.child(liquid::highlight_capsule(top, &m, p.dark));
@@ -2054,7 +2019,7 @@ impl MenuView {
             div()
                 .relative()
                 .child(list)
-                .child(Scrollbar::vertical(&handle).id(("menu-scrollbar", lv)).mode(ScrollbarMode::Always))
+                .child(Scrollbar::vertical(("menu-scrollbar", lv), &handle, ScrollbarMode::Always))
                 .into_any_element()
         } else {
             list.into_any_element()
@@ -2082,17 +2047,13 @@ impl Render for MenuView {
             let (x, y) = (f32::from(r.origin.x), f32::from(r.origin.y));
             let content = self.render_level(lv, items, &p, Some(f32::from(r.size.height)), cx);
             panels.push(
-                div()
+                Popup::Card.panel(div(), p.border)
                     .id(("menu", lv))
                     .absolute()
                     .left(px(x))
                     .top(px(y))
                     .w(px(self.width()))
-                    .rounded(theme::RADIUS)
-                    .bg(p.card_bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .shadow_lg()
+                    .bg(p.popup_fill(Popup::Card, None))
                     .text_color(p.text)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -2190,7 +2151,7 @@ mod tests {
     /// belongs in the row's shortcut column, as the row above it has its own.
     #[test]
     fn a_side_button_made_a_row_shows_its_keys_where_rows_do() {
-        let row = Item::action("Copy item path", MenuIcon::None, |_, _| {}).side(gpui_kit::assets::IconName::Quote, "Copy in quotation marks", false, |_, _| {}).side_keys("Ctrl+Alt+C");
+        let row = Item::action("Copy item path", MenuIcon::None, |_, _| {}).side(rf_ui::IconName::Quote, "Copy in quotation marks", false, |_, _| {}).side_keys("Ctrl+Alt+C");
         let rows = expand_sides(vec![row]);
         let shown: Vec<(String, Option<String>)> = rows
             .iter()

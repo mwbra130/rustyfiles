@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Bounds, IntoElement, Pixels, Styled, Window, canvas, div, px};
+use gpui::{Bounds, IntoElement, Pixels, Styled, Window, canvas, div, px};
 use rf_win::glass::LensSpec;
 
 /// `RUSTYFILES_GLASS=1`: every main window uses the Glass backdrop for this run, whatever the saved setting says (and nothing is saved).
@@ -295,9 +295,9 @@ pub fn lens_stand_in(dark: bool, height: f32) -> impl IntoElement {
         .left_0()
         .size_full()
         .rounded(px((height / 2.0).min(LENS_MAX_RADIUS)))
-        .bg(gpui_kit::hsla(0., 0., 1., fill))
+        .bg(gpui::hsla(0., 0., 1., fill))
         .border_1()
-        .border_color(gpui_kit::hsla(0., 0., 1., edge))
+        .border_color(gpui::hsla(0., 0., 1., edge))
 }
 
 /// Called from a canvas inside the selected row, on every paint: puts the lens on the row (`rect`) and cuts it at `clip` (the viewport
@@ -367,7 +367,7 @@ pub fn lens_probe_shaped(slot: u8, key: u64, shape: LensShape) -> impl IntoEleme
                 if remember {
                     strips().insert(hwnd, use_clip);
                 }
-                clip = Bounds { origin: gpui_kit::point(px(use_clip[0]), px(use_clip[1])), size: gpui_kit::size(px(use_clip[2]), px(use_clip[3])) };
+                clip = Bounds { origin: gpui::point(px(use_clip[0]), px(use_clip[1])), size: gpui::size(px(use_clip[2]), px(use_clip[3])) };
             }
             report_lens(window, slot, key, shape, bounds, clip);
         },

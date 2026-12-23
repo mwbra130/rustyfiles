@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::StreamExt as _;
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::hyperisland::{Activity, LockKey, TransferState, pipe};
 use rf_win::sysstatus::bluetooth::Device;
 use rf_win::sysstatus::power::BatterySnapshot;
@@ -360,7 +360,7 @@ pub fn transfer_news(
 pub struct Sources {
     _pipe: Option<pipe::Server>,
     _notices: Task<()>,
-    _ops: Option<gpui_kit::Subscription>,
+    _ops: Option<gpui::Subscription>,
     _audio: Subscription,
     _watch: Subscription,
     _power: Subscription,

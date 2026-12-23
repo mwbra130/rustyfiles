@@ -19,6 +19,7 @@
 use rf_win::dock::startpane::{self as pane, Act, Facts, Kind};
 
 use super::*;
+use rf_ui::tokens::icon;
 use crate::dock::jump_source::{self, JumpApp};
 
 /// How long a selection rests before its facts are read.
@@ -482,7 +483,7 @@ impl StartView {
                     // (opening is the first thing asked for: its row carries a plate of its own, so the eye finds it)
                     .when(!on && i == 0, |d| d.bg(hover))
                     .when(!on, |d| d.hover(move |s| s.bg(sel_fill)))
-                    .child(Icon::new(icon).size(px(16.)).flex_shrink_0().text_color(if i == 0 { pal.text().hsla() } else { secondary }))
+                    .child(Icon::new(icon).size(icon::MD).text_color(if i == 0 { pal.text().hsla() } else { secondary }))
                     .child(div().flex_1().min_w_0().text_sm().truncate().when(i == 0, |d| d.font_weight(FontWeight::MEDIUM)).child(label))
                     .when_some(pane::shortcut(act), |d, keys| d.child(div().flex_shrink_0().text_xs().text_color(secondary).child(keys)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pane_do(act, cx))),
@@ -497,7 +498,7 @@ impl StartView {
             let on = cursor == Some(row);
             let picture = match &e.icon {
                 Some(src) => self.picture(format!("jump:{}", e.action.0.to_lowercase()), src.clone(), &e.title, 18.0, pal, cx),
-                None => Icon::new(L::File).size(px(16.)).text_color(secondary).into_any_element(),
+                None => Icon::new(L::File).size(icon::MD).text_color(secondary).into_any_element(),
             };
             let action = e.action.clone();
             col = col.child(

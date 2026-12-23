@@ -9,7 +9,7 @@
 //! * [`body`]: the panel's own body in its own rectangle of the window (above the island's row and the gap), fading with the motion's
 //!   second half. The body is sized to fill its parent, as it is in an ordinary panel's window.
 
-use gpui_kit::*;
+use gpui::*;
 
 use super::grow_host::ViewFrame;
 use super::look::Palette;

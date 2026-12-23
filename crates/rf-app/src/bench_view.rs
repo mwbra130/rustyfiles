@@ -7,10 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use parking_lot::Mutex;
 use rf_win::bench::{App as BenchApp, AppKind, Machine, OpenResult};
 
@@ -807,7 +806,7 @@ fn button(id: impl Into<ElementId>, p: &Palette, icon: L, label: impl Into<Share
         .when(primary, |d| d.bg(p.accent).text_color(p.accent_text).hover(|s| s.opacity(0.9)))
         .when(!primary, |d| d.bg(p.hover).border_1().border_color(p.border).hover(|s| s.bg(p.pressed)))
         .active(|s| s.opacity(0.8))
-        .child(Icon::new(icon).size(px(14.)))
+        .child(Icon::new(icon).size(icon::SM))
         .child(label.into())
         .on_click(move |_, window, cx| run(window, cx))
         .into_any_element()
@@ -903,7 +902,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 .border_1()
                 .border_color(p.border)
                 .bg(p.hover)
-                .child(Icon::new(L::Zap).size(px(16.)).text_color(p.accent))
+                .child(Icon::new(L::Zap).size(icon::MD).text_color(p.accent))
                 .child(div().flex_1().min_w_0().text_sm().text_color(p.text).child(t!(
                     "Arka planda çalışma sizde kapalı, bu yüzden rustyfiles'ınız klasörleri bu testteki \"rustyfiles, arka planda\" satırından yavaş açıyor. Açarsanız o hızda açar."
                 )))
@@ -967,7 +966,7 @@ fn chip(p: &Palette, id: impl Into<ElementId>, label: &str, on: bool, locked: bo
             toggle(cx);
             cx.refresh_windows();
         }))
-        .when(on, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent)))
+        .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent)))
         .child(label.to_string())
         .into_any_element()
 }
@@ -1198,7 +1197,7 @@ fn star_card(p: &Palette, r: &Results) -> AnyElement {
             h_flex()
                 .gap_3()
                 .items_center()
-                .child(Icon::new(L::Star).size(px(20.)).text_color(p.accent))
+                .child(Icon::new(L::Star).size(icon::XL).text_color(p.accent))
                 .child(
                     v_flex()
                         .flex_1()
@@ -1216,9 +1215,9 @@ fn star_card(p: &Palette, r: &Results) -> AnyElement {
                 .flex_wrap()
                 .child(button("bench-star", p, L::Star, t!("Yıldız ver"), true, |_, cx| {
                     open_url(REPO.into());
-                    settings::update(cx, |s| s.star_asked = true);
+                    settings::update(cx, crate::suggest::star_answered);
                 }))
-                .child(button("bench-starred", p, L::Check, t!("Verdim"), false, |_, cx| settings::update(cx, |s| s.star_asked = true))),
+                .child(button("bench-starred", p, L::Check, t!("Verdim"), false, |_, cx| settings::update(cx, crate::suggest::star_answered))),
         )
         .into_any_element()
 }
@@ -1234,7 +1233,7 @@ fn share_card(p: &Palette, note_text: Option<String>) -> AnyElement {
             h_flex()
                 .gap_3()
                 .items_center()
-                .child(Icon::new(L::Share2).size(px(20.)).text_color(p.accent))
+                .child(Icon::new(L::Share2).size(icon::XL).text_color(p.accent))
                 .child(
                     v_flex()
                         .flex_1()

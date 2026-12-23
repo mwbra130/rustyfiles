@@ -23,10 +23,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::dock::calendar::{self, CalendarLocale, Date, Grid, Key};
 use rf_win::dock::clock;
 use rf_win::dock::panel::{self as geo, CloseCause};
@@ -327,7 +326,7 @@ impl CalView {
             .focus_visible(move |s| s.border_color(ring))
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Bugüne dön")).build(w, cx))
+            .tooltip(move |_, cx| rf_ui::tooltip::label(t!("Bugüne dön"), cx))
             .child(labels.month_title().to_owned())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.model.go_today();
@@ -487,7 +486,7 @@ impl CalView {
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
             .child(div().flex_1().min_w_0().truncate().child(t!("Tarih ve saat ayarları")))
-            .child(Icon::new(L::ExternalLink).size(px(14.)).text_color(secondary))
+            .child(Icon::new(L::ExternalLink).size(icon::SM).text_color(secondary))
             .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)))
             .into_any_element()
     }

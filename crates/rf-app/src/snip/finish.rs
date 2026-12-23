@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::RenderImage;
+use gpui::RenderImage;
 use rf_core::desktop::geom::Rect;
 use rf_win::snip::clip::{ClipApi, SystemClipboard, write};
 use rf_win::snip::encode::Formats;

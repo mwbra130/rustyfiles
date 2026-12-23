@@ -265,7 +265,7 @@ pub fn idle_verdict(has_window: bool, idle_ms: u64) -> Idle {
 /// For `rustyfiles.exe --no-window`: no window, no tray icon and so no way for the user to close it, so it ends by itself after
 /// ten minutes without a request for files (the dock starts it again when the user chooses that row). Stops watching as soon as a
 /// window opens in the process.
-pub fn watch_idle(cx: &mut gpui_kit::App) {
+pub fn watch_idle(cx: &mut gpui::App) {
     touch();
     cx.spawn(async move |cx| {
         loop {

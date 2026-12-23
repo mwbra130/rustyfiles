@@ -18,7 +18,7 @@
 
 use std::time::Instant;
 
-use gpui_kit::App;
+use gpui::App;
 use rf_core::Location;
 
 /// The environment variable that turns the time marks on.

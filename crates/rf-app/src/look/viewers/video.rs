@@ -12,10 +12,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_player::{AudioSink, Player, PlayerState};
 
 use super::rd_video;
@@ -875,7 +874,7 @@ impl MediaView {
         let playing = playing || self.scrub_resume;
         let fg: Hsla = if light_text { white().into() } else { rgb(0x1a1a1a).into() };
         let track: Hsla = if light_text { hsla(0., 0., 1., 0.3) } else { hsla(0., 0., 0., 0.2) };
-        let accent = cx.global::<gpui_kit::component::Theme>().primary;
+        let accent = cx.global::<rf_ui::Theme>().accent;
         let bar = self.bar.clone();
         let btn = |id: &'static str, icon: L, active: bool| {
             div()
@@ -887,7 +886,7 @@ impl MediaView {
                 .rounded(px(6.))
                 .when(active, |d| d.bg(hsla(0., 0., 1., 0.18)))
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.12)))
-                .child(Icon::new(icon).size(px(16.)).text_color(fg))
+                .child(Icon::new(icon).size(icon::MD).text_color(fg))
         };
         h_flex()
             .id("look-media-controls")
@@ -1121,7 +1120,7 @@ impl Render for MediaView {
             }
         } else if let Some(img) = self.image.clone() {
             root = root.child(
-                gpui_kit::img(img)
+                gpui::img(img)
                     .absolute()
                     .left(px(((aw - dw) / 2.0).floor()))
                     .top(px(((ah - dh) / 2.0).floor()))
@@ -1157,7 +1156,6 @@ impl MediaView {
     /// sung, then the waveform as the timeline and the transport row under it.
     fn render_audio_inner(&mut self, cover: Option<Arc<RenderImage>>, window: &mut Window, cx: &mut Context<Self>, lyric: Option<String>) -> AnyElement {
         let p = crate::theme::Palette::for_window(window);
-        // (the system's accent, as the app's selection: DirectLook's own theme colour is a neutral grey)
         let accent = p.accent;
         let field = |k: &str| self.meta.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone()).filter(|v| !v.trim().is_empty());
         let title = field("Başlık").unwrap_or_else(|| {
@@ -1176,7 +1174,7 @@ impl MediaView {
             .items_center()
             .justify_center()
             .map(|d| match cover {
-                Some(c) => d.child(gpui_kit::img(c).size_full().object_fit(ObjectFit::Cover)).into_any_element(),
+                Some(c) => d.child(gpui::img(c).size_full().object_fit(ObjectFit::Cover)).into_any_element(),
                 // the view's own art: the accent's tint with a note, quiet enough to sit beside any title
                 None => d
                     .bg(accent.opacity(0.16))
@@ -1285,7 +1283,7 @@ impl MediaView {
                 .cursor_pointer()
                 .when(on, |d| d.bg(accent.opacity(0.16)))
                 .hover(move |s| s.bg(hover))
-                .child(Icon::new(icon).size(px(16.)).text_color(if on { accent } else { quiet }))
+                .child(Icon::new(icon).size(icon::MD).text_color(if on { accent } else { quiet }))
         };
         let play = div()
             .id("music-play")
@@ -1297,7 +1295,7 @@ impl MediaView {
             .cursor_pointer()
             .bg(accent)
             .hover(|s| s.opacity(0.9))
-            .child(Icon::new(if playing { L::Pause } else { L::Play }).size(px(20.)).text_color(white()))
+            .child(Icon::new(if playing { L::Pause } else { L::Play }).size(icon::XL).text_color(white()))
             .on_click(cx.listener(|v, _, _, cx| v.toggle_play(cx)));
         let volume = self.volume;
         let vol_bar: Rc<Cell<Option<Bounds<Pixels>>>> = Default::default();

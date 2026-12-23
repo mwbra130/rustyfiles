@@ -309,21 +309,23 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
             None => return Err(e.into()),
         },
     };
-    let sz = SIZE { cx: size as i32, cy: size as i32 };
     // A folder preview is drawn by the shell at 256 px. Asked at a medium tile size it can come back flattened with no
     // see through ground and the alpha check below then takes it for a black square and shows the plain folder instead
     // (issue 2495: previews stood at small and large grid sizes and vanished at the medium ones). It is asked at its own
     // size here and brought to the tile by fit_to on the worker.
-    let thumb_px = thumbnail_ask_px(size, matches!(kind, Kind::Thumbnail) && path.is_dir());
+    let folder = matches!(kind, Kind::Thumbnail) && path.is_dir();
+    let thumb_px = thumbnail_ask_px(size, folder);
     let thumb_sz = SIZE { cx: thumb_px as i32, cy: thumb_px as i32 };
     // An icon asked at a size it has no image for (53, 105 px: a tile at 175 %) is stretched by the shell itself, with a dark rim
     // around its edges; it is asked at the next size icons are drawn at and brought down here with a proper filter (issue 253).
     let icon_px = icon_step(size);
     let icon_sz = SIZE { cx: icon_px as i32, cy: icon_px as i32 };
-    let hbmp = match kind {
-        Kind::Icon => unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? },
-        Kind::Thumbnail => match unsafe { factory.GetImage(thumb_sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) } {
-            Ok(h) => h,
+    let get_icon = || unsafe { factory.GetImage(icon_sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) };
+    let get_thumb = || unsafe { factory.GetImage(thumb_sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) };
+    let (hbmp, icon) = match kind {
+        Kind::Icon => (get_icon()?, true),
+        Kind::Thumbnail => match get_thumb() {
+            Ok(h) => (h, false),
             Err(_) => {
                 // A common picture the shell gives no thumbnail for is decoded here before it falls back to its icon (issue 1440:
                 // some JPGs and PNGs showed only their icon on one PC, where Windows' own thumbnail of them failed: thumbnails
@@ -333,12 +335,12 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
                 {
                     return Ok(b);
                 }
-                unsafe { factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? }
+                (get_icon()?, true)
             }
         },
-        Kind::ThumbnailOnly => unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0))? },
+        Kind::ThumbnailOnly => (get_thumb()?, false),
     };
-    let r = hbitmap_to_bgra(hbmp);
+    let r = hbitmap_to_bgra(hbmp, icon || folder);
     unsafe {
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
     }
@@ -349,12 +351,9 @@ fn shell_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
     // some with programs' pictures in them) the shell hands it over with no alpha at all, and it came out as a black square with the
     // folder in it; for others it hands over a small icon in the middle of a big empty picture (see `is_folder_preview`). Such a
     // folder gets its icon instead.
-    if matches!(kind, Kind::Thumbnail)
-        && r.as_ref().is_ok_and(|b| !is_folder_preview(b))
-        && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
-    {
-        let hbmp = unsafe { factory.GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)? };
-        let r = hbitmap_to_bgra(hbmp);
+    if folder && !icon && r.as_ref().is_ok_and(|b| !is_folder_preview(b)) {
+        let hbmp = get_icon()?;
+        let r = hbitmap_to_bgra(hbmp, true);
         unsafe {
             let _ = DeleteObject(HGDIOBJ(hbmp.0));
         }
@@ -483,14 +482,14 @@ fn picture_only_shell(path: &Path, size: u32) -> Option<Bgra> {
     let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None) }.ok()?;
     let sz = SIZE { cx: size as i32, cy: size as i32 };
     let hbmp = unsafe { factory.GetImage(sz, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0 | SIIGBF_BIGGERSIZEOK.0)) }.ok()?;
-    let r = hbitmap_to_bgra(hbmp).ok();
+    let r = hbitmap_to_bgra(hbmp, false).ok();
     unsafe {
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
     }
     r
 }
 
-fn hbitmap_to_bgra(hbmp: HBITMAP) -> anyhow::Result<Bgra> {
+fn hbitmap_to_bgra(hbmp: HBITMAP, icon_or_folder: bool) -> anyhow::Result<Bgra> {
     unsafe {
         let mut ds = DIBSECTION::default();
         let n = GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<DIBSECTION>() as i32, Some(&mut ds as *mut _ as *mut _));
@@ -519,24 +518,32 @@ fn hbitmap_to_bgra(hbmp: HBITMAP) -> anyhow::Result<Bgra> {
         let lines = GetDIBits(dc, hbmp, 0, h, Some(data.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
         ReleaseDC(None, dc);
         anyhow::ensure!(lines as u32 == h, "GetDIBits failed");
-        let any_alpha = data.chunks_exact(4).any(|p| p[3] != 0);
-        if !any_alpha {
-            // Opaque thumbnails often come with alpha = 0.
-            for p in data.chunks_exact_mut(4) {
-                p[3] = 255;
-            }
-        } else {
-            // Shell bitmaps are premultiplied; GPUI wants straight alpha.
-            for p in data.chunks_exact_mut(4) {
-                let a = p[3] as u32;
-                if a != 0 && a != 255 {
-                    p[0] = ((p[0] as u32 * 255 + a / 2) / a).min(255) as u8;
-                    p[1] = ((p[1] as u32 * 255 + a / 2) / a).min(255) as u8;
-                    p[2] = ((p[2] as u32 * 255 + a / 2) / a).min(255) as u8;
-                }
-            }
-        }
+        shell_alpha(&mut data, icon_or_folder);
         Ok(Bgra { width: w, height: h, data })
+    }
+}
+
+/// Windows can give icons and folder previews in straight alpha already. At 48 px the Recycle Bin had
+/// 996 translucent pixels with a channel above alpha, impossible for premultiplied colour. Dividing again
+/// bleached the edges. Decide for the whole bitmap, including darker pixels that don't give it away.
+fn shell_alpha(data: &mut [u8], icon_or_folder: bool) {
+    if !data.chunks_exact(4).any(|p| p[3] != 0) {
+        // Opaque thumbnails often come with alpha = 0.
+        for p in data.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        return;
+    }
+    if icon_or_folder && data.chunks_exact(4).any(|p| p[3] != 0 && p[0].max(p[1]).max(p[2]) > p[3]) {
+        return;
+    }
+    for p in data.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a != 0 && a != 255 {
+            p[0] = ((p[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            p[1] = ((p[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            p[2] = ((p[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
     }
 }
 
@@ -687,6 +694,10 @@ pub fn has_own_picture(name: &str) -> bool {
     Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| ["exe", "ico", "lnk", "url", "msi"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
+// Pictures kept under 4 and 5 had the colours of straight-alpha icons divided by their alpha a second time.
+const KEPT_ICON: u8 = 6;
+const KEPT_FOLDER: u8 = 7;
+
 /// The picture of a refreshed program or shortcut: Windows is told the file changed, and a program's icon is read from the
 /// file itself.
 fn remade(req: &Request) -> Option<Arc<Bgra>> {
@@ -699,7 +710,7 @@ fn remade(req: &Request) -> Option<Arc<Bgra>> {
         .flatten();
     let made = from_file.or_else(|| get_image(&req.path, req.size, req.kind).ok())?;
     let made = Arc::new(fit_to(made, kept_px(req.size, req.fit)));
-    let kind = if matches!(req.kind, Kind::Icon) { 4 } else { 1 };
+    let kind = if matches!(req.kind, Kind::Icon) { KEPT_ICON } else { 1 };
     if let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) {
         crate::thumb_disk::put_later(store, key, made.clone());
     }
@@ -717,18 +728,15 @@ fn make_or_read(req: &Request) -> Option<Arc<Bgra>> {
     let kind = match req.kind {
         Kind::Thumbnail => 1,
         Kind::ThumbnailOnly => 2,
-        // (4, not 3: pull request 1828 takes 3 for a folder's own picture)
-        Kind::Icon if req.keep_icon => 4,
+        Kind::Icon if req.keep_icon => KEPT_ICON,
         Kind::Icon => return make(),
     };
     // a folder is not a file: the shell keeps no picture of it, so a tile of a folder of albums was drawn again on every
     // visit, 43 ms a tile against 1.7 ms read back (issue 1342)
-    // (5 since 2026-12-18, it was 3: the folder pictures kept before `is_folder_preview` include small icons in empty pictures,
-    // which would be read back for as long as the folder does not change; under a new number they are made again)
-    let kind = if req.path.is_dir() { 5 } else { kind };
+    let kind = if req.path.is_dir() { KEPT_FOLDER } else { kind };
     let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) else { return make() };
     if let Some(b) = crate::thumb_disk::get_safe(&store, &key) {
-        if kind == 4 {
+        if kind == KEPT_ICON {
             let mut r = REFRESH.lock();
             if r.len() < 1024 {
                 r.push(Request::new(0, req.path.clone(), req.size, req.kind));
@@ -744,7 +752,7 @@ fn make_or_read(req: &Request) -> Option<Arc<Bgra>> {
     let made = make();
     // (a kept icon is written however fast it was made now: it is a cold sign-in, not this moment, that it is kept for)
     if let Some(b) = &made
-        && (started.elapsed() >= crate::thumb_disk::MIN_COST || kind == 4)
+        && (started.elapsed() >= crate::thumb_disk::MIN_COST || kind == KEPT_ICON)
     {
         crate::thumb_disk::put_later(store, key, b.clone());
     }
@@ -770,7 +778,7 @@ fn refresh_kept_icons(stack: &Mutex<Vec<Request>>, foreground: bool) {
         let Some(req) = REFRESH.lock().pop() else { break };
         let Ok(b) = get_image(&req.path, req.size, req.kind) else { continue };
         let b = fit_to(b, kept_px(req.size, req.fit));
-        if let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), 4) {
+        if let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), KEPT_ICON) {
             crate::thumb_disk::put_safe(&store, &key, &b);
         }
     }
@@ -1058,10 +1066,37 @@ mod tests {
     fn an_icon_is_asked_at_the_next_size_it_comes_in() {
         use super::icon_step;
         assert_eq!(icon_step(32), 32);
+        assert_eq!(icon_step(48), 48);
         assert_eq!(icon_step(53), 64);
+        assert_eq!(icon_step(60), 64);
+        assert_eq!(icon_step(72), 96);
         assert_eq!(icon_step(105), 128);
         assert_eq!(icon_step(168), 256);
         assert_eq!(icon_step(300), 300, "bigger than any step: as asked");
+    }
+
+    #[test]
+    fn straight_icon_edges_keep_their_colour() {
+        // Recycle Bin and Explorer at 48 px, with a darker pixel that would also be brightened.
+        for edge in [[246, 243, 240, 85], [0, 159, 223, 64]] {
+            let original = [edge, [40, 20, 10, 128]].concat();
+            let mut data = original.clone();
+            super::shell_alpha(&mut data, true);
+            assert_eq!(data, original);
+        }
+    }
+
+    #[test]
+    fn premultiplied_icons_and_opaque_thumbnails_still_give_straight_bgra() {
+        for icon in [true, false] {
+            // Colour left in a fully transparent pixel says nothing about the visible pixels.
+            let mut data = [255, 255, 255, 0, 64, 32, 16, 128, 20, 40, 80, 255];
+            super::shell_alpha(&mut data, icon);
+            assert_eq!(data, [255, 255, 255, 0, 128, 64, 32, 128, 20, 40, 80, 255]);
+            let mut opaque = [10, 20, 30, 0];
+            super::shell_alpha(&mut opaque, icon);
+            assert_eq!(opaque, [10, 20, 30, 255]);
+        }
     }
 
     /// Issue 2495: folder previews stood at small and large grid sizes and vanished at the medium ones. A folder is

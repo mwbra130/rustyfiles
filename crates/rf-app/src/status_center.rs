@@ -10,12 +10,11 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, scrollable, tokens::{icon, scroll, space, typography}};
+use gpui::*;
+use rf_ui::look::Popup;
 use rf_core::transfer::{self as xfer, OpStats, Outcome, Pace, Stage};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::fileops::{self, ByteProgress, Tracker, Transfer};
 
 use crate::theme::{self, Palette};
@@ -52,6 +51,7 @@ pub struct OpState {
     cancel: Arc<AtomicBool>,
     /// Our copy engine waits while set (the shell engine ignores it).
     paused: Arc<AtomicBool>,
+    cloud_transfer: bool,
     /// The worker waits for an answer: a name that exists, a file in use.
     asking: Arc<AtomicBool>,
     started: Instant,
@@ -114,6 +114,7 @@ impl OpState {
             phase: OpPhase::Running,
             cancel,
             paused,
+            cloud_transfer: false,
             asking: Default::default(),
             started: Instant::now(),
             action: None,
@@ -408,7 +409,7 @@ impl Ops {
     // them are the thin callers the buttons use.
 
     fn pause_toggled(&mut self, id: u64) {
-        if let Some(op) = self.ops.iter_mut().find(|o| o.id == id) {
+        if let Some(op) = self.ops.iter_mut().find(|o| o.id == id && !o.cloud_transfer) {
             let now_paused = !op.paused.load(Ordering::Relaxed);
             op.paused.store(now_paused, Ordering::Relaxed);
             if now_paused {
@@ -539,6 +540,8 @@ pub(crate) struct OpView {
     /// The last minute's speed, 0 ..= 1 a bar.
     pub bars: Vec<f32>,
     pub paused: bool,
+    pub cloud_transfer: bool,
+    pub folder_conflict: bool,
     /// Names waiting for an answer: how many.
     pub question: Option<usize>,
     pub stage: Stage,
@@ -579,6 +582,8 @@ impl OpState {
             pace,
             bars: if stage == Stage::Running { self.stats.bars(self.secs()) } else { Vec::new() },
             paused,
+            cloud_transfer: self.cloud_transfer,
+            folder_conflict: self.cloud_transfer && self.question.as_ref().is_some_and(|q| q.list.iter().any(crate::conflict_dialog::cloud_folder)),
             question,
             stage,
             collapsed: self.collapsed,
@@ -1206,7 +1211,7 @@ fn transfer_inner(
     paste_window: Option<AnyWindowHandle>,
 ) {
     // a move takes the folders away: nothing of ours may hold one under them first (issue 1236; see `delete_ex`)
-    if kind == Transfer::Move {
+    if kind == Transfer::Move && !sources.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) {
         cx.defer(move |cx| {
             crate::workspace::release_paths(&sources, cx);
             transfer_now(cx, kind, sources, dest, record, after, paste_window);
@@ -1253,6 +1258,12 @@ fn transfer_now(
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
+    // Check both sides before any archive probe, shell dispatch or local undo record.
+    if rf_core::hyperdrive::is_cloud(&dest) || sources.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) {
+        #[cfg(windows)]
+        cloud_transfer(cx, kind, sources, dest, after, paste_window);
+        return;
+    }
     // into a folder inside an archive: add to the archive (copy semantics; RAR/ISO refuse)
     if let Some((archive, inner)) = crate::archive_view::split(&dest) {
         crate::archive_view::add_into(cx, archive, inner, sources);
@@ -1391,6 +1402,72 @@ fn transfer_now(
     set_names(cx, id, &listed);
 }
 
+#[cfg(windows)]
+fn cloud_transfer(
+    cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf,
+    after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>, paste_window: Option<AnyWindowHandle>,
+) {
+    use crate::hyperdrive::transfer;
+    use rf_core::hyperdrive::{CloudPath, is_cloud};
+    let Some(generation) = transfer::generation() else { return };
+    let verb = if kind == Transfer::Move { t!("Taşınıyor") } else { t!("Kopyalanıyor") };
+    let title = format!("hyperdrive · {verb}: {} → {}", named(&sources), short(&dest));
+    let queue_one = cx.global::<crate::settings::Settings>().copy_queue_one;
+    let slot = transfer_queue().reserve();
+    let listed = sources.clone();
+    let arrived = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let landed = arrived.clone();
+    let (reread, noted) = reread_after();
+    let mut folders = HashSet::new();
+    if let Some(p) = CloudPath::parse(&dest) {
+        folders.insert(p.address());
+    }
+    for p in &sources {
+        if let Some(parent) = CloudPath::parse(p).and_then(|p| p.parent()) {
+            folders.insert(parent.address());
+        }
+    }
+    let on_done: OnDone = Box::new(move |_, cx| {
+        if let Some(f) = after {
+            f(std::mem::take(&mut *arrived.lock()), cx);
+        }
+        reread(cx);
+        crate::workspace::reread_cloud(&folders, cx);
+    });
+    let id = start_tracked(cx, title, move |t| {
+        let _slot = slot;
+        if queue_one && !_slot.wait_turn(&t.cancel, || (t.on_progress)(0, 0, Some(t!("Sırada bekliyor…").into()))) {
+            return Ok(false);
+        }
+        if !is_cloud(&dest) && dest.is_absolute() {
+            noted.note_made(std::slice::from_ref(&dest));
+        } else if kind == Transfer::Move && sources.iter().all(|s| s.is_absolute() && !is_cloud(s)) {
+            noted.note_delete(&sources);
+        }
+        transfer::run(generation, kind, &sources, &dest, &t, |p| landed.lock().push(p))
+    }, Some(on_done), paste_window);
+    mark_cloud(cx, id);
+    set_names(cx, id, &listed);
+}
+
+#[cfg(windows)]
+pub(crate) fn cloud_cancel(cx: &App, id: u64) -> Option<Arc<AtomicBool>> {
+    let ops = cx.try_global::<OpsGlobal>()?.0.read(cx);
+    Some(ops.ops.iter().find(|op| op.id == id)?.cancel.clone())
+}
+
+#[cfg(windows)]
+pub(crate) fn mark_cloud(cx: &mut App, id: u64) {
+    // RC has stop, but no way to pause an individual job.
+    if let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) {
+        entity.update(cx, |ops, _| {
+            if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+                op.cloud_transfer = true;
+            }
+        });
+    }
+}
+
 /// What an operation's worker found the operation may change, for the panes to be read again when it is over (see [`reread_after`]).
 struct Noted(Arc<std::sync::Mutex<rf_core::touched::Touched>>);
 impl Noted {
@@ -1477,15 +1554,17 @@ const NAMES_SHOWN: usize = 200;
 
 /// The file names of an operation, listed under its card when the card is clicked (issue 296).
 /// Shows the first [`NAMES_SHOWN`] names and "and N more" for the rest (`total` items in all).
-fn render_names(names: &[String], total: usize, p: &Palette) -> AnyElement {
-    let mut list = v_flex().gap_0p5().pt_1().text_xs().text_color(p.text_secondary);
+fn render_names(op: &OpState, p: &Palette) -> AnyElement {
+    let names = &op.names;
+    let total = op.names_total.max(names.len());
+    let mut list = v_flex().gap(space::XXS).pt(space::XS).text_size(typography::CAPTION.size).text_color(p.text_secondary);
 
     for n in names.iter().take(NAMES_SHOWN) {
         list = list.child(
             h_flex()
                 .w_full()
                 .min_w_0()
-                .gap_1p5()
+                .gap(space::BADGE_X)
                 .items_center()
                 .child(div().flex_shrink_0().child("•"))
                 .child(
@@ -1504,19 +1583,23 @@ fn render_names(names: &[String], total: usize, p: &Palette) -> AnyElement {
         let more = total - shown;
         list = list.child(
             div()
-                .pt_1()
+                .pt(space::XS)
                 .text_color(p.text_tertiary)
                 .child(t!("ve {n} öğe daha").replace("{n}", &more.to_string())),
         );
     }
 
     // many names: scroll inside the card instead of growing past the screen
-    let el: AnyElement = if names.len() > 8 {
-        div().max_h(px(240.)).overflow_y_scrollbar().child(list).into_any_element()
+    if names.len() > 8 {
+        scrollable::Vertical {
+            id: ("op-names", op.id).into(),
+            max_height: scroll::STATUS_NAMES_MAX,
+            content: list,
+            mode: crate::folder_view::scrollbar_mode(),
+        }.into_any_element()
     } else {
         list.into_any_element()
-    };
-    el.into_any_element()
+    }
 }
 
 /// A copy or move cut off by a crash or a shutdown: asked about once the main window is up
@@ -1538,7 +1621,7 @@ pub fn offer_resume(cx: &mut App) {
     .detach();
 }
 
-fn ask_resume(job: rf_win::fastcopy::Interrupted, window: &mut gpui_kit::Window, cx: &mut App) {
+fn ask_resume(job: rf_win::fastcopy::Interrupted, window: &mut gpui::Window, cx: &mut App) {
     use crate::prompt::{Button, Kind};
     let title = match job.kind {
         Transfer::Copy => t!("Yarıda kalan bir kopyalama var"),
@@ -2353,7 +2436,7 @@ pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
     div()
         .id("status-center")
         // no tooltip while the flyout is open: it would sit on top of the flyout
-        .when(!open, |d| d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Durum Merkezi")).build(w, cx)))
+        .when(!open, |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Durum Merkezi"), cx)))
         .relative()
         .size(px(32.))
         .flex_shrink_0()
@@ -2367,7 +2450,7 @@ pub fn render_button(ops: &Entity<Ops>, p: &Palette, cx: &App) -> AnyElement {
         .active(|s| s.bg(p.pressed))
         .children(crate::transfer_view::ring_layer(&ring, ring_color, p.text, animate))
         .children(crate::transfer_view::pulse_layer(&ring, p.accent, animate))
-        .child(Icon::new(if unseen { L::CircleAlert } else { L::ListChecks }).size(px(16.)))
+        .child(Icon::new(if unseen { L::CircleAlert } else { L::ListChecks }).size(icon::MD))
         .when(running == 0 && matches!(crate::installer::state(), crate::installer::State::Ready(_)), |d| {
             let dot = div().absolute().top(px(5.)).right(px(5.)).size(px(7.)).rounded_full().bg(p.accent);
             // a few seconds of pulse when it becomes ready (an endless one would keep drawing frames)
@@ -2542,7 +2625,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
     };
     let icon_color = match &op.phase {
         OpPhase::Running => p.accent,
-        OpPhase::Done => gpui_kit::rgb(0x30D158).into(),
+        OpPhase::Done => gpui::rgb(0x30D158).into(),
         _ => color,
     };
     h_flex()
@@ -2554,7 +2637,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
         .items_start()
         .rounded(theme::RADIUS_SM)
         .hover(|s| s.bg(p.hover))
-        .child(div().pt(px(2.)).child(Icon::new(icon).size(px(16.)).text_color(icon_color)))
+        .child(div().pt(px(2.)).child(Icon::new(icon).size(icon::MD).text_color(icon_color)))
         .child(
             v_flex()
                 .flex_1()
@@ -2583,7 +2666,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                         .child(op.title.clone())
                 })
                 .when(ops.read(cx).is_expanded(op.id), |d| {
-                    d.child(render_names(&op.names, op.names_total.max(op.names.len()), &p))
+                    d.child(render_names(op, p))
                 })
                 .when_some(running.then(|| crate::downloads_view::card_bar(op.id, &p)).flatten(), |d, bar| d.child(bar))
                 .when(running && crate::downloads_view::card_bar(op.id, &p).is_none(), |d| {
@@ -2631,7 +2714,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                         })),
                 ),
         )
-        .when(running, |d| {
+        .when(running && !op.cloud_transfer, |d| {
             d.child(
                 div()
                     .id(("op-pause", op.id as usize))
@@ -2642,9 +2725,9 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                     .justify_center()
                     .rounded(theme::RADIUS_SM)
                     .text_color(p.text_secondary)
-                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(if is_paused { t!("Devam et") } else { t!("Duraklat") }).build(w, cx))
+                    .tooltip(move |_, cx| rf_ui::tooltip::label(if is_paused { t!("Devam et") } else { t!("Duraklat") }, cx))
                     .hover(|s| s.bg(p.pressed))
-                    .child(Icon::new(if is_paused { L::Play } else { L::Pause }).size(px(12.)))
+                    .child(Icon::new(if is_paused { L::Play } else { L::Pause }).size(icon::XS))
                     .on_click({
                         let ops_e = ops.clone();
                         move |_, _, cx| ops_e.update(cx, |o, cx| o.toggle_pause(op_id, cx))
@@ -2661,11 +2744,11 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                 .justify_center()
                 .rounded(theme::RADIUS_SM)
                 .text_color(p.text_secondary)
-                .tooltip(move |w, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(if running { t!("İptal") } else { t!("Kapat") }).build(w, cx)
+                .tooltip(move |_, cx| {
+                    rf_ui::tooltip::label(if running { t!("İptal") } else { t!("Kapat") }, cx)
                 })
                 .hover(|s| s.bg(p.pressed))
-                .child(Icon::new(L::X).size(px(12.)))
+                .child(Icon::new(L::X).size(icon::XS))
                 .on_click(move |_, _, cx| {
                     if running {
                         ops_e.update(cx, |o, cx| o.cancel_op(op_id, cx));
@@ -3208,23 +3291,12 @@ pub fn sync_popup(ops: &Entity<Ops>, cx: &mut App) {
 fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option<AnyWindowHandle> {
     // anchored under the title-bar button: right edge 8 px in from the window's
     let explorer_style = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    let (origin, width, dark, display, owner_hwnd) = owner
-        .update(cx, |_, w, cx| (w.bounds().origin, w.viewport_size().width, Palette::for_window(w).dark, crate::theme::popup_display(w, cx), crate::look::window::hwnd_of(w)))
+    let (origin, width, dark, display, surface) = owner
+        .update(cx, |_, w, cx| {
+            let p = Palette::for_window(w);
+            (w.bounds().origin, w.viewport_size().width, p.dark, theme::popup_display(w, cx), theme::popup(cx, p.liquid, explorer_style))
+        })
         .ok()?;
-    // the popup menus' material when it is not Automatic, as the menus have it (issue 380); an opaque one draws the card
-    let material = cx.global::<crate::settings::Settings>().menu_material;
-    // on HyperGlass the panel is on the same glass as the menus (it was Acrylic there)
-    let (liquid, bg) = material.resolve(crate::glass::liquid(owner_hwnd), explorer_style, crate::settings::materials_available(), crate::settings::glass_available());
-    let explorer_style = bg == WindowBackgroundAppearance::Opaque;
-    // Use Transparent for the window background when drawing a rounded card (explorer style),
-    // so the corners outside the rounded shape are transparent instead of white.
-    let backdrop = if explorer_style {
-        WindowBackgroundAppearance::Transparent
-    } else if bg == WindowBackgroundAppearance::Blurred {
-        crate::theme::window_material(bg)
-    } else {
-        bg
-    };
     let top = theme::titlebar_h() + px(theme::address_row_h(false) - 4.);
     let x = origin.x + width - px(8. + FLYOUT_W);
     let bounds = Bounds::new(point(x, origin.y + top), size(px(FLYOUT_W), px(120.)));
@@ -3238,14 +3310,14 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: backdrop,
+        window_background: surface.background(true),
         ..Default::default()
     };
     let ops = ops.clone();
     let r = cx.open_window_sync(opts, move |w, cx| {
         let hwnd = theme::style_popup(w, cx, dark, false);
         crate::glass::keep_out_of_capture(hwnd);
-        cx.new(|cx| ScView::new(ops, explorer_style, liquid, dark, w, cx))
+        cx.new(|cx| ScView::new(ops, surface, dark, w, cx))
     });
     match r {
         Ok(h) => Some(h.into()),
@@ -3259,7 +3331,7 @@ fn open_popup(ops: &Entity<Ops>, owner: AnyWindowHandle, cx: &mut App) -> Option
 /// The Status Center in its own Acrylic window; sizes itself to its content.
 struct ScView {
     ops: Entity<Ops>,
-    explorer_style: bool,
+    surface: Popup,
     focus: FocusHandle,
     /// The glass behind it on HyperGlass (`None`: Acrylic, or the plain card).
     glass: Option<crate::glass_watch::PopupGlass>,
@@ -3268,7 +3340,7 @@ struct ScView {
 }
 
 impl ScView {
-    fn new(ops: Entity<Ops>, explorer_style: bool, liquid: bool, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(ops: Entity<Ops>, surface: Popup, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subs = vec![
             cx.observe(&ops, |_, _, cx| cx.notify()),
             // clicking anywhere else closes it, like a Windows 11 flyout (not while a screenshot is being taken: see
@@ -3288,9 +3360,9 @@ impl ScView {
         ];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let glass = liquid.then(|| crate::glass_watch::PopupGlass::start_panel(crate::look::window::hwnd_of(window), dark));
+        let glass = surface.glass().then(|| crate::glass_watch::PopupGlass::start_panel(crate::look::window::hwnd_of(window), dark));
         let glass_watch = glass.is_some().then(|| crate::glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        Self { ops, explorer_style, focus, glass, _glass_watch: glass_watch, _subs: subs }
+        Self { ops, surface, focus, glass, _glass_watch: glass_watch, _subs: subs }
     }
 }
 
@@ -3300,20 +3372,12 @@ impl Render for ScView {
         let ops = self.ops.clone();
         let panel = panel(&ops, &p, cx);
         let vh = window.viewport_size().height;
-        v_flex()
+        self.surface.panel(v_flex(), p.border)
             .size_full()
-            // (the Acrylic window is the surface; a Windows without it gets the plain fill)
-            .when(self.explorer_style, |d| d.rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
-            .when(!self.explorer_style, |d| {
-                let fill = match &self.glass {
-                    Some(g) => Some(crate::glass_watch::panel_fill(p.dark, g.fallback())),
-                    None => crate::theme::popup_fill(&p),
-                };
-                d.when_some(fill, |d, f| d.bg(f))
-            })
+            .bg(p.popup_fill(self.surface, self.glass.as_ref()))
             .track_focus(&self.focus)
             // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
-            .font_family(gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+            .font_family(cx.global::<rf_ui::Theme>().font_family.clone())
             .text_color(p.text)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
@@ -3418,7 +3482,7 @@ fn update_row(p: &Palette) -> Option<AnyElement> {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(Icon::new(if ready { L::RefreshCw } else { L::Download }).size(px(16.)).text_color(p.accent))
+                    .child(Icon::new(if ready { L::RefreshCw } else { L::Download }).size(icon::MD).text_color(p.accent))
                     .child(
                         v_flex()
                             .flex_1()
@@ -3502,7 +3566,7 @@ pub fn update_toast(p: &Palette, picker: bool, dismissed: Option<&str>) -> Optio
                     // the pointer on the card is not on the row under it: no hover, no hover details from the list behind (user, 2026-12-04)
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(Icon::new(sign).size(px(16.)).text_color(edge))
+                    .child(Icon::new(sign).size(icon::MD).text_color(edge))
                     .child(
                         v_flex()
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))

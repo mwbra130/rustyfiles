@@ -8,10 +8,9 @@
 //! One notice at a time, before any tip (`suggest`), and never hidden by "Önerileri gösterme": a notice tells what changed, it does
 //! not suggest anything. Each one is answered once (either button) and does not come back.
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex};
 
 use crate::settings::{self, Settings};
 use crate::settings_nav::{Place, Sub};
@@ -152,7 +151,7 @@ pub fn strip(p: &Palette, cx: &mut App) -> Option<AnyElement> {
                 .border_color(p.divider)
                 .text_xs()
                 .text_color(p.text_secondary)
-                .child(Icon::new(icon).size(px(12.)).text_color(p.accent))
+                .child(Icon::new(icon).size(icon::XS).text_color(p.accent))
                 .child(div().flex_1().min_w_0().child(text))
                 .child(notice_button("helper-update", t!("Güncelle"), true, p).on_click(|_, _, cx| act_on_helper(true, cx)))
                 .child(notice_button("helper-off", off_label, false, p).on_click(|_, _, cx| act_on_helper(false, cx)))
@@ -171,7 +170,7 @@ pub fn strip(p: &Palette, cx: &mut App) -> Option<AnyElement> {
             .border_color(p.divider)
             .text_xs()
             .text_color(p.text_secondary)
-            .child(Icon::new(icon).size(px(12.)).text_color(p.accent))
+            .child(Icon::new(icon).size(icon::XS).text_color(p.accent))
             .child(div().flex_1().min_w_0().child(text))
             // (the seasonal strip offers something: its own button comes first and stands out)
             .when(notice == Notice::Seasonal, |d| d.child(button("notice-offer", off_label, true).on_click(move |_, _, cx| settings::update(cx, |s| notice.answer(true, s)))))

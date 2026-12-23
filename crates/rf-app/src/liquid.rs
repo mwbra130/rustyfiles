@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::theme::Palette;
 
@@ -47,11 +47,6 @@ fn black(a: f32) -> Hsla {
     hsla(0., 0., 0., a)
 }
 
-fn ease_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
-}
-
 /// A shadow with an offset and a blur (the element's `shadow_*` helpers are too heavy for a thumb).
 fn shadow(y: f32, blur: f32, alpha: f32) -> Vec<BoxShadow> {
     vec![BoxShadow::new(px(0.), px(y), black(alpha)).blur_radius(px(blur))]
@@ -69,7 +64,7 @@ pub const SW_THUMB_H: f32 = 0.9;
 /// While the pointer is held on it the thumb is this many times as large.
 pub const SW_HELD: f32 = 1.3;
 /// The thumb's slide from one end to the other.
-pub const SW_SLIDE: Duration = Duration::from_millis(180);
+pub const SW_SLIDE: Duration = rf_ui::tokens::motion::STANDARD;
 /// A switch that was not built for this long was not on the screen (the page was closed): what it shows when it comes back is where it
 /// starts, it does not slide to a value that changed while it was away. (The windows build their whole tree for every frame they draw,
 /// so a switch that is on the screen is built at least when the pointer goes down on it.)
@@ -88,10 +83,7 @@ pub fn switch_thumb(progress: f32, held: bool) -> Rect {
 /// ease-out over [`SW_SLIDE`]; with animations off it is at the end at once.
 pub fn slide_progress(from: f32, on: bool, elapsed: Duration, animate: bool) -> f32 {
     let to = if on { 1.0 } else { 0.0 };
-    if !animate || elapsed >= SW_SLIDE {
-        return to;
-    }
-    from + (to - from) * ease_out(elapsed.as_secs_f32() / SW_SLIDE.as_secs_f32())
+    rf_ui::motion::fade(from, to, elapsed, SW_SLIDE, animate)
 }
 
 /// What a switch remembers between two builds of the page: which way it is set and where its thumb was when it last flipped. (The
@@ -439,12 +431,11 @@ pub fn tick_slot(column: bool, checked: bool) -> TickSlot {
 
 /// The leading tick column as an element (empty when the row has no tick).
 pub fn tick_cell(slot: TickSlot, color: Hsla) -> Option<AnyElement> {
-    use gpui_kit::assets::IconName as L;
-    use gpui_kit::component::Icon;
-    use gpui_kit::prelude::FluentBuilder as _;
+    use rf_ui::{Icon, IconName as L, tokens::icon};
+    use rf_ui::FluentBuilder as _;
     match slot {
         TickSlot::None => None,
-        s => Some(div().w(px(TICK_COL)).flex_shrink_0().flex().items_center().when(s == TickSlot::Tick, |d| d.child(Icon::new(L::Check).size(px(14.)).text_color(color))).into_any_element()),
+        s => Some(div().w(px(TICK_COL)).flex_shrink_0().flex().items_center().when(s == TickSlot::Tick, |d| d.child(Icon::new(L::Check).size(icon::SM).text_color(color))).into_any_element()),
     }
 }
 
@@ -455,15 +446,12 @@ pub fn row_in_view(view_top: f32, view_bottom: f32, row_top: f32, row_bottom: f3
 }
 
 /// How long the highlight capsule takes to glide to another row.
-pub const GLIDE: Duration = Duration::from_millis(120);
+pub const GLIDE: Duration = rf_ui::tokens::motion::QUICK;
 
 /// Where the capsule is `elapsed` after it was sent from `from` to `to` (px, in the list's own coordinates): an ease-out over
 /// [`GLIDE`]; with animations off it is there at once.
 pub fn glide_pos(from: f32, to: f32, elapsed: Duration, animate: bool) -> f32 {
-    if !animate || elapsed >= GLIDE {
-        return to;
-    }
-    from + (to - from) * ease_out(elapsed.as_secs_f32() / GLIDE.as_secs_f32())
+    rf_ui::motion::fade(from, to, elapsed, GLIDE, animate)
 }
 
 /// One highlight capsule that moves (not a fade per row). Aimed at a place on every draw; a new place starts a glide from wherever the
@@ -521,7 +509,7 @@ mod tests {
         Glide, LENS_RIM, SL_BOX_H, SL_REST_H, SL_REST_W, SL_TRACK_H, SW_H, SW_STALE, SW_W, SwitchMotion, TickSlot, black, dropdown_fill, glide_pos, has_tick_column, highlight_fill,
         highlight_top, metrics, row_in_view, scaled, slide_progress, slider_centre, slider_layout, slider_thumb, slider_track_fill, switch_thumb, switch_thumb_fill, switch_track_fill, tick_cell, tick_slot, white,
     };
-    use gpui_kit::{Rgba, hsla};
+    use gpui::{Rgba, hsla};
     use std::time::{Duration, Instant};
 
     fn near(a: f32, b: f32) -> bool {

@@ -13,8 +13,8 @@
 //! which the process that draws the desktop owns and writes; this page lives in the main app, and a second writer of that file would
 //! lose what the first one wrote. They are on the desktop's own right-click menu, and the page says so.
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_core::desktop::virtuals::{IconChoice, VirtualKind};
 
 use crate::dock::parts::{self, Part};

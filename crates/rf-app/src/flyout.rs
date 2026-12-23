@@ -8,9 +8,9 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::v_flex;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::look::Popup;
+use rf_ui::v_flex;
 
 use crate::glass_watch::{self, PopupGlass};
 #[cfg(target_os = "linux")]
@@ -70,19 +70,9 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
         let right = area.origin.x + area.size.width - px(width + 8.);
         origin.x = origin.x.min(right).max(area.origin.x + px(8.));
     }
-    let dark = Palette::for_window(owner).dark;
-    // opened from a window that shows glass (or from a popup that does): on real glass, not Windows' acrylic
-    let liquid = !explorer_style && crate::glass::liquid(crate::look::window::hwnd_of(owner));
-    // Settings › Appearance › the popup menus' material, when it is not Automatic: this flyout follows it as the menus do (issue
-    // 380); an opaque one is drawn as the Explorer look's card
-    let material = cx.global::<crate::settings::Settings>().menu_material;
-    let chosen = material.for_panel(crate::glass::liquid(crate::look::window::hwnd_of(owner)), explorer_style, crate::settings::materials_available(), crate::settings::glass_available());
-    let (liquid, explorer_style, backdrop) = match chosen {
-        // When the material resolves to Opaque (explorer style), use Transparent for the window
-        // background so the rounded corners are transparent instead of white.
-        Some((liquid, bg, opaque)) => (liquid, opaque, if opaque { WindowBackgroundAppearance::Transparent } else { bg }),
-        None => (liquid, explorer_style, if explorer_style { WindowBackgroundAppearance::Transparent } else { crate::theme::popup_material(liquid) }),
-    };
+    let palette = Palette::for_window(owner);
+    let dark = palette.dark;
+    let surface = crate::theme::popup(cx, palette.liquid, explorer_style);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, size(px(width), px(80.))))),
         display_id: crate::theme::popup_display(owner, cx),
@@ -93,15 +83,15 @@ pub fn toggle(key: &'static str, pos: Point<Pixels>, width: f32, body: Body, exp
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: backdrop,
+        window_background: surface.background(true),
         ..Default::default()
     };
     // the app window keeps its active look (Mica, caption) while the flyout has focus
     gpui_platform_windows::KEEP_ACTIVE_LOOK.store(true, std::sync::atomic::Ordering::Relaxed);
     let r = cx.open_window_sync(opts, move |w, cx| {
-        let hwnd = crate::theme::style_popup(w, cx, dark, liquid);
+        let hwnd = crate::theme::style_popup(w, cx, dark, surface.glass());
         crate::glass::keep_out_of_capture(hwnd);
-        cx.new(|cx| FlyoutView::new(key, width, body, liquid.then_some(dark), explorer_style, w, cx))
+        cx.new(|cx| FlyoutView::new(key, width, body, surface, dark, w, cx))
     });
     match r {
         Ok(w) => {
@@ -120,7 +110,7 @@ struct FlyoutView {
     key: &'static str,
     width: f32,
     body: Body,
-    explorer_style: bool,
+    surface: Popup,
     focus: FocusHandle,
     /// The glass behind the flyout, in the liquid look.
     glass: Option<PopupGlass>,
@@ -129,13 +119,12 @@ struct FlyoutView {
 }
 
 impl FlyoutView {
-    /// `liquid`: `Some(dark)` to sit on glass, `None` for the Acrylic flyout.
     fn new(
         key: &'static str,
         width: f32,
         body: Body,
-        liquid: Option<bool>,
-        explorer_style: bool,
+        surface: Popup,
+        dark: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -152,9 +141,9 @@ impl FlyoutView {
         })];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let glass = liquid.map(|dark| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
+        let glass = surface.glass().then(|| PopupGlass::start(crate::look::window::hwnd_of(window), dark));
         let watch = glass.is_some().then(|| glass_watch::watch(cx, |this: &mut Self| this.glass.as_mut()));
-        Self { key, width, body, explorer_style, focus, glass, _watch: watch, _subs: subs }
+        Self { key, width, body, surface, focus, glass, _watch: watch, _subs: subs }
     }
 }
 
@@ -164,15 +153,12 @@ impl Render for FlyoutView {
         let content = (self.body)(&p, window, cx);
         let vh = window.viewport_size().height;
         let width = self.width;
-        // over glass a wash, or the plain fill until the glass runs (never a see-through panel with nothing behind it)
-        let fill = self.glass.as_ref().map(|g| glass_watch::panel_fill(p.dark, g.fallback())).or_else(|| crate::theme::popup_fill(&p));
-        v_flex()
+        self.surface.panel(v_flex(), p.border)
             .size_full()
-            .when(self.explorer_style, |d| d.rounded(crate::theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
-            .when(!self.explorer_style, |d| d.when_some(fill, |d, f| d.bg(f)))
+            .bg(p.popup_fill(self.surface, self.glass.as_ref()))
             .track_focus(&self.focus)
             // (a window of its own, opened without the main window's root: the font chosen in Settings is set here, issue 913)
-            .font_family(gpui_kit::component::theme::Theme::global(cx).font_family.clone())
+            .font_family(cx.global::<rf_ui::Theme>().font_family.clone())
             .text_color(p.text)
             .on_key_down(|ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {

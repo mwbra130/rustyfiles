@@ -14,12 +14,11 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::format;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::hash::{Cancelled, Hashes};
 
 use crate::theme::{self, Palette};
@@ -334,9 +333,9 @@ impl Render for HashPanel {
                                     .when(value.is_some(), |d| d.cursor_pointer().hover(|s| s.bg(p.pressed)))
                                     .when(value.is_none(), |d| d.opacity(0.4))
                                     .child(if copied {
-                                        Icon::new(L::Check).size(px(14.)).text_color(green)
+                                        Icon::new(L::Check).size(icon::SM).text_color(green)
                                     } else {
-                                        Icon::new(L::Copy).size(px(14.)).text_color(p.text_secondary)
+                                        Icon::new(L::Copy).size(icon::SM).text_color(p.text_secondary)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(v) = copy_val.clone() {
@@ -366,7 +365,7 @@ impl Render for HashPanel {
                             .child(div().flex_1().min_w_0().child(crate::text_menu::input(&self.compare[i])))
                             .children(verdict.map(|ok| {
                                 Icon::new(if ok { L::CircleCheck } else { L::CircleX })
-                                    .size(px(18.))
+                                    .size(icon::LG)
                                     .text_color(if ok { green } else { p.danger })
                             })),
                     )

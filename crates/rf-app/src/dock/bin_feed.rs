@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::StreamExt;
-use gpui_kit::*;
+use gpui::*;
 use rf_win::dock::Place;
 
 use super::plan;

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::organize::safety::norm;
 use rf_core::organize::store::{LoadOutcome, RulesFile};
 use rf_core::organize::{FileFact, FileKind, Plan, PlanContext, ProtectedPaths, Rule, Step};

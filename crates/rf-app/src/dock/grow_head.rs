@@ -94,10 +94,6 @@ impl Layout {
     }
 }
 
-/// How far the kit's input stands in from its own left edge at the size the row's field uses (`Size::Size`: 8 px): the field takes
-/// it back, so the text and the caret start exactly where the island's own text starts.
-pub const INPUT_INSET: f32 = 8.0;
-
 /// The opacity of the island's weather while the glass has grown by `u`: gone by a fifth of the way (the widening field takes its
 /// room), back in the last fifth of the way home.
 pub fn weather_alpha(u: f32) -> f32 {

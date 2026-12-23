@@ -1,11 +1,10 @@
 //! Settings -> Düzenleyici: the master switch of the automatic runs, the list of rules.
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::organize::Rule;
 use rf_core::organize::summary::summary;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use super::{Organizer, Problem};
 use crate::settings_view::{button, card, card_body, section, shell, switch};
@@ -27,8 +26,8 @@ fn small_button(id: (&'static str, usize), icon: L, tip: &'static str, p: &Palet
         .cursor_pointer()
         .tab_index(0)
         .hover(|s| s.bg(p.pressed))
-        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
-        .child(Icon::new(icon).size(px(14.)))
+        .tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx))
+        .child(Icon::new(icon).size(icon::SM))
         .on_click(move |_, window, cx| run(window, cx))
         .into_any_element()
 }
@@ -44,7 +43,7 @@ fn problem_card(p: &Palette, problem: &Problem, blocked: bool) -> AnyElement {
                 .py_3()
                 .gap_4()
                 .items_center()
-                .child(Icon::new(L::TriangleAlert).size(px(18.)).flex_shrink_0().text_color(p.danger))
+                .child(Icon::new(L::TriangleAlert).size(icon::LG).text_color(p.danger))
                 .child(div().flex_1().min_w_0().text_sm().child(text))
                 .when(!blocked, |d| d.child(button("org-problem-ok", p, t!("Tamam"), |_, cx| super::dismiss_problem(cx)))),
         )
@@ -64,7 +63,7 @@ fn rule_card(p: &Palette, r: &Rule, first: bool, last: bool, refusal: Option<&'s
                 .pt_3()
                 .gap_4()
                 .items_start()
-                .child(Icon::new(L::FolderCog).size(px(18.)).flex_shrink_0().mt(px(2.)).text_color(if on { p.text } else { p.text_tertiary }))
+                .child(Icon::new(L::FolderCog).size(icon::LG).align_first_line().text_color(if on { p.text } else { p.text_tertiary }))
                 .child(
                     v_flex()
                         .flex_1()

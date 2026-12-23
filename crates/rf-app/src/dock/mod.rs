@@ -83,6 +83,7 @@ pub(crate) mod own_pins;
 pub(crate) mod parts;
 pub(crate) mod parts_status;
 mod panel;
+pub(crate) use panel::panel_theme;
 pub(crate) mod panel_parts;
 mod plan;
 pub(crate) mod popup_win;
@@ -112,7 +113,7 @@ pub(crate) mod weather_card;
 mod weather_text;
 
 use futures::channel::mpsc::UnboundedReceiver;
-use gpui_kit::App;
+use gpui::App;
 
 /// The command-line argument that makes this process the dock.
 pub const ARG: &str = "--dock";

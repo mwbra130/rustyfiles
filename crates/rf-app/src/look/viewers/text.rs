@@ -8,9 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::h_flex;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex};
 use parking_lot::RwLock;
 use rf_core::textload::TextFile;
 
@@ -565,7 +564,7 @@ impl Render for TextView {
                     } else {
                         let room = view_w - 16.0 - if numbers { f32::from(gutter) } else { 0.0 } - font_size;
                         let rows = if wrap && room > font_size * 4.0 {
-                            let mut wrapper = window.text_system().line_wrapper(gpui_kit::font(family.clone()), px(font_size));
+                            let mut wrapper = window.text_system().line_wrapper(gpui::font(family.clone()), px(font_size));
                             let ends: Vec<usize> = wrapper.wrap_line(&[LineFragment::text(&line)], px(room), IndentAdjustment::NoIndent).map(|b| b.ix).collect();
                             rows_between(&line, &ends)
                         } else {
@@ -700,7 +699,7 @@ impl Render for TextView {
 #[cfg(test)]
 mod tests {
     use super::{PDF, RLE, expand_tabs, link_target, links, rows_between, rtl_row};
-    use gpui_kit::HighlightStyle;
+    use gpui::HighlightStyle;
 
     #[test]
     fn web_links_are_found_without_the_punctuation_around_them() {

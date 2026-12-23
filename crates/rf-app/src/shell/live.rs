@@ -21,7 +21,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use gpui_kit::App;
+use gpui::App;
 use rf_win::dock::layout::Rect;
 use rf_win::shellhost::ShellMode;
 use rf_win::shellhost::appcmd::{Shell, shell_now};

@@ -17,7 +17,7 @@
 //! | `service.rs` | install, remove, heartbeat, notice a dropped hook, dispatcher thread | on the interface thread |
 //! | `fakes.rs` | stand-ins for tests and the windowless probe | send and read nothing |
 //!
-//! What it never does: register a hotkey, send any key other than the mask, log or store or forward a key, or swallow a Windows key,
+//! What it never does: register a hotkey, send any key other than the mask, log a key or save typing to disk, or swallow a Windows key,
 //! Alt or a modifier. The tests below scan the sources for the first four, each as its own test.
 
 pub mod fakes;
@@ -32,9 +32,9 @@ pub mod shared;
 pub use layer::KeyLayer;
 pub use machine::{Combo, WinMachine, WinOutcome};
 pub use mask::{MASK_VK, MaskSender, SendInputMask};
-pub use queue::{ClipKey, Posted};
+pub use queue::{ClipKey, EmojiKey, Posted};
 pub use service::{Beat, Deliver, KeyProbe, KeyService, SystemProbe, Why};
-pub use shared::{CLIP_LEASE_MS, Clock, HEARTBEAT_EVERY_MS, STALE_AFTER_MS, Shared, Tracked};
+pub use shared::{CLIP_LEASE_MS, Clock, HEARTBEAT_EVERY_MS, STALE_AFTER_MS, PanelMode, Shared, Tracked};
 
 #[cfg(test)]
 mod scans {

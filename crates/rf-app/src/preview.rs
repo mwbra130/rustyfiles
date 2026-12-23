@@ -4,11 +4,11 @@
 use crate::t;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::*;
-use gpui_kit::prelude::FluentBuilder as _;
+use rf_ui::scrollbar::Scrollbar;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
 use rf_core::{Entry, format};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use crate::icons::{self, Category};
 use crate::image_cache::ImageCache;
@@ -47,9 +47,15 @@ pub fn size_cache() -> &'static rf_win::foldersize::FolderSizeCache {
     rf_win::foldersize::shared_cache()
 }
 
+#[derive(Clone)]
+enum PreviewText {
+    Plain(SharedString),
+    Markdown(rf_ui::text::Markdown),
+}
+
 pub struct Preview {
     target: Option<(PathBuf, Entry)>,
-    text: Option<(PathBuf, SharedString)>,
+    text: Option<(PathBuf, PreviewText)>,
     /// The code colours of the text above, made off the UI thread by the same highlighter the Space preview uses
     /// (issue 3679). None while they are on their way and for a file that is not code.
     spans: Option<(PathBuf, std::sync::Arc<crate::look::viewers::text::Spans>)>,
@@ -411,7 +417,7 @@ impl Preview {
             let hp = path.clone();
             div()
                 .size_full()
-                .bg(gpui_kit::black())
+                .bg(gpui::black())
                 .child(
                     canvas(
                         move |bounds, window, cx| {
@@ -447,12 +453,12 @@ impl Preview {
                 .rounded(theme::RADIUS_SM)
                 .bg(p.content_bg)
                 .text_sm()
-                // (right-to-left lines and Markdown blocks are drawn by `rtl_markdown`: the toolkit lays them out left to right)
-                .when(is_table(&e), |d| d.child(table_preview("ql-table", &text, &e.ext, &p)))
-                .when(!is_markdown(&e) && !is_table(&e), |d| {
-                        d.font_family("Cascadia Mono").child(code_text(&text, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx))
-                    })
-                .when(is_markdown(&e), |d| d.child(gpui_kit::component::text::TextView::markdown("ql-md", text.clone()).markdown_extensions(crate::look::viewers::rtl_markdown::extensions())))
+                .map(|d| match text {
+                    PreviewText::Markdown(doc) => doc.in_pane(d, window),
+                    PreviewText::Plain(t) if is_table(&e) => d.child(table_preview("ql-table", &t, &e.ext, &p)),
+                    PreviewText::Plain(t) => d.font_family("Cascadia Mono")
+                        .child(code_text(&t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
+                })
                 .into_any_element()
         } else {
             self.hide_host();
@@ -914,7 +920,7 @@ impl Preview {
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.85))
                     // (a member of an archive is being extracted for Play: the button waits)
-                    .child(Icon::new(if self.play_wait.is_some() { L::LoaderCircle } else if playing { L::Pause } else { L::Play }).size(px(16.)).text_color(gpui_kit::white()))
+                    .child(Icon::new(if self.play_wait.is_some() { L::LoaderCircle } else if playing { L::Pause } else { L::Play }).size(icon::MD).text_color(Hsla::white()))
                     .on_click(cx.listener(move |this, _, window, cx| this.player_toggle(video, window, cx))),
             )
             .child(
@@ -1235,7 +1241,7 @@ impl Preview {
                     let (is_video, text, spans) = read.await;
                     let _ = this.update(cx, |v, cx| {
                         v.ts_video = Some((path.clone(), is_video));
-                        v.text = text.map(|t| (path.clone(), t.into()));
+                        v.text = text.map(|t| (path.clone(), PreviewText::Plain(t.into())));
                         v.spans = spans.map(|s| (path, std::sync::Arc::new(s)));
                         cx.notify();
                     });
@@ -1250,12 +1256,11 @@ impl Preview {
                     // (Markdown without HTML blocks: they close the app, see `html_blocks_as_text`; GitHub's alerts as titled quotes,
                     // as DirectLook shows them, Discord 2026-12-09)
                     real.and_then(|r| read_text_head(&r)).map(|t| {
-                        use crate::look::viewers::markdown::{github_alerts, html_blocks_as_text};
                         if md {
-                            (html_blocks_as_text(&github_alerts(&t)), None)
+                            (PreviewText::Markdown(crate::look::viewers::markdown::parse(&t)), None)
                         } else {
                             let spans = crate::look::viewers::text::syntax_highlight(&p2, &t, dark);
-                            (t, spans)
+                            (PreviewText::Plain(t.into()), spans)
                         }
                     })
                 });
@@ -1266,7 +1271,7 @@ impl Preview {
                             Some((t, s)) => (Some(t), s),
                             None => (None, None),
                         };
-                        v.text = text.map(|t| (path.clone(), t.into()));
+                        v.text = text.map(|t| (path.clone(), t));
                         v.spans = spans.map(|s| (path, std::sync::Arc::new(s)));
                         cx.notify();
                     });
@@ -1363,13 +1368,13 @@ pub(crate) fn item_property_rows(
 
 /// The text of the pane with its code colours, from the same highlighter the Space preview uses (issue 3679: the pane showed
 /// a code file as plain text while the Space preview coloured it). Plain text and text with right to left letters keep the
-/// plain drawing: its right to left rows are laid out by `rtl_markdown`, which knows nothing of the colours.
+/// plain drawing: its right to left rows are laid out by rf-ui, which knows nothing of the colours.
 fn code_text(text: &SharedString, spans: Option<&crate::look::viewers::text::Spans>, window: &Window, cx: &App) -> AnyElement {
     let Some(spans) = spans.filter(|s| !s.is_empty()) else {
-        return crate::look::viewers::rtl_markdown::plain_text(text, window, cx);
+        return rf_ui::text::plain_text(text, window, cx);
     };
     if crate::rtl::has_rtl(text) {
-        return crate::look::viewers::rtl_markdown::plain_text(text, window, cx);
+        return rf_ui::text::plain_text(text, window, cx);
     }
     div()
         .w_full()
@@ -1424,7 +1429,7 @@ fn render_extra_sized(p: &Palette, x: &Extra, tall: bool) -> AnyElement {
                     .gap_2()
                     .items_center()
                     .text_xs()
-                    .child(Icon::new(if *dir { L::Folder } else { L::File }).size(px(12.)).text_color(p.text_secondary))
+                    .child(Icon::new(if *dir { L::Folder } else { L::File }).size(icon::XS).text_color(p.text_secondary))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::rtl::display_text(&name)))
                     .children((!*dir).then(|| div().text_color(p.text_tertiary).child(format::size(*size))))
             });
@@ -1612,7 +1617,7 @@ impl Preview {
                 .h(px(if fill { 232. } else { picture_h }))
                 .flex_shrink_0()
                 .rounded(theme::RADIUS)
-                .bg(gpui_kit::black())
+                .bg(gpui::black())
                 .child(
                     canvas(
                         move |bounds, window, cx| {
@@ -1671,7 +1676,7 @@ impl Preview {
                 (Some(im), _) => img(im).w_full().map(|i| if fill { i.h_full() } else { i.h(px(image_h)) }).object_fit(ObjectFit::Contain).into_any_element(),
                 (None, Some(icon)) => img(icon).size(px(128.)).object_fit(ObjectFit::Contain).into_any_element(),
                 (None, None) if preview_win_icons => div().size(px(96.)).flex_shrink_0().into_any_element(),
-                (None, None) => Icon::new(icons::icon_for(cat)).size(px(96.)).flex_shrink_0().text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+                (None, None) => Icon::new(icons::icon_for(cat)).size(px(96.)).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
             };
             div()
                 .w_full()
@@ -1718,7 +1723,6 @@ impl Preview {
 
         if let Some((tp, text)) = &self.text {
             if *tp == path {
-                let md = is_markdown(&e);
                 col = col.child(
                     div()
                         .id("preview-text")
@@ -1731,14 +1735,12 @@ impl Preview {
                         .border_1()
                         .border_color(p.border)
                         .text_xs()
-                        // (right-to-left lines and Markdown blocks are drawn by `rtl_markdown`: the toolkit lays them out left to right)
-                        .when(is_table(&e), |d| d.p_0().child(table_preview("pv-table", text, &e.ext, &p)))
-                        .when(!md && !is_table(&e), |d| {
-                            d.font_family("Cascadia Mono")
-                                .text_color(p.text_secondary)
-                                .child(code_text(text, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx))
-                        })
-                        .when(md, |d| d.child(gpui_kit::component::text::TextView::markdown("pv-md", text.clone()).markdown_extensions(crate::look::viewers::rtl_markdown::extensions()))),
+                        .map(|d| match text {
+                            PreviewText::Markdown(doc) => doc.in_pane(d, window),
+                            PreviewText::Plain(t) if is_table(&e) => d.p_0().child(table_preview("pv-table", t, &e.ext, &p)),
+                            PreviewText::Plain(t) => d.font_family("Cascadia Mono").text_color(p.text_secondary)
+                                .child(code_text(t, self.spans.as_ref().filter(|(sp, _)| *sp == path).map(|(_, s)| s.as_ref()), window, cx)),
+                        }),
                 );
             }
         }
@@ -1806,7 +1808,7 @@ impl Preview {
             .relative()
             .size_full()
             .child(body)
-            .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.scroll).id("preview-scrollbar").mode(crate::folder_view::scrollbar_mode()))
+            .child(Scrollbar::vertical("preview-scrollbar", &self.scroll, crate::folder_view::scrollbar_mode()))
             .into_any_element()
     }
 }
@@ -1904,18 +1906,19 @@ struct ClearTip {
 #[cfg(windows)]
 impl Render for ClearTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        use rf_ui::tokens::tooltip::INSET;
         let id = self.id;
         div().relative().child(self.tip.clone()).child(
-            // over the tooltip's box only: gpui_kit's Tooltip leaves a margin of 0.75 rem (`m_3`) around it, where the preview stays
+            // Keep the preview visible under the shadow around the card (issue 1164).
             canvas(|_, _, _| (), move |bounds, _, window, _| {
                 let (win, at) = (window.window_handle().window_id().as_u64(), screen_rect(bounds, window));
                 with_tips(|t| t.painted(id, win, at));
             })
             .absolute()
-            .top(rems(0.75))
-            .left(rems(0.75))
-            .right(rems(0.75))
-            .bottom(rems(0.75)),
+            .top(INSET)
+            .left(INSET)
+            .right(INSET)
+            .bottom(INSET),
         )
     }
 }
@@ -2252,7 +2255,7 @@ mod tests {
 
     #[test]
     fn clipped_bounds_hides_scrolled_off_previews_and_clips_partial_overflow() {
-        use gpui_kit::{Bounds, point, px, size};
+        use gpui::{Bounds, point, px, size};
         let pane = Bounds::new(point(px(688.), px(142.)), size(px(243.), px(474.)));
 
         // Fully inside the preview pane

@@ -78,7 +78,7 @@ mod tests {
         let tr = layout(&[(0x32, "\""), (0x33, "^"), (0x34, "+")]);
         let all = plain_keys().map(|(k, _)| k.to_string()).into_iter().chain(layout_keys(tr).into_iter().map(|(k, _)| k));
         for k in all {
-            let ok = gpui_kit::Keystroke::parse_with_os(k.as_str(), gpui_kit::OperatingSystem::Windows).is_ok();
+            let ok = gpui::Keystroke::parse_with_os(k.as_str(), gpui::OperatingSystem::Windows).is_ok();
             assert!(ok, "{k}");
         }
     }

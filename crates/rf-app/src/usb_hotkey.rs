@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::settings::Settings;
 use crate::t;

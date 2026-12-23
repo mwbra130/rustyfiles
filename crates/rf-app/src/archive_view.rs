@@ -241,7 +241,7 @@ pub fn is_writing(archive: &Path) -> bool {
 /// The end of an operation that rewrote `archive`, on the UI thread and however it ended (a cancelled rewrite has changed some of
 /// it): the caches are forgotten and every pane showing the archive or a folder in it is read again. No change notice can be waited
 /// for there — the panes' path is the archive file's — and the archive's date may not even move.
-fn finish_write(archive: &Path, cx: &mut gpui_kit::App) {
+fn finish_write(archive: &Path, cx: &mut gpui::App) {
     writing(archive, false);
     forget(archive);
     crate::workspace::reread_archive(archive, cx);
@@ -252,7 +252,7 @@ fn finish_write(archive: &Path, cx: &mut gpui_kit::App) {
 /// it and writing the copy back into the outer archive is not done. The edit is refused
 /// with a notice instead of quietly landing in the outer archive at the wrong place. The nested
 /// archive itself can still be renamed or deleted: its place is the outer archive.
-fn nested_refusal(cx: &mut gpui_kit::App, archive: &Path, place: &Path) -> bool {
+fn nested_refusal(cx: &mut gpui::App, archive: &Path, place: &Path) -> bool {
     if !nested_place(archive, place) {
         return false;
     }
@@ -263,7 +263,7 @@ fn nested_refusal(cx: &mut gpui_kit::App, archive: &Path, place: &Path) -> bool 
 }
 
 /// Paste / drop into an archive's folder view: adds `sources` under `inner`.
-pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, sources: Vec<PathBuf>) {
+pub fn add_into(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: Vec<PathBuf>) {
     if nested_refusal(cx, &archive, &inner) {
         return;
     }
@@ -289,7 +289,7 @@ pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, source
 }
 
 /// F2 inside an archive: renames the entry (a folder renames everything below it).
-pub fn rename_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner: String, new_name: String) {
+pub fn rename_inside(cx: &mut gpui::App, archive: PathBuf, inner: String, new_name: String) {
     if nested_refusal(cx, &archive, Path::new(&inner).parent().unwrap_or(Path::new(""))) {
         return;
     }
@@ -314,7 +314,7 @@ pub fn rename_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner: String, ne
 }
 
 /// "New folder" inside an archive.
-pub fn mkdir_inside(cx: &mut gpui_kit::App, archive: PathBuf, inner_dir: String, name: String) {
+pub fn mkdir_inside(cx: &mut gpui::App, archive: PathBuf, inner_dir: String, name: String) {
     if nested_refusal(cx, &archive, Path::new(&inner_dir)) {
         return;
     }
@@ -352,7 +352,7 @@ pub fn unique_name(base: &str, ext: &str, taken: &[String]) -> String {
 }
 
 /// Delete inside an archive (selection of an archive's folder view).
-pub fn delete_inside(cx: &mut gpui_kit::App, archive: PathBuf, inners: Vec<String>) {
+pub fn delete_inside(cx: &mut gpui::App, archive: PathBuf, inners: Vec<String>) {
     if inners.iter().any(|i| nested_refusal(cx, &archive, Path::new(i).parent().unwrap_or(Path::new("")))) {
         return;
     }
@@ -377,7 +377,7 @@ pub fn delete_inside(cx: &mut gpui_kit::App, archive: PathBuf, inners: Vec<Strin
 }
 
 /// Asks for an archive's password; `then` runs once one was entered.
-pub fn ask_password(archive: PathBuf, wrong: bool, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, then: impl Fn(&mut gpui_kit::App) + 'static) {
+pub fn ask_password(archive: PathBuf, wrong: bool, window: &mut gpui::Window, cx: &mut gpui::App, then: impl Fn(&mut gpui::App) + 'static) {
     use crate::prompt::{Button, Kind};
     let msg = if wrong { t!("Parola yanlış. Tekrar deneyin.") } else { t!("Bu arşiv parola ile korunuyor.") };
     let name = rf_core::history::display_name(&archive);
@@ -826,7 +826,7 @@ fn clean_temp_in(root: &Path, max_bytes: u64) {
 
 /// Opens items inside archives: extracts just them (Status Center shows progress and errors),
 /// then opens each with its default app.
-pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
+pub fn open_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
@@ -856,7 +856,7 @@ pub(crate) fn needs_extract(paths: &[PathBuf]) -> bool {
 /// through [`open_items`]. Open with gave the chosen program the path inside the archive and no
 /// such file exists on disk (issue 2995). Paths already on disk go to `action` at once on this
 /// thread so `action` must not block there.
-pub fn with_real_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>, action: impl FnOnce(Vec<PathBuf>) -> anyhow::Result<()> + Send + 'static) {
+pub fn with_real_items(cx: &mut gpui::App, paths: Vec<PathBuf>, action: impl FnOnce(Vec<PathBuf>) -> anyhow::Result<()> + Send + 'static) {
     if paths.is_empty() {
         return;
     }
@@ -883,7 +883,7 @@ pub fn with_real_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>, action: impl
 /// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
 /// paste what was there before), the items are extracted, then the copies go on the clipboard
 /// unless something else was copied meanwhile. Cut copies: the archive is left as it is.
-pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
+pub fn copy_items(cx: &mut gpui::App, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }

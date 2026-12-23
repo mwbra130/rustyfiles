@@ -8,10 +8,9 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::SystemTime;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::fastcopy::{Conflict, Resolve};
 
 use crate::select_box::{Choice, select_box};
@@ -22,6 +21,14 @@ use crate::theme::{self, Palette};
 const SHOWN: usize = 200;
 
 pub type Reply = Sender<Option<Vec<Resolve>>>;
+
+pub(crate) fn cloud_folder(c: &Conflict) -> bool {
+    (c.src_dir || c.dst_dir) && (rf_core::hyperdrive::is_cloud(&c.src) || rf_core::hyperdrive::is_cloud(&c.dst))
+}
+
+pub(crate) fn folder_note() -> &'static str {
+    t!("Klasör değiştirilirse içindeki dosyaların üzerine tek tek sorulmadan yazılır.")
+}
 
 pub struct ConflictView {
     list: Vec<Conflict>,
@@ -69,7 +76,8 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
         }
         let restore = window.focused(cx);
         let n = list.len();
-        let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl: 0, reply: r2, focus: cx.focus_handle() });
+        let hl = usize::from(list.iter().any(cloud_folder));
+        let view = cx.new(|cx| ConflictView { list, choice: vec![Resolve::KeepBoth; n], each: false, hl, reply: r2, focus: cx.focus_handle() });
         window.focus(&view.read(cx).focus.clone(), cx);
         let hwnd = crate::look::window::hwnd_of(window);
         if rf_win::desktop::cover::is_cover(hwnd) {
@@ -148,7 +156,7 @@ impl ConflictView {
             .list
             .iter()
             .map(|c| match (c.src_time, c.dst_time) {
-                (Some(a), Some(b)) if a > b && !c.mismatched() => Resolve::Replace,
+                (Some(a), Some(b)) if a > b && !c.mismatched() && !cloud_folder(c) => Resolve::Replace,
                 _ => Resolve::Skip,
             })
             .collect();
@@ -166,6 +174,8 @@ impl ConflictView {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let first = usize::from(self.list.iter().any(cloud_folder));
+        let end = BIG.len() - usize::from(self.list.len() == 1);
         match ev.keystroke.key.as_str() {
             "escape" if self.each => {
                 self.each = false;
@@ -178,11 +188,11 @@ impl ConflictView {
             }
             "enter" => self.pick_big(self.hl, window, cx),
             "down" if !self.each => {
-                self.hl = (self.hl + 1) % BIG.len();
+                self.hl = if self.hl + 1 == end { first } else { self.hl + 1 };
                 cx.notify();
             }
             "up" if !self.each => {
-                self.hl = (self.hl + BIG.len() - 1) % BIG.len();
+                self.hl = if self.hl == first { end - 1 } else { self.hl - 1 };
                 cx.notify();
             }
             _ => return,
@@ -251,7 +261,7 @@ impl ConflictView {
         let mut col = v_flex().px_4().gap_1();
         for (ix, (r, icon)) in BIG.iter().enumerate() {
             // "choose for each" only makes sense for several
-            if r.is_none() && one {
+            if r.is_none() && one || ix == 0 && self.list.iter().any(cloud_folder) {
                 continue;
             }
             let (title, desc) = text(r.clone());
@@ -265,13 +275,13 @@ impl ConflictView {
                     .items_center()
                     .rounded(theme::RADIUS_SM)
                     .border_1()
-                    .border_color(if on { p.border } else { gpui_kit::transparent_black() })
+                    .border_color(if on { p.border } else { gpui::transparent_black() })
                     .when(on, |d| d.bg(p.hover))
                     .hover(|s| s.bg(p.hover))
                     .active(|s| s.bg(p.pressed))
                     .cursor_pointer()
                     .child(div().w(px(3.)).h(px(28.)).rounded_full().when(on, |d| d.bg(p.accent)))
-                    .child(Icon::new(*icon).size(px(20.)).text_color(if on { p.accent } else { p.text_secondary }))
+                    .child(Icon::new(*icon).size(icon::XL).text_color(if on { p.accent } else { p.text_secondary }))
                     .child(
                         v_flex()
                             .flex_1()
@@ -279,7 +289,7 @@ impl ConflictView {
                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                             .child(div().text_xs().text_color(p.text_secondary).child(desc)),
                     )
-                    .when(r.is_none(), |d| d.child(Icon::new(L::ChevronRight).size(px(14.)).text_color(p.text_secondary)))
+                    .when(r.is_none(), |d| d.child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)))
                     .on_hover(cx.listener(move |v, on: &bool, _, cx| {
                         if *on && v.hl != ix {
                             v.hl = ix;
@@ -297,9 +307,9 @@ impl ConflictView {
         let me = cx.entity();
         let mut rows = v_flex().id("conflict-list").flex_1().min_h_0().overflow_y_scroll().gap_1().px_4();
         for (i, c) in self.list.iter().take(SHOWN).enumerate() {
-            let name = c.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = rf_core::history::display_name(&c.src);
             let (src_newer, dst_newer) = newer_flags(c);
-            let options: Vec<Resolve> = if c.mismatched() { vec![Resolve::KeepBoth, Resolve::Skip] } else { vec![Resolve::KeepBoth, Resolve::Replace, Resolve::Skip] };
+            let options: Vec<Resolve> = if c.mismatched() || cloud_folder(c) { vec![Resolve::KeepBoth, Resolve::Skip] } else { vec![Resolve::KeepBoth, Resolve::Replace, Resolve::Skip] };
             let current = self.choice[i].clone();
             let me2 = me.clone();
             rows = rows.child(
@@ -310,7 +320,7 @@ impl ConflictView {
                     .items_center()
                     .rounded(theme::RADIUS_SM)
                     .bg(p.content_bg)
-                    .child(Icon::new(if c.src_dir { L::Folder } else { L::File }).size(px(18.)).text_color(p.text_secondary))
+                    .child(Icon::new(if c.src_dir { L::Folder } else { L::File }).size(icon::LG).text_color(p.text_secondary))
                     .child(
                         v_flex()
                             .flex_1()
@@ -369,7 +379,11 @@ impl Render for ConflictView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
         let n = self.list.len();
+        let folders = self.list.iter().any(cloud_folder);
         let place = |c: Option<&Conflict>, dst: bool| {
+            if let Some(p) = c.and_then(|c| rf_core::hyperdrive::CloudPath::parse(if dst { &c.dst } else { &c.src })).and_then(|p| p.parent()) {
+                return p.name().to_owned();
+            }
             c.and_then(|c| if dst { c.dst.parent() } else { c.src.parent() }).map(rf_core::history::display_name).unwrap_or_default()
         };
         let route = format!("{} → {}", place(self.list.first(), false), place(self.list.first(), true));
@@ -379,7 +393,7 @@ impl Render for ConflictView {
         let single = (n == 1).then(|| {
             let c = &self.list[0];
             let (src_newer, dst_newer) = newer_flags(c);
-            let name = c.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = rf_core::history::display_name(&c.src);
             h_flex()
                 .mx_6()
                 .mb_3()
@@ -422,7 +436,7 @@ impl Render for ConflictView {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(
+                .when(!folders, |d| d.child(
                     div()
                         .id("cf-newer")
                         .text_sm()
@@ -431,7 +445,7 @@ impl Render for ConflictView {
                         .hover(|s| s.underline())
                         .child(t!("Yalnızca daha yenileri değiştir"))
                         .on_click(cx.listener(|v, _, window, cx| v.newer(window, cx))),
-                )
+                ))
                 .child(div().flex_1())
                 .child(button(&p, "cf-cancel", t!("İptal"), false).on_click(cx.listener(|v, _, window, cx| v.answer(None, window, cx))))
         };
@@ -468,6 +482,7 @@ impl Render for ConflictView {
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
                             .child(div().text_sm().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(route)),
                     )
+                    .when(folders, |d| d.child(div().px_6().pb_2().text_xs().text_color(p.text_secondary).child(folder_note())))
                     .children(single)
                     .child(v_flex().min_h_0().flex_1().child(body))
                     .child(div().px_6().py_4().mt_3().bg(p.hover).border_t_1().border_color(p.divider).child(footer))

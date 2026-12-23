@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::*;
+use gpui::*;
 use rf_core::tags::TagStore;
 
 pub struct Tags(pub TagStore);

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use gpui_kit::Hsla;
+use gpui::Hsla;
 
 use crate::theme::Palette;
 
@@ -37,6 +37,8 @@ pub struct Theme {
     pub name: String,
     dark: Vec<(String, Hsla)>,
     light: Vec<(String, Hsla)>,
+    // The dock can read just the glass tint without rebuilding a window palette.
+    cards: [Option<Hsla>; 2],
     font: Option<String>,
     text_percent: Option<u16>,
     font_started: std::sync::OnceLock<()>,
@@ -196,7 +198,9 @@ pub fn parse(text: &str) -> Result<Theme, String> {
         }
         size.map(|n| n as u16)
     });
-    Ok(Theme { dark: part("dark"), light: part("light"), font, text_percent, ..Default::default() })
+    let (light, dark) = (part("light"), part("dark"));
+    let cards = [&light, &dark].map(|set| set.iter().find(|(key, _)| key == "card_bg").map(|(_, c)| *c));
+    Ok(Theme { dark, light, cards, font, text_percent, ..Default::default() })
 }
 
 /// `#RRGGBB` or `#RRGGBBAA`. Pure.
@@ -204,15 +208,24 @@ pub fn parse_hex(s: &str) -> Option<Hsla> {
     let h = s.trim().strip_prefix('#')?;
     let v = u32::from_str_radix(h, 16).ok()?;
     match h.len() {
-        6 => Some(gpui_kit::rgb(v).into()),
-        8 => Some(gpui_kit::rgba(v).into()),
+        6 => Some(gpui::rgb(v).into()),
+        8 => Some(gpui::rgba(v).into()),
         _ => None,
     }
+}
+
+pub fn popup_card(dark: bool) -> Option<Hsla> {
+    CURRENT.read().ok()?.as_ref()?.cards[usize::from(dark)]
 }
 
 /// Puts the theme's colours over a palette (its dark or light set, as the palette is).
 pub fn apply(p: &mut Palette) {
     let Some(t) = current() else { return };
+    apply_colours(p, &t);
+}
+
+fn apply_colours(p: &mut Palette, t: &Theme) {
+    p.custom_card = t.cards[usize::from(p.dark)].is_some();
     let set = if p.dark { &t.dark } else { &t.light };
     for (k, c) in set {
         if k == "address_bar_bg" {
@@ -331,6 +344,23 @@ accent = \"#4CC3FF\"
             assert_eq!(dark.len(), 1);
         }
         assert!(toml_text(&[0xC3, 0x28]).is_none(), "bytes that are no text are refused, not read as an empty file");
+    }
+
+    #[test]
+    fn only_an_explicit_card_tints_popup_glass() {
+        use rf_ui::look::Popup;
+        let theme = parse("[dark]\ncard_bg = '#2C2C2C'\n[light]\ncard_bg = '#EDDDD204'").unwrap();
+        for mut p in [Palette::light(), Palette::dark()] {
+            apply_colours(&mut p, &theme);
+            let card = theme.cards[usize::from(p.dark)].unwrap();
+            assert_eq!(p.popup_fill(Popup::Glass, None), Hsla { a: if p.dark { 0.82 } else { 0.86 }, ..card });
+            assert_eq!(p.popup_fill(Popup::Card, None), Hsla { a: 1., ..card });
+            assert_eq!(p.popup_fill(Popup::Mica, None), Hsla { a: 0.8, ..card });
+        }
+        let mut p = Palette::dark();
+        let neutral = p.popup_fill(Popup::Glass, None);
+        apply_colours(&mut p, &parse("[dark]\ntext = '#C0FFFF'").unwrap());
+        assert_eq!(p.popup_fill(Popup::Glass, None), neutral);
     }
 
     #[test]

@@ -15,8 +15,8 @@ use std::rc::Rc;
 use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui_kit::component::h_flex;
-use gpui_kit::*;
+use gpui::*;
+use rf_ui::h_flex;
 use rf_win::dock::size_live::{self as live, Msg, Outbox};
 
 use super::size_pref::DockSizePref;
@@ -148,7 +148,7 @@ fn deliver(m: Msg) {
 
 #[cfg(test)]
 mod tests {
-    // (not `super::*`: the glob of gpui_kit up there brings a `test` of its own that would shadow `#[test]`)
+    // Explicit imports keep GPUI's test attribute from shadowing #[test].
     use super::{DockSizePref, SLIDER_ID, next_stamp, reset_does_anything, spec};
 
     #[test]

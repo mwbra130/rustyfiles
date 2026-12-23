@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::{App, SharedString, Window};
+use gpui::{App, SharedString, Window};
 use rf_convert::{DocFormat, PictureFormat, PictureOptions};
 
 use crate::t;

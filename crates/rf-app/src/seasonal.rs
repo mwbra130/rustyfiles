@@ -8,7 +8,7 @@
 //! is a flag in the code: an update sets it for the next season, and its
 //! last day ends it by itself in a copy that is never updated.
 
-use gpui_kit::*;
+use gpui::*;
 
 use crate::settings::{Settings, SnowConfig};
 
@@ -314,7 +314,7 @@ pub fn falling_snow(snow: SnowConfig, t: f32) -> AnyElement {
             for f in flakes(w, h, snow, t) {
                 let mut disc = |r: f32, a: f32| {
                     let b = Bounds::new(point(px(ox + f.x - r), px(oy + f.y - r)), size(px(r * 2.0), px(r * 2.0)));
-                    window.paint_quad(gpui_kit::fill(b, hsla(205. / 360., 0.25, 0.99, a)).corner_radii(px(r)));
+                    window.paint_quad(gpui::fill(b, hsla(205. / 360., 0.25, 0.99, a)).corner_radii(px(r)));
                 };
                 disc(f.r * 1.9, f.a * 0.16);
                 disc(f.r, f.a);

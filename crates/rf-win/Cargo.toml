@@ -29,7 +29,7 @@ thiserror.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 crossbeam-channel.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_System_JobObjects"] }
 windows-core.workspace = true
 windows-collections.workspace = true
 notify.workspace = true

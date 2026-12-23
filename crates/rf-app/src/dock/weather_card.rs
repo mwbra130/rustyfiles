@@ -6,8 +6,8 @@
 //! Nothing here asks Windows for the position (that would be a consent prompt on the user's screen): the line is from the privacy
 //! switches in the registry, read-only (`rf_win::weather_location::windows_permission_cached`).
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::*;
+use rf_ui::IconName as L;
+use gpui::*;
 use rf_win::weather_location::{Permission, SETTINGS_PAGE};
 
 use crate::settings::{self, Settings};

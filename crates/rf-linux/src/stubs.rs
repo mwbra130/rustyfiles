@@ -640,6 +640,18 @@ pub mod ftp {
         is_ftp(p) || crate::sftp::is_sftp(p)
     }
     pub fn list(_url: &str) -> anyhow::Result<Vec<rf_core::Entry>> { anyhow::bail!("FTP not enabled yet") }
+    pub fn list_or_ask(url: &str) -> anyhow::Result<Vec<rf_core::Entry>> { list(url) }
+    #[derive(Debug, Clone)]
+    pub struct Question {
+        pub url: String,
+        pub server: String,
+        pub user: Option<String>,
+        pub refused: Option<String>,
+    }
+    impl Question {
+        pub fn decode(_error: &str, _url: &str) -> Option<Question> { None }
+    }
+    pub fn set_login(_url: &str, _user: String, _password: String) {}
     pub fn download(_url: &str, _dest: &Path) -> anyhow::Result<()> { anyhow::bail!("FTP not enabled yet") }
     pub fn download_into(_url: &str, _is_dir: bool, _dest_dir: &Path) -> std::io::Result<std::path::PathBuf> {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "FTP not enabled yet"))

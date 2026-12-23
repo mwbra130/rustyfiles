@@ -4,10 +4,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::Icon;
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L};
+use gpui::*;
+use rf_ui::FluentBuilder as _;
 
 use super::look::Palette;
 use crate::theme::Palette as ThemePalette;
@@ -59,7 +58,7 @@ pub fn round_button(id: impl Into<ElementId>, icon: L, size: f32, look: &Look, f
                 .hover(move |s| s.bg(hover))
                 .active(move |s| s.bg(pressed))
                 .when_some(focus, |d, f| d.track_focus(f).focus_visible(move |s| s.border_color(ring)))
-                .when_some(tip, |d, tip| d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx)))
+                .when_some(tip, |d, tip| d.tooltip(move |_, cx| rf_ui::tooltip::label(tip, cx)))
         })
         .child(Icon::new(icon).size(px(size * 0.5)).text_color(glyph))
 }

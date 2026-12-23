@@ -5,11 +5,10 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_archive::Format;
 
 use crate::prompt::{Body, Button, Kind, segmented, text_box};
@@ -462,7 +461,7 @@ impl Form {
             .rounded(px(4.))
             .border_1()
             .border_color(if shown { p.accent } else { p.text_tertiary })
-            .when(shown, |d| d.bg(p.accent).flex().items_center().justify_center().child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text)));
+            .when(shown, |d| d.bg(p.accent).flex().items_center().justify_center().child(Icon::new(L::Check).size(icon::XS).text_color(p.accent_text)));
         let row = h_flex()
             .id(match tick {
                 Tick::Protect => "arc-protect",
