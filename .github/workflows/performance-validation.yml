@@ -1,0 +1,46 @@
+name: Performance validation (separate branch)
+on:
+  push:
+    branches: [perf-validation-tools]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  paired-windows:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-validation
+          save-if: false
+      - name: Build both release executables and compare
+        id: validation
+        shell: pwsh
+        run: |
+          ./tools/perf-validation/Compare.ps1 -EngineRuns 3 -GuiRuns 3 -ScratchParent $env:RUNNER_TEMP
+      - name: Upload evidence even when a test or measurement failed
+        if: always() && steps.validation.outputs.perf_root != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-evidence
+          path: ${{ steps.validation.outputs.perf_root }}/results/
+          if-no-files-found: warn
+      - name: Upload exact release executables for an interactive local comparison
+        if: always() && steps.validation.outputs.perf_root != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: paired-release-executables
+          path: |
+            ${{ steps.validation.outputs.perf_root }}/baseline-bin/rustyfiles.exe
+            ${{ steps.validation.outputs.perf_root }}/baseline-bin/*.dll
+            ${{ steps.validation.outputs.perf_root }}/optimized-bin/rustyfiles.exe
+            ${{ steps.validation.outputs.perf_root }}/optimized-bin/*.dll
+          if-no-files-found: warn
