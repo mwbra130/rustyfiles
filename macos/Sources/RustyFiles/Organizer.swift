@@ -53,13 +53,19 @@ enum Organizer {
 
     private static func load() -> [Rule] {
         guard let data = try? Data(contentsOf: file) else { return [] }
-        return (try? JSONDecoder().decode([Rule].self, from: data)) ?? []
+        if let list = try? JSONDecoder().decode([Rule].self, from: data) { return list }
+        // a damaged or newer file is kept aside, not overwritten by the first rule edit
+        let aside = file.appendingPathExtension("bak")
+        if !FileManager.default.fileExists(atPath: aside.path) {
+            try? FileManager.default.moveItem(at: file, to: aside)
+        }
+        return []
     }
 
     private static func save() {
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? e.encode(rules).write(to: file, options: .atomic)
+        do { try e.encode(rules).write(to: file, options: .atomic) } catch { NSAlert(error: error).runModal() }
     }
 
     static func json(_ r: [Rule]) -> String { String(decoding: (try? JSONEncoder().encode(r)) ?? Data(), as: UTF8.self) }
@@ -121,6 +127,8 @@ enum Organizer {
             let fm = FileManager.default
             var undo: [FileOp] = []
             var failures: [String] = []
+            var madeFolders: Set<String> = []
+            var lastReport = Date.distantPast
             for (i, s) in steps.enumerated() {
                 let src = URL(fileURLWithPath: s.source)
                 guard fm.fileExists(atPath: src.path) else { continue }
@@ -129,7 +137,10 @@ enum Organizer {
                         let dst = URL(fileURLWithPath: d)
                         // the engine never overwrites; if something took the name since, skip it
                         guard !fm.fileExists(atPath: dst.path) else { continue }
-                        try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        let folder = dst.deletingLastPathComponent()
+                        if madeFolders.insert(folder.path).inserted {
+                            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                        }
                         try fm.moveItem(at: src, to: dst)
                         undo.append(.moves([(from: dst, to: src)]))
                     } else {
@@ -139,8 +150,11 @@ enum Organizer {
                 } catch {
                     failures.append(src.lastPathComponent + ": " + error.localizedDescription)
                 }
-                let n = UInt64(i + 1), total = UInt64(steps.count)
-                DispatchQueue.main.async { MainActor.assumeIsolated { card.update(done: n, total: total, inItems: true) } }
+                if i + 1 == steps.count || Date().timeIntervalSince(lastReport) >= 0.1 {
+                    lastReport = Date()
+                    let n = UInt64(i + 1), total = UInt64(steps.count)
+                    DispatchQueue.main.async { MainActor.assumeIsolated { card.update(done: n, total: total, inItems: true) } }
+                }
             }
             let ops = undo, errors = failures
             DispatchQueue.main.async {

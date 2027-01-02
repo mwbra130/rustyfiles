@@ -120,7 +120,18 @@ enum Bookmarks {
 
     static var items: [Bookmark] {
         if let loaded { return loaded }
-        let read = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([Bookmark].self, from: $0) } ?? []
+        var read: [Bookmark] = []
+        if let data = try? Data(contentsOf: file) {
+            if let list = try? JSONDecoder().decode([Bookmark].self, from: data) {
+                read = list
+            } else {
+                // a damaged or newer file is kept aside, not overwritten by the next change
+                let aside = file.appendingPathExtension("bak")
+                if !FileManager.default.fileExists(atPath: aside.path) {
+                    try? FileManager.default.moveItem(at: file, to: aside)
+                }
+            }
+        }
         loaded = read
         return read
     }
@@ -131,13 +142,16 @@ enum Bookmarks {
         loaded = list
         let enc = JSONEncoder()
         enc.outputFormatting = .prettyPrinted
-        if let data = try? enc.encode(list) { try? data.write(to: file, options: .atomic) }
+        do {
+            try enc.encode(list).write(to: file, options: .atomic)
+        } catch { NSAlert(error: error).runModal() }
         NotificationCenter.default.post(name: .rfBookmarksChanged, object: nil)
     }
 
     static func add(_ urls: [URL]) {
         update { list in
-            for u in urls where !list.contains(where: { if case .link(_, let t, _) = $0 { return t == u.path } else { return false } }) {
+            var have: Set<String> = Set(list.compactMap { b -> String? in if case .link(_, let t, _) = b { return t }; return nil })
+            for u in urls where have.insert(u.path).inserted {
                 list.append(.forPath(u))
             }
         }
@@ -150,15 +164,37 @@ enum Bookmarks {
     // MARK: the Netscape bookmark file ("bookmarks.html")
 
     private static func unescape(_ s: String) -> String {
-        s.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&amp;", with: "&")
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.contains("&") else { return t }
+        var out = ""
+        var rest = Substring(t)
+        while let amp = rest.firstIndex(of: "&") {
+            out += rest[..<amp]
+            let tail = rest[amp...]
+            if tail.hasPrefix("&lt;") { out += "<"; rest = tail.dropFirst(4) }
+            else if tail.hasPrefix("&gt;") { out += ">"; rest = tail.dropFirst(4) }
+            else if tail.hasPrefix("&quot;") { out += "\""; rest = tail.dropFirst(6) }
+            else if tail.hasPrefix("&#39;") { out += "'"; rest = tail.dropFirst(5) }
+            else if tail.hasPrefix("&amp;") { out += "&"; rest = tail.dropFirst(5) }
+            else { out += "&"; rest = tail.dropFirst() }
+        }
+        out += rest
+        return out
     }
 
     private static func escape(_ s: String) -> String {
-        s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
+        var out = ""
+        out.reserveCapacity(s.count)
+        for c in s {
+            switch c {
+            case "&": out += "&amp;"
+            case "<": out += "&lt;"
+            case ">": out += "&gt;"
+            case "\"": out += "&quot;"
+            default: out.append(c)
+            }
+        }
+        return out
     }
 
     private static func attr(_ tag: String, _ name: String) -> String? {
@@ -192,7 +228,7 @@ enum Bookmarks {
             guard !n.isEmpty, from <= lower.count - n.count else { return nil }
             var i = from
             while i <= lower.count - n.count {
-                if lower[i] == n[0] && Array(lower[i..<(i + n.count)]) == n { return i }
+                if lower[i] == n[0] && lower[i..<(i + n.count)].elementsEqual(n) { return i }
                 i += 1
             }
             return nil
@@ -268,7 +304,9 @@ enum Bookmarks {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.html]
         panel.message = String(localized: "Choose a bookmark file exported from a browser.")
-        guard panel.runModal() == .OK, let u = panel.url, let text = try? String(contentsOf: u, encoding: .utf8) else { return }
+        guard panel.runModal() == .OK, let u = panel.url else { return }
+        let text: String
+        do { text = try String(contentsOf: u, encoding: .utf8) } catch { NSAlert(error: error).runModal(); return }
         let read = parse(text)
         guard !read.isEmpty else {
             NSSound.beep()
@@ -282,6 +320,6 @@ enum Bookmarks {
         panel.allowedContentTypes = [.html]
         panel.nameFieldStringValue = "bookmarks.html"
         guard panel.runModal() == .OK, let u = panel.url else { return }
-        try? toHTML(items).write(to: u, atomically: true, encoding: .utf8)
+        do { try toHTML(items).write(to: u, atomically: true, encoding: .utf8) } catch { NSAlert(error: error).runModal() }
     }
 }

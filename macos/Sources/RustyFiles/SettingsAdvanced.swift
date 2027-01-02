@@ -222,7 +222,12 @@ enum SettingsFile {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let data = try Data(contentsOf: url)
-            guard let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return }
+            guard let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                let alert = NSAlert()
+                alert.messageText = String(localized: "That file is not a rustyfiles settings file.")
+                alert.runModal()
+                return
+            }
             for (k, v) in dict where !k.hasPrefix("NS") { UserDefaults.standard.set(v, forKey: k) }
             AppSettings.apply()
             Metrics.fontsChanged()

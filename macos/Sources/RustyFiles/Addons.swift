@@ -111,29 +111,35 @@ enum Addons {
         let dir = root.appendingPathComponent(info.id, isDirectory: true)
         let target = dir.appendingPathComponent(info.version, isDirectory: true)
         let fm = FileManager.default
-        try? fm.removeItem(at: target)
-        try fm.createDirectory(at: target, withIntermediateDirectories: true)
-        let zip = target.appendingPathComponent("download.zip")
+        // unpack beside the old version and swap at the end: a folder that cannot be
+        // cleared must not leave the new files mixed into the old ones
+        let staging = dir.appendingPathComponent(".\(info.version).installing", isDirectory: true)
+        try? fm.removeItem(at: staging)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+        let zip = staging.appendingPathComponent("download.zip")
         try data.write(to: zip)
         let unzip = Process()
         unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        unzip.arguments = ["-x", "-k", zip.path, target.path]
+        unzip.arguments = ["-x", "-k", zip.path, staging.path]
         try unzip.run()
         unzip.waitUntilExit()
         try? fm.removeItem(at: zip)
         guard unzip.terminationStatus == 0 else { throw FileOps.Failure(message: String(localized: "\(info.name) could not be unpacked.")) }
         // the program: the add-on's own name, wherever the zip put it
-        let walker = fm.enumerator(at: target, includingPropertiesForKeys: nil)
+        let walker = fm.enumerator(at: staging, includingPropertiesForKeys: nil)
         var program: String?
         while let u = walker?.nextObject() as? URL {
             if u.lastPathComponent == info.id, fm.isExecutableFile(atPath: u.path) {
                 // by path components of the resolved paths: the walker may give /private/var/… for /var/…
-                let base = target.resolvingSymlinksInPath().pathComponents
+                let base = staging.resolvingSymlinksInPath().pathComponents
                 program = u.resolvingSymlinksInPath().pathComponents.dropFirst(base.count).joined(separator: "/")
                 break
             }
         }
         guard let program else { throw FileOps.Failure(message: String(localized: "\(info.name)'s program is missing from its download.")) }
+        if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+        try fm.moveItem(at: staging, to: target)
         let record = try JSONEncoder().encode(Installed(version: info.version, program: program))
         try record.write(to: dir.appendingPathComponent("installed.json"), options: .atomic)
         // HyperDownload: its host settings and the browsers' manifests point at the new program
