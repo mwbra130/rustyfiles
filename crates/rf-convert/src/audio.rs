@@ -288,13 +288,19 @@ impl AudioReader {
         ensure!(channels == self.channels || self.channels <= 2, "the sound changes its channels in the middle");
         ensure!((1..=RATE_MAX).contains(&rate), "the file's sample rate of {rate} Hz is not one of sound");
         let mut mixed = Vec::new();
-        mix_channels(&block, channels as usize, self.channels as usize, &mut mixed);
+        // (the same channels need no mixing copy: the block goes on as it stands)
+        let block: &[f32] = if channels == self.channels {
+            &block
+        } else {
+            mix_channels(&block, channels as usize, self.channels as usize, &mut mixed);
+            &mixed
+        };
         let mut out = std::mem::take(&mut self.tail);
         if rate == self.sample_rate {
-            out.extend_from_slice(&mixed);
+            out.extend_from_slice(block);
         } else {
             let (to, channels) = (self.sample_rate, self.channels as usize);
-            self.resampler.get_or_insert_with(|| Resampler::new(rate, to, channels)).push(&mixed, &mut out);
+            self.resampler.get_or_insert_with(|| Resampler::new(rate, to, channels)).push(block, &mut out);
         }
         Ok(Some(out))
     }
@@ -443,9 +449,11 @@ pub struct Resampler {
     /// Input samples a step of one output sample covers.
     step: f64,
     half: usize,
-    phases: Vec<Vec<f32>>,
+    phases: std::sync::Arc<Vec<Vec<f32>>>,
     /// The input kept: `half` silent frames, then what arrived and has not been used up (interleaved).
     buf: Vec<f32>,
+    /// Frames at the front of `buf` that no later output reaches, left in place instead of shifting the rest.
+    start: usize,
     /// Where the next output sample is, in frames of `buf`.
     pos: f64,
     /// Frames of input given in all, and of output made.
@@ -463,7 +471,12 @@ impl Resampler {
         let cutoff = (1.0 / step).min(1.0);
         // the kernel is as wide as its zero crossings, which are further apart (in input samples) when the cutoff is lower
         let half = (ZERO_CROSSINGS / cutoff).ceil() as usize;
-        let phases = (0..=PHASES)
+        // (the taps for a pair of rates are the same for every file: built once, shared after)
+        static PHASES_CACHE: std::sync::Mutex<Option<std::collections::HashMap<(u32, u32), std::sync::Arc<Vec<Vec<f32>>>>>> = std::sync::Mutex::new(None);
+        if let Some(phases) = PHASES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|cache| cache.get(&(src_rate, dst_rate)).cloned()) {
+            return Self { channels, step, half, phases, buf: vec![0.0; half * channels], start: 0, pos: half as f64, input_frames: 0 };
+        }
+        let phases: Vec<Vec<f32>> = (0..=PHASES)
             .map(|p| {
                 let frac = p as f64 / PHASES as f64;
                 let mut taps: Vec<f64> = (0..2 * half)
@@ -489,8 +502,10 @@ impl Resampler {
                 taps.into_iter().map(|t| t as f32).collect()
             })
             .collect();
+        let phases = std::sync::Arc::new(phases);
+        PHASES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert((src_rate, dst_rate), phases.clone());
         // (the kernel reaches `half` frames before the first sample: silence there)
-        Self { channels, step, half, phases, buf: vec![0.0; half * channels], pos: half as f64, input_frames: 0 }
+        Self { channels, step, half, phases, buf: vec![0.0; half * channels], start: 0, pos: half as f64, input_frames: 0 }
     }
 
     /// Feeds `input` (interleaved) and appends the output samples that are ready to `out`.
@@ -508,7 +523,7 @@ impl Resampler {
     }
 
     fn run(&mut self, out: &mut Vec<f32>, last: bool) {
-        let frames = self.buf.len() / self.channels;
+        let frames = self.buf.len() / self.channels - self.start;
         let ch = self.channels;
         loop {
             let idx = self.pos.floor() as usize;
@@ -522,7 +537,7 @@ impl Resampler {
             }
             let phase = (((self.pos - idx as f64) * PHASES as f64).round() as usize).min(PHASES);
             let taps = &self.phases[phase];
-            let base = (idx + 1 - self.half) * ch;
+            let base = (self.start + idx + 1 - self.half) * ch;
             for c in 0..ch {
                 let mut acc = 0.0f32;
                 for (k, w) in taps.iter().enumerate() {
@@ -532,11 +547,16 @@ impl Resampler {
             }
             self.pos += self.step;
         }
-        // forget the frames no later output reaches
+        // forget the frames no later output reaches: the start moves past them, and the buffer is
+        // only shifted once a good run of them has built up
         let keep_from = (self.pos.floor() as usize + 1).saturating_sub(self.half);
         if keep_from > 0 && !last {
-            self.buf.drain(..keep_from * ch);
+            self.start += keep_from;
             self.pos -= keep_from as f64;
+            if self.start >= 8192 {
+                self.buf.drain(..self.start * ch);
+                self.start = 0;
+            }
         }
     }
 }
@@ -567,14 +587,19 @@ pub fn transcode(
         if cancel() {
             return Ok(false);
         }
-        mix_channels(block, src_ch, dst_ch, &mut mixed);
+        let block: &[f32] = if src_ch == dst_ch {
+            block
+        } else {
+            mix_channels(block, src_ch, dst_ch, &mut mixed);
+            &mixed
+        };
         match &mut resampler {
             Some(r) => {
                 resampled.clear();
-                r.push(&mixed, &mut resampled);
+                r.push(block, &mut resampled);
                 sink.write(&resampled)?;
             }
-            None => sink.write(&mixed)?,
+            None => sink.write(block)?,
         }
         progress(reader.fraction());
     }
@@ -618,6 +643,7 @@ pub struct WavSink<W: Write + Seek> {
     w: W,
     bits: u8,
     data_bytes: u64,
+    bytes: Vec<u8>,
 }
 
 impl<W: Write + Seek> WavSink<W> {
@@ -635,21 +661,22 @@ impl<W: Write + Seek> WavSink<W> {
         h.extend_from_slice(&(bits as u16).to_le_bytes());
         h.extend_from_slice(b"data\0\0\0\0");
         w.write_all(&h)?;
-        Ok(Self { w, bits, data_bytes: 0 })
+        Ok(Self { w, bits, data_bytes: 0, bytes: Vec::new() })
     }
 }
 
 impl<W: Write + Seek> PcmSink for WavSink<W> {
     fn write(&mut self, interleaved: &[f32]) -> anyhow::Result<()> {
-        let mut bytes = Vec::with_capacity(interleaved.len() * (self.bits as usize / 8));
+        self.bytes.clear();
+        self.bytes.reserve(interleaved.len() * (self.bits as usize / 8));
         for &x in interleaved {
             let v = quantize(x, self.bits);
-            bytes.extend_from_slice(&v.to_le_bytes()[..self.bits as usize / 8]);
+            self.bytes.extend_from_slice(&v.to_le_bytes()[..self.bits as usize / 8]);
         }
-        self.data_bytes += bytes.len() as u64;
+        self.data_bytes += self.bytes.len() as u64;
         // (the sizes are 32 bits: a WAV of more than 4 GB is not one)
         ensure!(self.data_bytes < u32::MAX as u64 - 64, "the result is too long for a WAV file (4 GB)");
-        self.w.write_all(&bytes)?;
+        self.w.write_all(&self.bytes)?;
         Ok(())
     }
 
@@ -675,12 +702,14 @@ const FLAC_BLOCK: usize = 4096;
 /// A FLAC file: frames written as they are made (the file is never held whole), the stream info at the front filled in at the end.
 pub struct FlacSink<W: Write + Seek> {
     w: W,
-    config: flacenc::config::Encoder,
+    config: flacenc::error::Verified<flacenc::config::Encoder>,
     info: flacenc::component::StreamInfo,
     ctx: flacenc::source::Context,
     channels: usize,
     bits: u8,
     pending: Vec<i32>,
+    /// Samples at the front of `pending` already written, left in place instead of shifting the rest.
+    pending_start: usize,
     frame_no: usize,
     total: u64,
     block: u16,
@@ -704,12 +733,13 @@ impl<W: Write + Seek> FlacSink<W> {
         w.write_all(&[0u8; 34])?;
         Ok(Self {
             w,
-            config: flacenc::config::Encoder::default(),
+            config: flacenc::config::Encoder::default().into_verified().map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?,
             info,
             ctx: flacenc::source::Context::new(bits as usize, channels as usize),
             channels: channels as usize,
             bits,
             pending: Vec::new(),
+            pending_start: 0,
             frame_no: 0,
             total: 0,
             block: FLAC_BLOCK as u16,
@@ -719,21 +749,24 @@ impl<W: Write + Seek> FlacSink<W> {
 
     fn encode(&mut self, frames: usize) -> anyhow::Result<()> {
         use flacenc::component::BitRepr;
-        use flacenc::error::Verify;
         use flacenc::source::{Fill, FrameBuf};
-        let samples: Vec<i32> = self.pending.drain(..frames * self.channels).collect();
+        let samples = &self.pending[self.pending_start..self.pending_start + frames * self.channels];
         // `FrameBuf::with_size` checks capacity against `MIN_BLOCK_SIZE` (16), while `fill_interleaved`
         // records `filled_size = frames` so a `< 16`-frame tail block encodes exact samples without padding.
         let cap = frames.max(flacenc::constant::MIN_BLOCK_SIZE);
         let mut fb =
             FrameBuf::with_size(self.channels, cap).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
-        fb.fill_interleaved(&samples).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
-        self.ctx.fill_interleaved(&samples).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
-        let config = self.config.clone().into_verified().map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
-        let frame = flacenc::encode_fixed_size_frame(&config, &fb, self.frame_no, &self.info).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
+        fb.fill_interleaved(samples).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
+        self.ctx.fill_interleaved(samples).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
+        let frame = flacenc::encode_fixed_size_frame(&self.config, &fb, self.frame_no, &self.info).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
         let mut sink = flacenc::bitsink::ByteSink::new();
         frame.write(&mut sink).map_err(|e| anyhow::anyhow!("FLAC: {e:?}"))?;
         self.w.write_all(sink.as_slice())?;
+        self.pending_start += frames * self.channels;
+        if self.pending_start >= FLAC_BLOCK * self.channels * 4 {
+            self.pending.drain(..self.pending_start);
+            self.pending_start = 0;
+        }
         self.frame_no += 1;
         self.total += frames as u64;
         Ok(())
@@ -743,14 +776,14 @@ impl<W: Write + Seek> FlacSink<W> {
 impl<W: Write + Seek> PcmSink for FlacSink<W> {
     fn write(&mut self, interleaved: &[f32]) -> anyhow::Result<()> {
         self.pending.extend(interleaved.iter().map(|&x| quantize(x, self.bits)));
-        while self.pending.len() >= FLAC_BLOCK * self.channels {
+        while self.pending.len() - self.pending_start >= FLAC_BLOCK * self.channels {
             self.encode(FLAC_BLOCK)?;
         }
         Ok(())
     }
 
     fn finish(mut self: Box<Self>) -> anyhow::Result<()> {
-        let rest = self.pending.len() / self.channels;
+        let rest = (self.pending.len() - self.pending_start) / self.channels;
         if rest > 0 {
             self.encode(rest)?;
         }
@@ -794,8 +827,8 @@ impl<W: Write + Seek> PcmSink for Mp3Sink<W> {
             // (a WAV of floats can hold more than full scale, and what is no number: cut as the integer formats cut them)
             samples.extend(interleaved.iter().skip(c).step_by(channels).map(|x| if x.is_nan() { 0.0 } else { x.clamp(-1.0, 1.0) }));
         }
-        let refs: Vec<&[f32]> = self.planar.iter().map(Vec::as_slice).collect();
-        self.w.write_all(&self.encoder.encode(&refs))?;
+        let refs: [&[f32]; 2] = [self.planar.first().map_or(&[], Vec::as_slice), self.planar.get(1).map_or(&[], Vec::as_slice)];
+        self.w.write_all(&self.encoder.encode(&refs[..channels]))?;
         Ok(())
     }
 
