@@ -265,6 +265,9 @@ pub fn open_all(external: bool, callback: impl Fn(&[BrightnessSnapshot]) + Send 
         if !snaps.iter().any(|s| s.available) {
             return;
         }
+        // a slider drag sends the same value again and again: a display is written only
+        // when the value it was last sent changes, so a monitor is not asked for nothing
+        let mut last_written: Vec<Option<u32>> = vec![None; snaps.len()];
         while let Ok(msg) = rx.recv() {
             if matches!(msg, Msg::Quit) {
                 break;
@@ -272,6 +275,12 @@ pub fn open_all(external: bool, callback: impl Fn(&[BrightnessSnapshot]) + Send 
             let asked: Vec<Option<u32>> = q.lock().map(|mut q| q.iter_mut().map(Option::take).collect()).unwrap_or_default();
             for (i, v) in asked.into_iter().enumerate() {
                 let Some(v) = v else { continue };
+                if last_written.get(i) == Some(&Some(v)) {
+                    continue;
+                }
+                if let Some(slot) = last_written.get_mut(i) {
+                    *slot = Some(v);
+                }
                 if i < first_ddc {
                     if let Some((panel, snap)) = &lcd {
                         panel.write(v.clamp(snap.min, snap.max));
