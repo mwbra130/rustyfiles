@@ -6192,7 +6192,7 @@ pub mod recycle {
 
 pub mod rotate {
     // Turning pictures 90 degrees is rotate_image.rs's.
-    pub use crate::rotate_image::{can_rotate, next_orientation, rotate};
+    pub use crate::rotate_image::{can_rotate, can_rotate_name, next_orientation, rotate};
 
     /// Whether to ask again a little later: only Windows keeps a picture that another program reads from being replaced.
     pub fn is_busy(_: &anyhow::Error) -> bool {

@@ -30,7 +30,15 @@ fn is_jpeg(path: &Path) -> bool {
 
 /// Formats that can be turned.
 pub fn can_rotate(path: &Path) -> bool {
-    is_jpeg(path) || matches!(ext_of(path).as_str(), "png" | "bmp" | "gif")
+    path.file_name().is_some_and(can_rotate_name)
+}
+
+/// [`can_rotate`] told by the file name alone, without building the path or
+/// lowercasing the extension: the command bar asks it on every frame.
+pub fn can_rotate_name(name: &std::ffi::OsStr) -> bool {
+    Path::new(name).extension().is_some_and(|e| {
+        ["jpg", "jpeg", "jfif", "jpe", "png", "bmp", "gif"].iter().any(|known| e.eq_ignore_ascii_case(known))
+    })
 }
 
 /// The next EXIF orientation after a 90° turn (mirrored variants included).
