@@ -2031,6 +2031,9 @@ pub mod remote {
     }
 
     pub fn delete(url: &str, is_dir: bool) -> std::io::Result<()> { if is_sftp(url) { sftp::delete(url, is_dir) } else { Err(unsupported()) } }
+    pub fn delete_seen(url: &str, is_dir: bool, seen: &sftp::Seen) -> std::io::Result<Vec<String>> {
+        if is_sftp(url) { sftp::delete_seen(url, is_dir, seen) } else { Err(unsupported()) }
+    }
     pub fn rename(url: &str, new_name: &str) -> std::io::Result<()> { if is_sftp(url) { sftp::rename(url, new_name) } else { Err(unsupported()) } }
     pub fn make_dir(dir_url: &str, name: &str) -> std::io::Result<()> { if is_sftp(dir_url) { sftp::make_dir(dir_url, name) } else { Err(unsupported()) } }
     pub fn new_file(dir_url: &str, name: &str) -> std::io::Result<()> { if is_sftp(dir_url) { sftp::new_file(dir_url, name) } else { Err(unsupported()) } }

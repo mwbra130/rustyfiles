@@ -470,11 +470,12 @@ fn flip_in(s: &mut Settings, stale: bool, on: bool, set: fn(&mut Settings, bool)
 /// written once the changes have settled (the pane resize does the same), so a drag is not hundreds of writes.
 pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let old = cx.global::<Settings>().clone();
+    // Only the theme is compared below, so keep that one small value instead of cloning all settings on every step of a drag.
+    let old_theme = cx.global::<Settings>().theme;
     cx.update_global::<Settings, _>(|s, _| f(s));
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cx.global::<Settings>().apply_side_effects();
-    let look_changed = old.theme != cx.global::<Settings>().theme;
+    let look_changed = old_theme != cx.global::<Settings>().theme;
     if look_changed {
         apply_window_theme(cx);
         crate::icon_theme::clear_caches();
@@ -1131,7 +1132,7 @@ show_hidden = true").unwrap();
         assert!(prefs.show_hidden, "Show hidden items should be visible by default");
         // issue 5203: a settings file from before these switches shows the rows as it did
         let old: MenuPrefs = toml::from_str("refresh = false").unwrap();
-        assert!(!old.refresh && old.layout && old.sort && old.group_by && old.disk_usage && old.rustytree && old.copy_name);
+        assert!(!old.refresh && old.share && old.layout && old.sort && old.group_by && old.disk_usage && old.rustytree && old.copy_name);
         assert!(!prefs.open_in_background_tab, "Open in new tab in background is off by default: \"Open in new tab\" stays a side button");
     }
 
@@ -1141,6 +1142,13 @@ show_hidden = true").unwrap();
         // a settings file written before the switch existed reads as off
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert!(!old.double_click_closes_tab);
+    }
+
+    #[test]
+    fn a_middle_click_on_the_tab_bar_does_not_open_a_tab_until_asked() {
+        assert!(!Settings::default().middle_click_opens_tab, "off by default as a new setting");
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.middle_click_opens_tab);
     }
 
     #[test]

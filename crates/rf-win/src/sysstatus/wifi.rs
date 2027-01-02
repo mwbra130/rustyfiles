@@ -35,7 +35,8 @@ use windows::Win32::NetworkManagement::WiFi::{
     DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_SSID, WLAN_PROFILE_USER, WlanDeleteProfile, WlanSetProfile, L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS,
     WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_MSM, WLAN_NOTIFICATION_SOURCE_NONE, WlanCloseHandle, WlanConnect, WlanDisconnect,
     WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanRegisterNotification, WlanScan, dot11_BSS_type_infrastructure, wlan_connection_mode_discovery_unsecure,
-    wlan_connection_mode_profile, wlan_interface_state_connected, WLAN_BSS_ENTRY, WLAN_BSS_LIST, WLAN_CONNECTION_ATTRIBUTES, WlanGetNetworkBssList, WlanQueryInterface,
+    wlan_connection_mode_profile, wlan_interface_state_connected, WLAN_BSS_ENTRY, WLAN_BSS_LIST, WLAN_CONNECTION_ATTRIBUTES, WlanGetNetworkBssList, WlanQueryInterface, WlanSetInterface,
+    WLAN_PHY_RADIO_STATE, WLAN_RADIO_STATE, dot11_radio_state_off, dot11_radio_state_on, wlan_intf_opcode_radio_state,
     wlan_intf_opcode_current_connection, WLAN_INTERFACE_CAPABILITY, WlanGetInterfaceCapability, WLAN_INTF_OPCODE, DOT11_PHY_TYPE,
 };
 use windows::core::{GUID, PCWSTR};
@@ -340,6 +341,38 @@ impl Wlan {
         found
     }
 
+    /// Every Wi-Fi interface of the machine.
+    fn interfaces(&self) -> Vec<GUID> {
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if unsafe { WlanEnumInterfaces(self.0, None, &mut list) } != 0 || list.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: as in `interface`
+        let all = unsafe {
+            let items: &[WLAN_INTERFACE_INFO] = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), (*list).dwNumberOfItems as usize);
+            items.iter().map(|i| i.InterfaceGuid).collect()
+        };
+        unsafe { WlanFreeMemory(list as *const c_void) };
+        all
+    }
+
+    /// The radio parts (one per standard the card knows) of an interface whose software switch is not `on`.
+    fn radio_parts_to_switch(&self, interface: &GUID, on: bool) -> Result<Vec<u32>, u32> {
+        let (mut size, mut data): (u32, *mut c_void) = (0, std::ptr::null_mut());
+        let code = unsafe { WlanQueryInterface(self.0, interface, wlan_intf_opcode_radio_state, None, &mut size, &mut data, None) };
+        if code != 0 || data.is_null() {
+            return Err(code);
+        }
+        // SAFETY: for this opcode Windows hands back one WLAN_RADIO_STATE, ours until it is freed below; at most its 64 entries are read
+        let parts = unsafe {
+            let s = &*(data as *const WLAN_RADIO_STATE);
+            let wanted = if on { dot11_radio_state_on } else { dot11_radio_state_off };
+            s.PhyRadioState[..(s.dwNumberOfPhys as usize).min(s.PhyRadioState.len())].iter().filter(|p| p.dot11SoftwareRadioState != wanted).map(|p| p.dwPhyIndex).collect()
+        };
+        unsafe { WlanFreeMemory(data as *const c_void) };
+        Ok(parts)
+    }
+
     fn scan(&self, interface: &GUID) {
         unsafe {
             WlanScan(self.0, interface, None, None, None);
@@ -633,6 +666,38 @@ fn connect_with_password_blocking(ssid: &str, password: &str, auto: bool) -> Res
 pub fn connect_with_password(ssid: &str, password: &str, auto: bool) {
     let (ssid, password) = (ssid.to_string(), password.to_string());
     on_a_thread("connect with a password", move || connect_with_password_blocking(&ssid, &password, auto));
+}
+
+/// The Wi-Fi service's own software switch of the radio, for a PC on which `Radio` says yes and does nothing (`radio::set_blocking`):
+/// every radio part of every interface is switched. Gives how many were; an error when none could be. Blocks a moment.
+pub(super) fn switch_radio(on: bool) -> Result<usize, String> {
+    let wlan = Wlan::open().ok_or("it did not answer")?;
+    let interfaces = wlan.interfaces();
+    if interfaces.is_empty() {
+        return Err("no Wi-Fi interface".into());
+    }
+    let (mut switched, mut refused) = (0, None);
+    for guid in &interfaces {
+        let parts = match wlan.radio_parts_to_switch(guid, on) {
+            Ok(parts) => parts,
+            Err(code) => {
+                refused = Some(code);
+                continue;
+            }
+        };
+        for part in parts {
+            // (the hardware state is only read, never set, by this call)
+            let want = WLAN_PHY_RADIO_STATE { dwPhyIndex: part, dot11SoftwareRadioState: if on { dot11_radio_state_on } else { dot11_radio_state_off }, ..Default::default() };
+            match unsafe { WlanSetInterface(wlan.0, guid, wlan_intf_opcode_radio_state, size_of::<WLAN_PHY_RADIO_STATE>() as u32, &want as *const _ as *const c_void, None) } {
+                0 => switched += 1,
+                code => refused = Some(code),
+            }
+        }
+    }
+    match refused {
+        Some(code) if switched == 0 => Err(format!("refused ({code})")),
+        _ => Ok(switched),
+    }
 }
 
 fn on_a_thread(what: &'static str, work: impl FnOnce() -> Result<(), String> + Send + 'static) {

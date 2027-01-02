@@ -126,8 +126,11 @@ fn myers(a: &[u32], b: &[u32], max_edits: usize, cancelled: &dyn Fn() -> bool) -
     }
     let max = (n + m) as usize;
     let limit = max.min(max_edits);
-    let off = max as isize + 1;
-    let mut v = vec![0i32; 2 * max + 3];
+    // The search stops at the edit limit, so its diagonals never leave -limit..=limit:
+    // sizing this by both files zeroed megabytes for a differing middle of a million
+    // lines a side, to touch a few thousand diagonals.
+    let off = limit as isize + 1;
+    let mut v = vec![0i32; 2 * limit + 3];
     // before step d, the diagonals d may read (-d-1 ..= d+1)
     let mut trace: Vec<Vec<i32>> = Vec::new();
     for d in 0..=limit as isize {
@@ -522,6 +525,19 @@ mod tests {
         assert_eq!((d.removed, d.added), (50, 40));
         // under the cap the same texts are aligned exactly
         assert!(!diff_lines_capped(&a, &b, 1000, &never).unwrap().coarse);
+    }
+
+    #[test]
+    fn a_large_middle_with_few_edits_is_aligned_exactly() {
+        // the differing middle is far larger than the edit limit, the edits are not
+        let a: Vec<String> = (0..100_000).map(|i| format!("line {i}")).collect();
+        let mut b = a.clone();
+        b[50_000] = "changed".into();
+        b.insert(75_000, "added".into());
+        let d = diff_lines(&a, &b, &never).unwrap();
+        assert!(!d.coarse);
+        assert_eq!((d.removed, d.added), (1, 2));
+        assert_eq!(d.hunks.len(), 2);
     }
 
     #[test]

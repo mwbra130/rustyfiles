@@ -323,7 +323,11 @@ impl Store {
 
     fn corrupt(path: &Path, reason: String) -> (Store, LoadOutcome) {
         let before = aside_names(path);
-        crate::backup_corrupt(path);
+        if !crate::backup_corrupt(path) {
+            // (the only copy of the user's layout is the broken file itself: nothing may be written over it)
+            let s = Store { blocked: Some(Blocked::Unreadable(reason.clone())), ..Store::default() };
+            return (s, LoadOutcome::Unreadable { reason });
+        }
         let aside = aside_names(path).into_iter().find(|p| !before.contains(p));
         (Store::default(), LoadOutcome::Recovered { aside, reason })
     }

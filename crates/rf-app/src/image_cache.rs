@@ -382,6 +382,18 @@ pub fn refresh_folder_icons() {
 
 /// Folders given an icon in our Properties since the start.
 static ICON_GIVEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+/// How many such folders are remembered before the set starts over: it grew for the whole
+/// session, one path per folder whose icon was changed. Forgetting the oldest only means the
+/// tree draws the plain folder until that branch is read again, as it did before issue 349.
+const ICON_GIVEN_LIMIT: usize = 4096;
+
+fn remember_icon_given(set: &Mutex<HashSet<PathBuf>>, folder: &Path) {
+    let mut set = set.lock().unwrap();
+    if set.len() >= ICON_GIVEN_LIMIT && !set.contains(folder) {
+        set.clear();
+    }
+    set.insert(folder.to_path_buf());
+}
 
 /// A folder's icon was set (or taken away) in our Properties: its picture is asked for again everywhere.
 ///
@@ -390,7 +402,7 @@ static ICON_GIVEN: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 /// listing until the branch is read again. A folder that gets its FIRST icon was listed without the mark, so the tree went on
 /// drawing the plain folder; one that already had an icon changed at once. [`folder_icon_given`] is what the tree asks as well.
 pub fn folder_icon_changed(folder: &Path) {
-    ICON_GIVEN.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap().insert(folder.to_path_buf());
+    remember_icon_given(ICON_GIVEN.get_or_init(|| Mutex::new(HashSet::new())), folder);
     refresh_folder_icons();
 }
 
@@ -1848,6 +1860,20 @@ mod tests {
     }
     use std::collections::HashMap;
     use std::path::Path;
+
+    #[test]
+    fn the_folders_given_an_icon_are_remembered_up_to_a_cap() {
+        use std::path::PathBuf;
+        let set = std::sync::Mutex::new(std::collections::HashSet::new());
+        for i in 0..super::ICON_GIVEN_LIMIT {
+            super::remember_icon_given(&set, &PathBuf::from(format!("C:\\folder{i}")));
+        }
+        assert_eq!(set.lock().unwrap().len(), super::ICON_GIVEN_LIMIT);
+        super::remember_icon_given(&set, &PathBuf::from(r"C:\one-more"));
+        let set = set.lock().unwrap();
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(&PathBuf::from(r"C:\one-more")));
+    }
 
     #[test]
     fn a_fitted_system_icon_keeps_its_own_size_and_state() {

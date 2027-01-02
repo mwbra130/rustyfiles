@@ -111,8 +111,39 @@ fn picture_of<R: Read + Seek>(s: &mut Src<R>, mut pos: u64, end: u64) -> Option<
 
 fn in_mp4<R: Read + Seek>(r: &mut R) -> Option<Vec<u8>> {
     let end = r.seek(SeekFrom::End(0)).ok()?;
-    let mut pos = 0u64;
+    let (moov, moov_end) = find_box(r, 0, end, b"moov")?;
+    if moov_end - moov > mp4::MOOV_MAX {
+        return None;
+    }
+    let (udta, udta_end) = find_box(r, moov, moov_end, b"udta")?;
+    let (meta, meta_end) = find_box(r, udta, udta_end, b"meta")?;
+    // (version and flags stand before the boxes; QuickTime leaves them out)
+    let mut kind = [0u8; 4];
+    r.seek(SeekFrom::Start(meta + 4)).ok()?;
+    r.read_exact(&mut kind).ok()?;
+    let meta = if &kind == b"hdlr" { meta } else { meta + 4 };
+    let (ilst, ilst_end) = find_box(r, meta, meta_end, b"ilst")?;
+    let (covr, covr_end) = find_box(r, ilst, ilst_end, b"covr")?;
+    let (data, data_end) = find_box(r, covr, covr_end, b"data")?;
+    let at = data.checked_add(8)?;
+    let len = data_end.checked_sub(at)?;
+    if len == 0 || len > COVER_MAX {
+        return None;
+    }
+    let mut b = vec![0u8; len as usize];
+    r.seek(SeekFrom::Start(at)).ok()?;
+    r.read_exact(&mut b).ok()?;
+    Some(b)
+}
+
+/// The payload range of the first box of this kind between `start` and `end`, found by seeking
+/// over box headers only.
+fn find_box<R: Read + Seek>(r: &mut R, start: u64, end: u64, kind: &[u8; 4]) -> Option<(u64, u64)> {
+    let mut pos = start;
     for _ in 0..ELEMENTS_MAX {
+        if pos >= end {
+            return None;
+        }
         let mut h = [0u8; 16];
         r.seek(SeekFrom::Start(pos)).ok()?;
         r.read_exact(&mut h[..8]).ok()?;
@@ -125,36 +156,12 @@ fn in_mp4<R: Read + Seek>(r: &mut R) -> Option<Vec<u8>> {
             n => (n as u64, 8),
         };
         let next = pos.checked_add(size).filter(|e| size >= header && *e <= end)?;
-        if &h[4..8] == b"moov" {
-            let len = size - header;
-            if len > mp4::MOOV_MAX {
-                return None;
-            }
-            let mut b = vec![0u8; len as usize];
-            r.read_exact(&mut b).ok()?;
-            return tagged(&b);
+        if &h[4..8] == kind {
+            return Some((pos + header, next));
         }
         pos = next;
     }
     None
-}
-
-/// `udta/meta/ilst/covr/data` of a movie header.
-fn tagged(moov: &[u8]) -> Option<Vec<u8>> {
-    let inside = |b: &'_ [u8], kind: &[u8; 4]| -> Option<std::ops::Range<usize>> {
-        let boxes = mp4::children(b).ok()?;
-        let found = mp4::child(&boxes, kind)?;
-        let from = found.as_ptr() as usize - b.as_ptr() as usize;
-        Some(from..from + found.len())
-    };
-    let udta = &moov[inside(moov, b"udta")?];
-    let meta = &udta[inside(udta, b"meta")?];
-    // (version and flags stand before the boxes; QuickTime leaves them out)
-    let meta = if meta.get(4..8) == Some(b"hdlr") { meta } else { meta.get(4..)? };
-    let ilst = &meta[inside(meta, b"ilst")?];
-    let covr = &ilst[inside(ilst, b"covr")?];
-    let data = covr[inside(covr, b"data")?].get(8..)?;
-    (!data.is_empty() && data.len() as u64 <= COVER_MAX).then(|| data.to_vec())
 }
 
 #[cfg(test)]

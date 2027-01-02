@@ -1,6 +1,7 @@
 //! The desktop's recent items on Linux: `recently-used.xbel` in the data folder, which GTK's and KDE's programs (and
 //! the file chooser) write when a file is opened. Read for Home's "Recent", the way Windows' Recent folder is.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The folder that holds `recently-used.xbel` (`$XDG_DATA_HOME`, else `~/.local/share`): watched for changes.
@@ -18,16 +19,19 @@ pub fn items(limit: usize) -> Vec<(PathBuf, i64)> {
     let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
     let mut out = parse(&text);
     out.sort_by(|a, b| b.1.cmp(&a.1));
-    let mut seen: Vec<PathBuf> = Vec::new();
-    out.retain(|(p, _)| {
-        let new = !seen.contains(p);
-        if new {
-            seen.push(p.clone());
+    // Newest first, so the first sight of a path is its newest use. Stop at
+    // the limit instead of deduping the whole file and throwing the rest away.
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut kept = Vec::with_capacity(limit.min(out.len()));
+    for item in out {
+        if kept.len() >= limit {
+            break;
         }
-        new
-    });
-    out.truncate(limit);
-    out
+        if seen.insert(item.0.clone()) {
+            kept.push(item);
+        }
+    }
+    kept
 }
 
 /// Every `<bookmark>` of an xbel file that names a local file: its path and the latest of its `modified` and `visited`

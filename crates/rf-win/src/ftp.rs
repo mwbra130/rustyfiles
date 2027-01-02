@@ -23,6 +23,7 @@ use windows::Win32::Globalization::{CP_ACP, CP_UTF8, GetACP, WC_NO_BEST_FIT_CHAR
 use windows::Win32::Storage::FileSystem::{WIN32_FIND_DATAA, WIN32_FIND_DATAW};
 use windows::core::{BOOL, PCSTR, PCWSTR, PSTR};
 
+use crate::sftp::{FOLDER, Seen};
 use crate::wide::wide;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,10 +374,25 @@ fn failed(what: &str, e: windows::core::Error) -> std::io::Error {
 pub fn delete(url: &str, is_dir: bool) -> std::io::Result<()> {
     let u = parsed(url)?;
     let (_s, conn) = connect(&u)?;
-    delete_on(&conn, &u.path, is_dir, 0)
+    delete_on(&conn, &u.path, is_dir, 0, None, &mut Vec::new())
 }
 
-fn delete_on(conn: &Conn, path: &str, is_dir: bool, depth: u32) -> std::io::Result<()> {
+/// [`delete`] for an item a cut has moved away, as [`crate::sftp::delete_seen`]. A file that was cut by itself has no listing to be
+/// compared with (FTP has no question about one item) and goes as it is.
+pub(crate) fn delete_seen(url: &str, is_dir: bool, seen: &Seen) -> std::io::Result<Vec<String>> {
+    let u = parsed(url)?;
+    let (_s, conn) = connect(&u)?;
+    let mut stayed = Vec::new();
+    delete_on(&conn, &u.path, is_dir, 0, Some(seen), &mut stayed)?;
+    Ok(stayed)
+}
+
+/// What the listing says of an item, to know it again (see [`Seen`]).
+fn stamp(e: &Entry) -> (Option<u64>, Option<i64>) {
+    if e.is_dir() { FOLDER } else { (Some(e.size), Some(e.modified_ms)) }
+}
+
+fn delete_on(conn: &Conn, path: &str, is_dir: bool, depth: u32, seen: Option<&Seen>, stayed: &mut Vec<String>) -> std::io::Result<()> {
     let (w, n) = (wide(path), conn.utf8_name(path)?);
     if !is_dir {
         return match &n {
@@ -389,8 +405,17 @@ fn delete_on(conn: &Conn, path: &str, is_dir: bool, depth: u32) -> std::io::Resu
     if depth > 64 {
         return Err(std::io::Error::other(crate::tr::tr("FTP silme: klasörler çok derin")));
     }
+    let before = stayed.len();
     for e in list_on(conn, path)? {
-        delete_on(conn, &join(path, &e.name), e.is_dir(), depth + 1)?;
+        let inner = join(path, &e.name);
+        if seen.is_some_and(|s| s.get(&inner) != Some(&stamp(&e))) {
+            stayed.push(inner);
+            continue;
+        }
+        delete_on(conn, &inner, e.is_dir(), depth + 1, seen, stayed)?;
+    }
+    if stayed.len() > before {
+        return Ok(());
     }
     match &n {
         Some(n) => unsafe { FtpRemoveDirectoryA(conn.h.0, PCSTR(n.as_ptr())) },
@@ -489,12 +514,12 @@ pub(crate) fn download_checked(url: &str, is_dir: bool, dest_dir: &Path) -> std:
     let raw_name = u.path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("ftp");
     let local = download_target(dest_dir, raw_name)?;
     let (_s, conn) = connect(&u)?;
-    let mut left_out = Vec::new();
-    fetch(&conn, &u.path, is_dir, &local, 0, &mut left_out)?;
-    Ok(crate::sftp::Fetched { path: local, left_out })
+    let (mut left_out, mut seen) = (Vec::new(), Seen::new());
+    fetch(&conn, &u.path, is_dir, &local, 0, &mut left_out, &mut seen)?;
+    Ok(crate::sftp::Fetched { path: local, left_out, seen })
 }
 
-fn fetch(conn: &Conn, path: &str, is_dir: bool, local: &Path, depth: u32, left_out: &mut Vec<String>) -> std::io::Result<()> {
+fn fetch(conn: &Conn, path: &str, is_dir: bool, local: &Path, depth: u32, left_out: &mut Vec<String>, seen: &mut Seen) -> std::io::Result<()> {
     if !is_dir {
         return get_file(conn, path, local);
     }
@@ -505,7 +530,10 @@ fn fetch(conn: &Conn, path: &str, is_dir: bool, local: &Path, depth: u32, left_o
     for e in list_on(conn, path)? {
         let inner = join(path, &e.name);
         match download_target(local, &e.name) {
-            Ok(to) => fetch(conn, &inner, e.is_dir(), &to, depth + 1, left_out)?,
+            Ok(to) => {
+                seen.insert(inner.clone(), stamp(&e));
+                fetch(conn, &inner, e.is_dir(), &to, depth + 1, left_out, seen)?
+            }
             // Keep copying siblings, but a cut must not delete this folder on the server (#223).
             Err(err) if matches!(err.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::AlreadyExists) => {
                 log::warn!("ftp download: left out {:?} in {path}", e.name);

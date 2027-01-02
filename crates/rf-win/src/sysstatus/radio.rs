@@ -120,9 +120,40 @@ pub fn set_blocking(kind: Kind, on: bool) -> Result<(), String> {
         Err(e) => log::debug!("radio: the access question was not answered ({e}); switching without it"),
     }
     let radio = find(kind).ok_or_else(|| format!("the machine has no such radio ({})", listing()))?;
-    let answer = radio.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|op| op.join()).map_err(|e| e.to_string())?;
-    allowed(answer, "the switch")
+    let answer = radio.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|op| op.join());
+    if let Ok(answer) = &answer {
+        // (Windows' "no" is the user's or a policy's word and stays one: no other way is tried)
+        allowed(*answer, "the switch")?;
+    }
+    let wanted = if on { Power::On } else { Power::Off };
+    if answer.is_ok() && settled(FIRST_TRIES, SETTLE_WAIT, || power_of(&radio) == wanted) {
+        return Ok(());
+    }
+    // Windows can say yes and leave the radio as it was: the control centre's switch then flips and falls back (Wi-Fi that goes off
+    // but not on again, issue 5458). The Wi-Fi service has a switch of its own for the same radio, so it is asked next.
+    let first = answer.map_or_else(|e| e.to_string(), |_| "Windows said yes".to_string());
+    let second = match kind {
+        Kind::WiFi => super::wifi::switch_radio(on).map_or_else(|e| format!("the Wi-Fi service: {e}"), |n| format!("the Wi-Fi service switched {n} radio parts")),
+        Kind::Bluetooth => "no other way".to_string(),
+    };
+    if settled(SETTLE_TRIES, SETTLE_WAIT, || find(kind).is_some_and(|r| power_of(&r) == wanted)) {
+        log::info!("radio: {kind:?} followed only at the second try ({first}; {second})");
+        return Ok(());
+    }
+    Err(format!("{first}; {second}; but the radio is still {:?}; {}", power_of(&radio), listing()))
 }
+
+/// Asks `there` up to `tries` times, `wait` apart, whether the radio has its new state.
+fn settled(tries: u32, wait: Duration, mut there: impl FnMut() -> bool) -> bool {
+    asked_again(tries, wait, || there().then_some(())).is_some()
+}
+
+/// How long the first switch is given before the second way is tried: short enough that both fit in the time the control centre's
+/// button shows the pressed state (`cc_model::RADIO_PENDING_MS`).
+const FIRST_TRIES: u32 = 6;
+/// How long a switched radio is given to report its new state before the log says that it did not.
+const SETTLE_TRIES: u32 = 8;
+const SETTLE_WAIT: Duration = Duration::from_millis(250);
 
 /// The user pressed a radio's button: switches it on a thread of its own and returns at once.
 pub fn set(kind: Kind, on: bool) {
@@ -170,6 +201,21 @@ mod tests {
         assert_eq!(asked, LIST_TRIES);
     }
 
+    #[test]
+    fn a_radio_that_follows_late_is_waited_for_and_one_that_does_not_is_given_up() {
+        let mut looks = 0;
+        assert!(settled(FIRST_TRIES, Duration::ZERO, || {
+            looks += 1;
+            looks == 3
+        }));
+        let mut looks = 0;
+        assert!(!settled(FIRST_TRIES, Duration::ZERO, || {
+            looks += 1;
+            false
+        }));
+        assert_eq!(looks, FIRST_TRIES);
+    }
+
     /// On the PC it is run on: the Wi-Fi radio is switched to its other state and back. ONLY for a PC whose Wi-Fi is not what
     /// connects it (it goes off for a moment if it was on). Bluetooth is never tried this way: a keyboard and a mouse hang on it.
     #[test]
@@ -182,5 +228,21 @@ mod tests {
         set_blocking(Kind::WiFi, !other).expect("the switch back");
         assert_eq!(now, Some(if other { Power::On } else { Power::Off }));
         assert_eq!(read_once(Kind::WiFi), Some(was));
+    }
+
+    /// The second way alone: the Wi-Fi service's own switch, and Windows' `Radio` says the same state after it.
+    #[test]
+    #[ignore = "switches the Wi-Fi radio of the PC it runs on, and back; run by hand"]
+    fn the_wifi_service_switches_the_same_radio() {
+        let Some(was) = read_once(Kind::WiFi) else { return };
+        let Some(other) = toggled(was) else { return };
+        let there = |p: Power| settled(20, SETTLE_WAIT, || read_once(Kind::WiFi) == Some(p));
+        let out = super::super::wifi::switch_radio(other);
+        let followed = there(if other { Power::On } else { Power::Off });
+        let back = super::super::wifi::switch_radio(!other);
+        let restored = there(was);
+        println!("switched {out:?}, back {back:?}");
+        assert!(out.is_ok() && followed, "the switch");
+        assert!(back.is_ok() && restored, "the switch back");
     }
 }

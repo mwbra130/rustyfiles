@@ -454,6 +454,10 @@ fn sourced_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<SourcedIm
         if let Some(b) = design_thumbnail(path, size) {
             return Ok((b, Some(PictureSource::Document)));
         }
+        // an HDR screenshot kept as RGB: the shell's picture of it is red (issue 5334)
+        if let Some(b) = crate::look::avif_rgb::thumbnail(path, size) {
+            return Ok((b, Some(PictureSource::File)));
+        }
         // a camera JPEG or RAW from the preview the camera put inside the file (see `embedded_thumb`): tens of times faster than
         // the shell's decode of the whole picture; a file without such a preview goes on to the shell
         if crate::embedded_thumb::handles(path)

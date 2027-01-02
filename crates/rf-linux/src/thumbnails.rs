@@ -22,7 +22,7 @@ use crate::thumbs::Bgra;
 pub const DECODABLE: &[&str] = &["png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "ico", "tif", "tiff", "qoi"];
 
 pub fn decodable(path: &Path) -> bool {
-    ext_of(path).is_some_and(|e| DECODABLE.contains(&e.as_str()))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| DECODABLE.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 fn ext_of(path: &Path) -> Option<String> {
@@ -104,8 +104,13 @@ fn bucket(size: u32) -> (&'static str, u32) {
 
 fn md5_hex(s: &str) -> String {
     use md5::Digest;
+    use std::fmt::Write as _;
     let d = md5::Md5::digest(s.as_bytes());
-    d.iter().map(|b| format!("{b:02x}")).collect()
+    let mut out = String::with_capacity(32);
+    for b in d {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn mtime_secs(path: &Path) -> Option<u64> {
@@ -119,13 +124,20 @@ fn cache_file(root: &Path, path: &Path, size: u32) -> Option<(PathBuf, String)> 
     Some((root.join(dir).join(format!("{}.png", md5_hex(&uri))), uri))
 }
 
+/// The cache file's name for `path`, the same in every size folder.
+fn cache_name(path: &Path) -> Option<String> {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
+    Some(format!("{}.png", md5_hex(&uri_of(&abs))))
+}
+
 /// A cached thumbnail that is still the file's (its Thumb::MTime is the file's modification time).
 fn read_cached(root: &Path, path: &Path, size: u32) -> Option<image::RgbaImage> {
     let want = mtime_secs(path)?;
     // a bigger bucket serves a smaller size too (scaled down)
     let (_, px) = bucket(size);
-    for s in [px, 256, 512, 1024].into_iter().filter(|s| *s >= px) {
-        let (file, _) = cache_file(root, path, s)?;
+    let name = cache_name(path)?;
+    for s in [128, 256, 512, 1024].into_iter().filter(|s| *s >= px) {
+        let file = root.join(bucket(s).0).join(&name);
         let Ok(f) = std::fs::File::open(&file) else { continue };
         let decoder = png::Decoder::new(std::io::BufReader::new(f));
         let Ok(mut reader) = decoder.read_info() else { continue };
@@ -361,12 +373,15 @@ fn run_thumbnailer(path: &Path, px: u32) -> Option<image::RgbaImage> {
 /// text, so a different escape would miss the thumbnails other programs made.
 fn uri_of(p: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
-    let mut s = String::from("file://");
-    for &b in p.as_os_str().as_bytes() {
+    use std::fmt::Write as _;
+    let bytes = p.as_os_str().as_bytes();
+    let mut s = String::with_capacity(bytes.len() + 7);
+    s.push_str("file://");
+    for &b in bytes {
         if b.is_ascii_alphanumeric() || b"/-_.~!$&'()*+,;=:@".contains(&b) {
             s.push(b as char);
         } else {
-            s.push_str(&format!("%{b:02X}"));
+            let _ = write!(s, "%{b:02X}");
         }
     }
     s

@@ -140,6 +140,7 @@ pub(super) fn png_save_finished(cx: &mut App) {
 
 fn quit(cx: &mut App) {
     rf_win::tray::hide();
+    super::config::save_volume_now();
     // (a page may still be up, or just closed: a process that ends without letting the handler go leaves `prevhost.exe` behind until
     // Windows notices, minutes later; bounded, quitting must not hang on it)
     #[cfg(windows)]

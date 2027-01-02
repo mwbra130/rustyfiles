@@ -456,6 +456,24 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w as u32, h as u32, rgba))
 }
 
+/// The paths in a Windows file list. A name can contain an unpaired surrogate. Replacing it with
+/// the Unicode replacement character can pick a different file.
+///
+/// # Safety
+/// The caller must keep the file list alive while it is read.
+pub(crate) unsafe fn file_paths(drop: HDROP, limit: u32) -> Vec<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, None).min(limit);
+        (0..count).map(|i| {
+            let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
+            let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+            PathBuf::from(OsString::from_wide(&buf[..len]))
+        }).collect()
+    }
+}
+
 /// Reads files + intended operation (cut → Move) from the clipboard.
 pub fn get_files(owner: HWND) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> {
     if !has_files() {
@@ -464,15 +482,7 @@ pub fn get_files(owner: HWND) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>
     let _g = open(owner)?;
     unsafe {
         let h = GetClipboardData(CF_HDROP.0 as u32)?;
-        let hdrop = HDROP(h.0);
-        let n = DragQueryFileW(hdrop, u32::MAX, None);
-        let mut out = Vec::with_capacity(n as usize);
-        for i in 0..n {
-            let len = DragQueryFileW(hdrop, i, None) as usize;
-            let mut buf = vec![0u16; len + 1];
-            DragQueryFileW(hdrop, i, Some(&mut buf));
-            out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
-        }
+        let out = file_paths(HDROP(h.0), u32::MAX);
         let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
         let mut kind = Transfer::Copy;
         if let Ok(he) = GetClipboardData(fmt) {

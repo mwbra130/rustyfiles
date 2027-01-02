@@ -1,5 +1,5 @@
 // (not `use super::*`: gpui's own `test` attribute would come with it)
-use super::{Problem, Rule, Source, blank_rule, classify, editor, from_outcome, kind_labels, make_plan, mark_undone, plural, refusal, result_title, rules_of_folder, starter_rule, was_undone};
+use super::{Problem, Rule, Source, blank_rule, classify, editor, from_outcome, kind_labels, make_plan, mark_undone, plural, refusal, result_title, any_rules_for, rules_of_folder, starter_rule, was_undone};
 use rf_core::organize::store::RulesFile;
 use rf_core::organize::{Action, Condition, FileKind, ProtectedPaths};
 use std::path::{Path, PathBuf};
@@ -85,6 +85,15 @@ fn rules_are_grouped_by_folder_whatever_the_spelling() {
     let names: Vec<String> = rules_of_folder(&f, Path::new(r"C:\USERS\ali\downloads")).into_iter().map(|r| r.name).collect();
     assert_eq!(names, ["a", "b"], "same place spelled differently, switched-off rules left out");
     assert!(rules_of_folder(&f, Path::new(r"C:\Users\Ali\Documents")).is_empty());
+    assert!(any_rules_for(&f, Path::new(r"C:\USERS\ali\downloads")));
+    assert!(!any_rules_for(&f, Path::new(r"C:\Users\Ali\Documents")));
+    // a folder whose only rule is switched off has no rules for the menu
+    let mut off = RulesFile::default();
+    let mut r = blank_rule(PathBuf::from(r"C:\Users\Ali\Desktop"));
+    r.enabled = false;
+    off.add(r);
+    assert!(!any_rules_for(&off, Path::new(r"C:\Users\Ali\Desktop")));
+    assert!(!any_rules_for(&RulesFile::default(), Path::new(r"C:\Users\Ali\Desktop")));
 }
 
 #[test]

@@ -1038,7 +1038,7 @@ impl MediaView {
             rd.set_volume(self.volume);
         }
         self.push_mf_sound();
-        crate::look::config::update(cx, |s| s.look_volume = self.volume);
+        crate::look::config::set_volume(cx, self.volume);
         cx.notify();
     }
 

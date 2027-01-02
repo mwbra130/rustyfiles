@@ -398,14 +398,29 @@ impl Splitter {
         if pts.is_some() {
             self.marks.push((pos, pos + data.len() as u64, pts, dts, false));
         }
-        let mut buf = std::mem::take(&mut self.tail);
-        let base = if buf.is_empty() { pos } else { self.tail_pos };
-        buf.extend_from_slice(data);
         self.end = pos + data.len() as u64;
-        let limit = buf.len().saturating_sub(LOOKAHEAD);
-        let keep_from = self.scan(&buf, base, limit);
-        self.tail = buf[keep_from..].to_vec();
-        self.tail_pos = base + keep_from as u64;
+        if data.len() < LOOKAHEAD {
+            let mut buf = std::mem::take(&mut self.tail);
+            let base = if buf.is_empty() { pos } else { self.tail_pos };
+            buf.extend_from_slice(data);
+            let limit = buf.len().saturating_sub(LOOKAHEAD);
+            let keep_from = self.scan(&buf, base, limit);
+            self.tail = buf[keep_from..].to_vec();
+            self.tail_pos = base + keep_from as u64;
+            return;
+        }
+        // the caller's bytes are scanned where they lie: only the start codes that began in
+        // the kept tail need it joined to the head of this piece, and the last bytes are
+        // kept for the next piece, exactly the codes the joined scan would have left
+        let tail = std::mem::take(&mut self.tail);
+        if !tail.is_empty() {
+            let mut head = tail.clone();
+            head.extend_from_slice(&data[..LOOKAHEAD]);
+            self.scan(&head, self.tail_pos, tail.len());
+        }
+        self.scan(data, pos, data.len() - LOOKAHEAD);
+        self.tail = data[data.len() - LOOKAHEAD..].to_vec();
+        self.tail_pos = self.end - LOOKAHEAD as u64;
     }
 
     /// Scans start codes starting before `limit`; returns where the unscanned rest starts.

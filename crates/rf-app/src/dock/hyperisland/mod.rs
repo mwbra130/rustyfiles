@@ -49,7 +49,30 @@ pub enum Event {
     Refresh(Activity),
 }
 
+/// Which alerts HyperIsland listens to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Off,
+    /// As the Windows shell without Explorer (which draws Windows' own volume bar), show only volume changes when HyperIsland is off.
+    VolumeOnly,
+    Full,
+}
+
+/// Pure: what mode HyperIsland should run in for these settings and shell mode.
+pub(crate) fn want_mode(dock_hyperisland: bool, shell_volume_indicator: bool, desktop_only: bool, shell_mode: Option<rf_win::shellhost::ShellMode>) -> Mode {
+    if desktop_only {
+        Mode::Off
+    } else if dock_hyperisland {
+        Mode::Full
+    } else if shell_volume_indicator && shell_mode == Some(rf_win::shellhost::ShellMode::Shell) {
+        Mode::VolumeOnly
+    } else {
+        Mode::Off
+    }
+}
+
 struct Hyper {
+    mode: Mode,
     window: WindowHandle<HyperView>,
     hwnd: isize,
     model: Island,
@@ -79,14 +102,19 @@ fn hyper_mut(cx: &mut App) -> Option<&mut Hyper> {
     if cx.has_global::<Hyper>() { Some(cx.global_mut::<Hyper>()) } else { None }
 }
 
-/// The settings were read (at the Dock's start, and whenever the file is read again): HyperIsland starts or stops with its switch.
+/// The settings were read (at the Dock's start, and whenever the file is read again): HyperIsland starts, switches mode or stops.
 pub(crate) fn on_settings(cx: &mut App) {
-    let want = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland && !s.desktop_only);
-    sources::set_lock_keys(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland_lock_keys));
-    match (want, cx.has_global::<Hyper>()) {
-        (true, false) => start(cx),
-        (false, true) => stop(cx),
-        _ => {}
+    let want = cx.try_global::<crate::settings::Settings>().map_or(Mode::Off, |s| want_mode(s.dock_hyperisland, s.shell_volume_indicator, s.desktop_only, crate::shell::live::current()));
+    sources::set_lock_keys(want == Mode::Full && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland_lock_keys));
+    match (want, cx.try_global::<Hyper>().map(|h| h.mode)) {
+        (Mode::Off, Some(_)) => stop(cx),
+        (Mode::Off, None) => {}
+        (mode, Some(cur)) if cur == mode => {}
+        (mode, Some(_)) => {
+            stop(cx);
+            start(mode, cx);
+        }
+        (mode, None) => start(mode, cx),
     }
 }
 
@@ -98,8 +126,8 @@ fn frame_size() -> (f32, f32) {
     (w, h)
 }
 
-/// Starts HyperIsland (its switch is on and it is not running).
-fn start(cx: &mut App) {
+/// Starts HyperIsland in `mode` (when it is not running).
+fn start(mode: Mode, cx: &mut App) {
     if cx.has_global::<Hyper>() {
         return;
     }
@@ -111,6 +139,7 @@ fn start(cx: &mut App) {
     let hwnd = window.read_with(cx, |v, _| v.hwnd()).unwrap_or(0);
     let none = Rect::new(0, 0, 0, 0);
     cx.set_global(Hyper {
+        mode,
         window,
         hwnd,
         model: Island::new(),
@@ -126,11 +155,11 @@ fn start(cx: &mut App) {
         mon: None,
         edge: DockEdge::Bottom,
     });
-    let started = sources::start(cx);
+    let started = sources::start(cx, mode == Mode::VolumeOnly);
     if let Some(h) = hyper_mut(cx) {
         h._sources = Some(started);
     }
-    log::info!("hyperisland: started");
+    log::info!("hyperisland: started ({mode:?})");
 }
 
 /// Stops HyperIsland (the switch turned off, the Dock closing): the window goes.
@@ -197,6 +226,15 @@ fn target_is_fullscreen(cx: &App) -> bool {
 
 /// Something happened (from the sources, the islands, the view).
 pub fn apply(event: Event, cx: &mut App) {
+    if cx.try_global::<Hyper>().is_some_and(|h| h.mode == Mode::VolumeOnly) {
+        let activity = match &event {
+            Event::Push(a) | Event::Update(a) | Event::Refresh(a) => Some(a),
+            _ => None,
+        };
+        if activity.is_some_and(|a| a.kind() != rules::Kind::Volume) {
+            return;
+        }
+    }
     if let Event::Push(ref a) = event {
         let hide_music = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hyperisland_hide_music_fullscreen);
         if hide_music && a.kind() == rules::Kind::Music && rules::suppress_in_fullscreen(a.kind(), target_is_fullscreen(cx), hide_music) {
@@ -550,5 +588,22 @@ mod tests {
     fn with_animations_off_the_motion_is_one_step() {
         let m = Motion::instant(Rect::new(0, 0, 0, 0), Rect::new(0, 0, 220, 36));
         assert_eq!(m.at(0), Rect::new(0, 0, 220, 36));
+    }
+
+    #[test]
+    fn volume_indicator_follows_its_setting_in_shell_mode() {
+        use super::{Mode, want_mode};
+        use rf_win::shellhost::ShellMode;
+        assert_eq!(want_mode(false, false, false, Some(ShellMode::Beside)), Mode::Off);
+        assert_eq!(want_mode(false, false, false, None), Mode::Off);
+        assert_eq!(want_mode(false, false, false, Some(ShellMode::Shell)), Mode::Off);
+        assert_eq!(want_mode(false, true, false, Some(ShellMode::Beside)), Mode::Off);
+        assert_eq!(want_mode(false, true, false, None), Mode::Off);
+        assert_eq!(want_mode(false, true, false, Some(ShellMode::Shell)), Mode::VolumeOnly);
+        assert_eq!(want_mode(true, false, false, Some(ShellMode::Beside)), Mode::Full);
+        assert_eq!(want_mode(true, false, false, Some(ShellMode::Shell)), Mode::Full);
+        assert_eq!(want_mode(true, true, false, Some(ShellMode::Shell)), Mode::Full);
+        assert_eq!(want_mode(true, true, true, Some(ShellMode::Shell)), Mode::Off);
+        assert_eq!(want_mode(false, true, true, Some(ShellMode::Shell)), Mode::Off);
     }
 }

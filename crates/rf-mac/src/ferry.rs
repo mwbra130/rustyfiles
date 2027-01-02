@@ -2,6 +2,7 @@
 //! API as UniFFI types. Nothing is decided here; the crate does the work, this only carries
 //! its calls and its events across the FFI.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rf_nearby::{Config, EstimateSource, LinkKind, NearbyListener, NetStatus, Offer, Peer, SpeedResult, TransferResult, Visibility};
@@ -324,10 +325,10 @@ impl Ferry {
     }
     /// Starts sending; the transfer's id comes back at once, its progress and end through the listener.
     pub fn send(&self, peer_id: String, paths: Vec<String>) -> Result<u64, FerryError> {
-        Ok(self.inner.send(peer_id, paths)?)
+        Ok(self.inner.send(peer_id, paths.into_iter().map(PathBuf::from).collect())?)
     }
     pub fn send_to_address(&self, address: String, paths: Vec<String>) -> Result<u64, FerryError> {
-        Ok(self.inner.send_to_address(address, paths)?)
+        Ok(self.inner.send_to_address(address, paths.into_iter().map(PathBuf::from).collect())?)
     }
     pub fn accept(&self, offer_id: u64, dest_dir: String) {
         self.inner.accept(offer_id, dest_dir)
