@@ -267,6 +267,9 @@ final class StatusCenterView: FlippedView {
             }
             shownStates[row.card.id] = state
         }
+        if shownStates.count > rows.count {
+            shownStates = shownStates.filter { ids.contains($0.key) }
+        }
         clear.isHidden = !cards.contains { $0.state != .running }
         guard animate, !leaving.isEmpty || rows.contains(where: { $0.alphaValue < 1 }) else {
             leaving.forEach { $0.removeFromSuperview() }

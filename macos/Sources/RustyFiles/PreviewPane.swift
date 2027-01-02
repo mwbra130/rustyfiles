@@ -165,6 +165,8 @@ final class PreviewPane: FlippedView {
         rememberPlace()
         shown = url
         generation += 1
+        slowWork?.cancel()
+        slowWork = nil
         let none = url == nil
         scroll.isHidden = none
         empty.isHidden = !none
