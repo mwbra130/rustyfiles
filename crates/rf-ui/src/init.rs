@@ -46,6 +46,22 @@ mod tests {
         assert_eq!(action(&map, "ctrl-c", &["RfRoot", "RfSelection", "Input RfField"]), Some("rf_field::Edit"));
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_field_has_the_old_keys_for_cut_and_undo() {
+        use crate::input::Edit;
+        let map = Keymap::new(bindings(Interface::Workspace).collect());
+        let stack = [KeyContext::parse("RfRoot").unwrap(), KeyContext::parse("Input RfField").unwrap()];
+        let edit = |key: &str| {
+            let key = Keystroke::parse_with_os(key, OperatingSystem::Windows).unwrap();
+            map.bindings_for_input(&[key], &stack).0.first().and_then(|b| b.action().as_any().downcast_ref::<Edit>().copied())
+        };
+        assert!(edit("shift-delete") == Some(Edit::CutOrDelete));
+        assert!(edit("alt-backspace") == Some(Edit::Undo));
+        assert!(edit("shift-backspace") == Some(Edit::Delete { back: true, word: false }));
+        assert!(edit("delete") == Some(Edit::Delete { back: false, word: false }));
+    }
+
     #[test]
     fn the_viewer_keeps_its_own_document_keys() {
         let map = Keymap::new(bindings(Interface::Viewer).collect());

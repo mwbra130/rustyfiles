@@ -32,7 +32,11 @@ const LIST: &str = "SELECT n.Id, n.ArrivalTime, n.Payload, COALESCE(NULLIF(h.Par
      WHERE n.Type = 'toast' AND (COALESCE(n.ExpiryTime, 0) = 0 OR n.ExpiryTime > ?1) \
      ORDER BY n.ArrivalTime";
 
-const VALUES: &str = "SELECT d.NotificationId, d.Key, d.Value FROM NotificationData d";
+/// The values of the listed notifications only: the table can hold values for expired, tile and other
+/// notifications too, and reading all of them into a map was paid at every count and every list.
+const VALUES: &str = "SELECT d.NotificationId, d.Key, d.Value FROM NotificationData d \
+     JOIN Notification n ON n.Id = d.NotificationId \
+     WHERE n.Type = 'toast' AND (COALESCE(n.ExpiryTime, 0) = 0 OR n.ExpiryTime > ?1)";
 
 /// 1601-01-01 to 1970-01-01, in the 100 ns ticks the database has its times in.
 const EPOCH_GAP_TICKS: i64 = 116_444_736_000_000_000;
@@ -85,7 +89,7 @@ fn rows(path: &Path, now_ticks: i64) -> Option<(Vec<Row>, Values)> {
         return None;
     }
     let mut values = Values::new();
-    db.each(VALUES, None, |r| {
+    db.each(VALUES, Some(now_ticks), |r| {
         if let Ok(id) = u32::try_from(r.int(0)) {
             values.insert((id, r.text(1)), r.text(2));
         }
@@ -216,7 +220,7 @@ mod tests {
             &format!(
                 "{TABLES}\
                  INSERT INTO NotificationHandler VALUES (1, 'rf.test.desktop', NULL), (2, 'rf.test.child', 'rf.test.parent');\
-                 INSERT INTO NotificationData VALUES (11, 't', 'hello');\
+                 INSERT INTO NotificationData VALUES (11, 't', 'hello'), (13, 't', 'expired'), (14, 't', 'tile'), (99, 't', 'gone');\
                  INSERT INTO Notification VALUES (11, 1, 'toast', {xml}, 0, 1000), (12, 2, 'toast', {xml}, 2000, 2000),\
                  (13, 1, 'toast', {xml}, 1000, 3), (14, 1, 'tile', {xml}, 0, 4);"
             ),
@@ -224,6 +228,7 @@ mod tests {
         let (rows, values) = rows(db.path(), 1500).expect("the tables are all there");
         let list: Vec<_> = rows.iter().map(|r| (r.id, r.app_id.as_str(), r.arrived, words(r, &values).expect("it has a text").0)).collect();
         assert_eq!(list, [(11, "rf.test.desktop", 1000, "hello".to_string()), (12, "rf.test.parent", 2000, "{t}".to_string())]);
+        assert_eq!(values.len(), 1, "values of expired, tile and missing notifications are not read");
     }
 
     #[test]

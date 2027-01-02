@@ -68,9 +68,21 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
-/// Parses a `DestList` stream. `None` when the header is not one (too short, an unknown version, an absurd entry count); an entry
-/// that is cut short ends the list there and the entries before it are kept.
-pub fn parse(bytes: &[u8]) -> Option<DestList> {
+/// Whether the header is one at all: exactly when [`parse`] answers `Some`, without reading the entries.
+pub fn header_ok(bytes: &[u8]) -> bool {
+    bytes.len() >= 32 && u32_at(bytes, 0).is_some_and(|v| (1..=16).contains(&v))
+}
+
+/// One entry as scanned: where its path lies, not yet decoded.
+struct Scanned {
+    number: u32,
+    pin: Option<u32>,
+    last_used: u64,
+    uses: u32,
+    path: std::ops::Range<usize>,
+}
+
+fn scan(bytes: &[u8]) -> Option<(u32, u32, u32, Vec<Scanned>)> {
     let version = u32_at(bytes, 0)?;
     let declared = u32_at(bytes, 4)?;
     let declared_pinned = u32_at(bytes, 8)?;
@@ -86,18 +98,43 @@ pub fn parse(bytes: &[u8]) -> Option<DestList> {
         at = e.1;
         entries.push(e.0);
     }
+    Some((version, declared, declared_pinned, entries))
+}
+
+fn decode(bytes: &[u8], e: &Scanned) -> DestEntry {
+    DestEntry { number: e.number, pin: e.pin, last_used: e.last_used, uses: e.uses, path: utf16_le(&bytes[e.path.clone()]) }
+}
+
+/// Parses a `DestList` stream. `None` when the header is not one (too short, an unknown version, an absurd entry count); an entry
+/// that is cut short ends the list there and the entries before it are kept.
+pub fn parse(bytes: &[u8]) -> Option<DestList> {
+    let (version, declared, declared_pinned, scanned) = scan(bytes)?;
+    let entries = scanned.iter().map(|e| decode(bytes, e)).collect();
     Some(DestList { version, declared_entries: declared, declared_pinned, entries })
 }
 
+/// Like [`parse`], but only the first `limit` pinned and the newest `limit` unpinned entries are kept, and only their paths are
+/// decoded: a jump list shows at most that many of each, so decoding every path in a long list was work nobody saw. The second
+/// answer is how many entries the stream held in all. Selection and tie order are [`DestList::pinned`]'s and [`DestList::recent`]'s.
+pub fn parse_top(bytes: &[u8], limit: usize) -> Option<(DestList, usize)> {
+    let (version, declared, declared_pinned, scanned) = scan(bytes)?;
+    let total = scanned.len();
+    let mut pins: Vec<&Scanned> = scanned.iter().filter(|e| e.pin.is_some()).collect();
+    pins.sort_by_key(|e| e.pin);
+    let mut recent: Vec<&Scanned> = scanned.iter().filter(|e| e.pin.is_none()).collect();
+    recent.sort_by_key(|e| std::cmp::Reverse(e.last_used));
+    let entries = pins.into_iter().take(limit).chain(recent.into_iter().take(limit)).map(|e| decode(bytes, e)).collect();
+    Some((DestList { version, declared_entries: declared, declared_pinned, entries }, total))
+}
+
 /// One entry at `at`, and where the next one starts.
-fn entry(b: &[u8], at: usize, version: u32) -> Option<(DestEntry, usize)> {
+fn entry(b: &[u8], at: usize, version: u32) -> Option<(Scanned, usize)> {
     let number = u32_at(b, at + 88)?;
     let last_used = u64_at(b, at + 100)?;
     let pin_raw = u32_at(b, at + 108)? as i32;
     let (uses, len_at, path_at) = if version == 1 { (0, at + 112, at + 114) } else { (u32_at(b, at + 116)?, at + 128, at + 130) };
     let chars = u16_at(b, len_at)? as usize;
-    let raw = b.get(path_at..path_at + chars * 2)?;
-    let path = utf16_le(raw);
+    b.get(path_at..path_at + chars * 2)?;
     let path_end = path_at + chars * 2;
     let next = if version == 1 {
         path_end
@@ -111,7 +148,7 @@ fn entry(b: &[u8], at: usize, version: u32) -> Option<(DestEntry, usize)> {
         // the size field is not required of the last entry (a stream cut exactly at its path is still read)
         end.min(b.len())
     };
-    Some((DestEntry { number, pin: (pin_raw >= 0).then_some(pin_raw as u32), last_used, uses, path }, next))
+    Some((Scanned { number, pin: (pin_raw >= 0).then_some(pin_raw as u32), last_used, uses, path: path_at..path_end }, next))
 }
 
 /// Builds a `DestList` stream (for tests, here and elsewhere): the inverse of [`parse`], by the layout above.
@@ -237,6 +274,22 @@ mod tests {
         for n in 0..full.len() {
             let _ = parse(&full[..n]);
         }
+    }
+
+    #[test]
+    fn the_top_entries_are_the_same_ones_the_whole_list_gives() {
+        let rows: Vec<DestEntry> = (0..40u32).map(|i| e(i, (i % 7 == 0).then_some(i / 7), (i * 37 % 40) as u64 * 100, &format!(r"C:\\docs\\file {i}.txt"))).collect();
+        for version in [1, 3, 6] {
+            let bytes = build(version, &rows);
+            let whole = parse(&bytes).unwrap();
+            let (top, total) = parse_top(&bytes, 3).unwrap();
+            assert_eq!(total, 40);
+            assert_eq!(top.pinned(), whole.pinned().into_iter().take(3).collect::<Vec<_>>());
+            assert_eq!(top.recent(), whole.recent().into_iter().take(3).collect::<Vec<_>>());
+            assert!(header_ok(&bytes));
+        }
+        assert!(!header_ok(&[]));
+        assert!(!header_ok(&[0xFF; 200]));
     }
 
     #[test]

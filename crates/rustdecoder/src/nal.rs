@@ -41,6 +41,13 @@ pub fn units(sample: &[u8], len_size: usize) -> impl Iterator<Item = Result<&[u8
     })
 }
 
+/// Where `unit`, a slice of `sample` from [`units`], sits in it. A pending picture keeps the
+/// sample and these ranges instead of copying each slice out of it.
+pub fn range_of(sample: &[u8], unit: &[u8]) -> std::ops::Range<usize> {
+    let at = unit.as_ptr() as usize - sample.as_ptr() as usize;
+    at..at + unit.len()
+}
+
 /// Index of the next `00 00 01` at or after `from`.
 fn next_start_code(d: &[u8], from: usize) -> Option<usize> {
     let mut i = from;

@@ -867,12 +867,22 @@ pub fn new_folder_in_shell(parsing: &str, name: &str) -> anyhow::Result<bool> {
 }
 
 pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    let first = dir.join(format!("{stem}{ext}"));
+    use rf_core::organize::plan::{MAX_NAME_UNITS, truncate_units};
+
+    // A name from Folders from a list can already fill all 255 units. Leave room for the
+    // number as it gains digits, and for any extension the command adds (as in #8028).
+    let available = MAX_NAME_UNITS.saturating_sub(ext.encode_utf16().count());
+    let candidate = |number: &str| {
+        let room = available.saturating_sub(number.len());
+        let prefix = if stem.len() <= room { stem } else { truncate_units(stem, room) };
+        dir.join(format!("{prefix}{number}{ext}"))
+    };
+    let first = if ext.is_empty() { dir.join(stem) } else { candidate("") };
     if !exact(&first).exists() {
         return first;
     }
     (2..)
-        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
+        .map(|i| candidate(&format!(" ({i})")))
         .find(|p| !exact(p).exists())
         .unwrap()
 }
@@ -1673,6 +1683,56 @@ mod tests {
         // issue 2875: the confirmation Explorer asks for must stay answered here
         assert_ne!(recycle_flags() & FOF_NOCONFIRMATION.0 as u32, 0);
         assert_ne!(recycle_flags() & FOF_ALLOWUNDO.0 as u32, 0);
+    }
+
+    #[test]
+    fn a_long_folder_name_has_room_for_the_next_number() {
+        let dir = std::env::temp_dir().join(format!("rf-folder-number-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let name = format!("{}.{}", "a".repeat(243), "v".repeat(11));
+        let first = new_folder(&dir, &name).unwrap();
+        assert_eq!(first, dir.join(&name));
+        std::fs::write(first.join("original.txt"), b"old").unwrap();
+        for n in 2..=9 {
+            std::fs::create_dir(dir.join(format!("{} ({n})", &name[..251]))).unwrap();
+        }
+        let next = new_folder(&dir, &name);
+        let made = dir.join(format!("{} (10)", &name[..250]));
+        let exists = made.is_dir();
+        assert_eq!(std::fs::read(first.join("original.txt")).unwrap(), b"old");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(next.unwrap(), made);
+        assert!(exists);
+    }
+
+    #[test]
+    fn a_long_text_file_name_keeps_its_extension_and_whole_characters() {
+        let dir = std::env::temp_dir().join(format!("rf-text-number-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let stem = format!("{}z", "😀".repeat(127));
+        let first = dir.join(format!("{}.txt", "😀".repeat(125)));
+        let plain = unique_name(&dir, &stem, ".txt");
+        std::fs::write(&first, b"old").unwrap();
+        let next = new_text_file(&dir, &stem);
+        let made = dir.join(format!("{} (2).txt", "😀".repeat(123)));
+        let exists = made.is_file();
+        assert_eq!(std::fs::read(&first).unwrap(), b"old");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(plain, first);
+        assert_eq!(next.unwrap(), made);
+        assert!(exists);
+    }
+
+    #[test]
+    fn a_short_generated_name_keeps_dots_and_the_chosen_extension() {
+        let dir = std::env::temp_dir().join(format!("rf-name-dots-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("v1.2")).unwrap();
+        std::fs::write(dir.join("v1.2.rar"), b"old").unwrap();
+        assert_eq!(unique_name(&dir, "v1.2", ""), dir.join("v1.2 (2)"));
+        assert_eq!(unique_name(&dir, "v1.2", ".rar"), dir.join("v1.2 (2).rar"));
+        assert_eq!(unique_name(&dir, "v1.2", ".txt"), dir.join("v1.2.txt"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

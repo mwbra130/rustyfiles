@@ -27,14 +27,14 @@ pub(crate) enum ListError {
 /// Pure.
 pub(crate) fn names_from_text(text: &str) -> Result<Vec<String>, ListError> {
     let mut names: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for line in text.lines() {
         let name = line.trim();
         if name.is_empty() {
             continue;
         }
         rf_core::rename::validate(name).map_err(|e| ListError::Bad(name.to_string(), e))?;
-        let key = name.to_lowercase();
-        if !names.iter().any(|n| n.to_lowercase() == key) {
+        if seen.insert(name.to_lowercase()) {
             names.push(name.to_string());
         }
     }
@@ -130,6 +130,20 @@ mod tests {
     #[test]
     fn a_name_given_twice_is_made_once() {
         assert_eq!(names_from_text("Music\nmusic\nMUSIC\nVideos"), Ok(vec!["Music".into(), "Videos".into()]));
+    }
+
+    #[test]
+    fn repeated_names_keep_their_first_spelling_and_place_in_the_list() {
+        let names = names_from_text(" Été \r\nTwo\nÉTÉ\nİ\ntwo\ni\u{307}\nLast").unwrap();
+        assert_eq!(names, ["Été", "Two", "İ", "Last"]);
+    }
+
+    #[test]
+    fn even_a_repeated_name_must_fit() {
+        // These lines have the same lowercase form, but only the first fits in 255 UTF-16 units.
+        let long = "i\u{307}".repeat(128);
+        let list = format!("{}\n{long}\nCON", "İ".repeat(128));
+        assert_eq!(names_from_text(&list), Err(ListError::Bad(long, RenameError::TooLong)));
     }
 
     /// Nothing is made from a list with a name Windows refuses; the answer names the line.

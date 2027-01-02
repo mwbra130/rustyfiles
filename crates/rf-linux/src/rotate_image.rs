@@ -28,6 +28,11 @@ fn is_jpeg(path: &Path) -> bool {
     matches!(ext_of(path).as_str(), "jpg" | "jpeg" | "jfif" | "jpe")
 }
 
+/// [`can_rotate`] told by the file name alone.
+pub fn can_rotate_name(name: &std::ffi::OsStr) -> bool {
+    can_rotate(Path::new(name))
+}
+
 /// Formats that can be turned.
 pub fn can_rotate(path: &Path) -> bool {
     is_jpeg(path) || matches!(ext_of(path).as_str(), "png" | "bmp" | "gif")

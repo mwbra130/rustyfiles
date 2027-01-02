@@ -178,8 +178,10 @@ impl ProResVideo {
         let (cw, _) = p.chroma_size();
         let cw = cw as usize;
         let rows = if c444 { 3 * h } else { 2 * h };
-        self.packed.clear();
-        self.packed.resize(tw * rows, 0);
+        if self.packed.len() != tw * rows {
+            self.packed.clear();
+            self.packed.resize(tw * rows, 0);
+        }
         let sh = 16 - p.bits as u32;
         let out = &mut self.packed;
         for r in 0..h {

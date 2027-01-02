@@ -789,6 +789,54 @@ fn slipped(bar: isize, island: isize) -> bool {
     on_top(island) && !on_top(bar)
 }
 
+/// Whether another program's window that covers the whole bar lies between it and the islands. Show desktop of Windows lifts the desktop
+/// over the other windows; the islands put themselves back on top, and the bar, which was still always-on-top and still below them,
+/// stayed under the desktop until a window was opened (reported with "Always one bar"). Only a window that covers ALL of the bar counts:
+/// an add-on's small one standing in the Dock keeps its place over it. `own`: our process, whose windows over the bar (the corners, the
+/// snow) are there on purpose.
+fn buried(bar: isize, island: isize, rect: Rect, own: u32) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDNEXT, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        WS_EX_TRANSPARENT,
+    };
+    if bar == 0 || island == 0 || !crate::window::exists(island) {
+        return false;
+    }
+    let covers = |h: HWND| unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let mut r = RECT::default();
+        pid != own
+            && IsWindowVisible(h).as_bool()
+            && !IsIconic(h).as_bool()
+            && GetWindowRect(h, &mut r).is_ok()
+            && r.left <= rect.left
+            && r.top <= rect.top
+            && r.right >= rect.right
+            && r.bottom >= rect.bottom
+            // (a click-through layer over the whole screen, such as a frame counter's, hides nothing)
+            && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 == 0
+            && !crate::tasklist::cloaked(h)
+    };
+    let mut found = false;
+    let mut cur = hwnd_of(island);
+    // (a bound on the walk, in case the list changes under us)
+    for _ in 0..4096 {
+        match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+            Ok(next) if !next.0.is_null() => {
+                if next == hwnd_of(bar) {
+                    return found;
+                }
+                found = found || covers(next);
+                cur = next;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn update_existing(existing: Win, spec: Spec) {
     let h = hwnd_of(existing.hwnd);
     let rect_changed = existing.spec.rect != spec.rect;
@@ -796,7 +844,8 @@ fn update_existing(existing: Win, spec: Spec) {
     let z_changed = !suppressed
         && (existing.spec.behind_hwnd != spec.behind_hwnd
             || (spec.behind_hwnd != 0 && island::is_above(existing.hwnd, spec.behind_hwnd))
-            || slipped(existing.hwnd, spec.behind_hwnd));
+            || slipped(existing.hwnd, spec.behind_hwnd)
+            || buried(existing.hwnd, spec.behind_hwnd, spec.rect, std::process::id()));
 
     match existing.kind {
         SurfaceKind::Glass => {
@@ -1122,6 +1171,35 @@ mod tests {
             for h in [other, bar, island] {
                 let _ = unsafe { DestroyWindow(h) };
             }
+        }
+    }
+
+    /// A window over the whole bar, between it and the islands, is seen; a small one and our own are not. Real windows, far off the screen.
+    #[test]
+    fn a_bar_under_a_window_that_covers_it_is_found() {
+        // (a place of its own: the tests run side by side, and another test's bar at the same place came between these windows)
+        let rect = Rect::new(-28000, -28000, -27900, -27960);
+        let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = |w: i32, h: i32| {
+            let made = unsafe { CreateWindowExW(ex, w!("STATIC"), w!(""), WS_POPUP, rect.left, rect.top, w, h, None, None, None, None) }.unwrap();
+            let _ = unsafe { ShowWindow(made, SW_SHOWNOACTIVATE) };
+            made
+        };
+        // (each new window starts over the ones that are there)
+        let bar = window(100, 40);
+        let small = window(30, 30);
+        let id = |h: HWND| h.0 as isize;
+        let island = window(10, 10);
+        assert!(!buried(id(bar), id(island), rect, 0), "a small window hides no bar");
+        let desktop = window(200, 200);
+        assert!(!buried(id(bar), id(island), rect, 0), "it is over the islands too, not between");
+        let _ = unsafe { SetWindowPos(island, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        assert!(buried(id(bar), id(island), rect, 0));
+        assert!(!buried(id(bar), id(island), rect, std::process::id()), "our own windows are there on purpose");
+        let _ = unsafe { SetWindowPos(bar, Some(island), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        assert!(!buried(id(bar), id(island), rect, 0), "put right behind the islands it is free again");
+        for h in [desktop, island, small, bar] {
+            let _ = unsafe { DestroyWindow(h) };
         }
     }
 
