@@ -207,7 +207,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         .enumerate()
         .filter_map(|(i, (t, (sub, title, mark)))| {
             // (a home this system leaves out: the Dock's tiles on Linux)
-            if !crate::settings_nav::on_this_system(sub) {
+            if !crate::settings_nav::on_this_system(sub) || (t.id == "beta_updates" && rf_win::portable::is_scoop()) {
                 return None;
             }
             // (nothing looks for updates on Linux yet, so there is no channel to pick: issue 9040)

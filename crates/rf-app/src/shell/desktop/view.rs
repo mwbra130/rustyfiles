@@ -467,6 +467,8 @@ pub struct DesktopView {
     touched: bool,
     /// The newest running file operation, for the strip (this window has no Status Center button), and the last failure shown.
     ops_line: Option<String>,
+    /// The operation `ops_line` is about, for its "Cancel".
+    ops_id: Option<u64>,
     ops_failure: u64,
     /// Whether a file operation was running at the last Status Center change (the bin's icon is read again when this turns off).
     pub(super) ops_busy: bool,
@@ -644,6 +646,7 @@ impl DesktopView {
             label_layout: HashMap::new(),
             touched: false,
             ops_line: None,
+            ops_id: None,
             ops_busy: false,
             ops_failure: 0,
             save_task: None,
@@ -1164,6 +1167,7 @@ impl DesktopView {
     fn on_ops(&mut self, ops: &Entity<crate::status_center::Ops>, cx: &mut Context<Self>) {
         let g = ops.read(cx).glance();
         let busy = g.running.is_some();
+        self.ops_id = ops.read(cx).newest_running().map(|r| r.0);
         self.ops_line = g.running.map(|(title, pct)| match pct {
             Some(p) => format!("{title} {}", crate::i18n::pct(p as f32)),
             None => title,
@@ -1776,7 +1780,45 @@ impl DesktopView {
                 .w(px(w))
                 .flex()
                 .justify_center()
-                .child(div().px_3().py_1().rounded(px(6.)).bg(black(0.62)).text_xs().text_color(color).child(text))
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .rounded(px(6.))
+                        .bg(black(0.62))
+                        .text_xs()
+                        .text_color(color)
+                        .child(text)
+                        .children(self.ops_cancel(white(0.14), white(1.0)).filter(|_| self.notice.is_none())),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// "Cancel" beside the running operation (issue 9393): an operation started on the desktop is in no window's Status Center, so a
+    /// long one could not be stopped at all.
+    fn ops_cancel(&self, fill: Hsla, text: Hsla) -> Option<AnyElement> {
+        let id = self.ops_id?;
+        Some(
+            div()
+                .id("desktop-op-cancel")
+                .flex_shrink_0()
+                .px_2()
+                .rounded(px(4.))
+                .bg(fill)
+                .text_color(text)
+                .cursor_pointer()
+                // (a press on the desktop's empty place would begin a selection)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    if let Some(ops) = cx.try_global::<crate::status_center::OpsGlobal>().map(|g| g.0.clone()) {
+                        ops.update(cx, |o, cx| o.cancel_op(id, cx));
+                    }
+                })
+                .child(t!("İptal"))
                 .into_any_element(),
         )
     }
@@ -1817,7 +1859,7 @@ impl DesktopView {
             bar = bar.child(piece(n.clone(), p.danger));
         }
         if let Some(l) = &self.ops_line {
-            bar = bar.child(piece(l.clone(), p.accent));
+            bar = bar.child(piece(l.clone(), p.accent)).children(self.ops_cancel(p.divider, p.text));
         }
         if let Some(n) = &self.load_note {
             bar = bar.child(piece(n.clone(), p.text_secondary));

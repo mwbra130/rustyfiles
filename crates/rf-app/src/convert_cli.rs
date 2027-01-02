@@ -341,7 +341,8 @@ fn convert_all(job: &Job, files: &[PathBuf]) -> Vec<(bool, String)> {
         }
         Target::Document(to) => {
             let pictures: Vec<PathBuf> = if to == DocFormat::Pdf { files.iter().filter(|f| rf_convert::is_picture(&ext(f))).cloned().collect() } else { Vec::new() };
-            for f in files.iter().filter(|f| !pictures.contains(f)) {
+            let picture_set: std::collections::HashSet<&PathBuf> = pictures.iter().collect();
+            for f in files.iter().filter(|f| !picture_set.contains(f)) {
                 document(f, to, &mut lines);
             }
             // pictures into a PDF: one with a page a picture, or a PDF each
@@ -353,12 +354,15 @@ fn convert_all(job: &Job, files: &[PathBuf]) -> Vec<(bool, String)> {
                 } else {
                     match rf_win::convert_documents::pictures_to_pdf(&pictures, &options, &never, &|_, _, _| {}) {
                         Ok(Some(made)) => {
-                            let mut sorted = pictures.clone();
-                            sorted.sort_by(|a, b| rf_convert::natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy()));
+                            // Each file name is converted once for the sort, not once per comparison.
+                            let mut sorted: Vec<(String, &PathBuf)> =
+                                pictures.iter().map(|p| (p.file_name().unwrap_or_default().to_string_lossy().into_owned(), p)).collect();
+                            sorted.sort_by(|a, b| rf_convert::natural_cmp(&a.0, &b.0));
                             for (src, why) in &made.skipped {
                                 lines.push((false, format!("{}: {why}", src.display())));
                             }
-                            let used: Vec<String> = sorted.iter().filter(|p| !made.skipped.iter().any(|(s, _)| s == *p)).map(|p| p.display().to_string()).collect();
+                            let skipped: std::collections::HashSet<&PathBuf> = made.skipped.iter().map(|(s, _)| s).collect();
+                            let used: Vec<String> = sorted.iter().filter(|(_, p)| !skipped.contains(p)).map(|(_, p)| p.display().to_string()).collect();
                             let pages = if made.pages == 1 { "1 page".to_string() } else { format!("{} pages", made.pages) };
                             lines.push((true, format!("{} -> {} ({pages})", used.join(", "), made.path.display())));
                         }

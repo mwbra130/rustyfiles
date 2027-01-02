@@ -135,6 +135,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let Organizer { file, problem, blocked } = cx.global::<Organizer>();
     let (rules, auto_on, problem, blocked) = (file.rules.clone(), file.auto_enabled, problem.clone(), *blocked);
     let protected = super::protected();
+    let real_protected = super::real_places(&protected);
 
     let mut out: Vec<AnyElement> = Vec::new();
     if let Some(pr) = &problem {
@@ -183,7 +184,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     }
     let n = rules.len();
     for (i, r) in rules.iter().enumerate() {
-        let refusal = super::refusal(&protected, &r.folder, r.subfolders).map(|w| w.text());
+        let refusal = super::refusal_with_real(&protected, &real_protected, &r.folder, r.subfolders).map(|w| w.text());
         out.push(rule_card(p, r, i == 0, i + 1 == n, refusal, cx));
     }
     out

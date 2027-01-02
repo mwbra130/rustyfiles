@@ -140,6 +140,8 @@ pub struct EditorView {
     /// needs the window).
     pending_dest: Option<String>,
     protected: ProtectedPaths,
+    /// The protected places' real paths, resolved once when the editor opens (the render checks every frame).
+    real_protected: ProtectedPaths,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -187,6 +189,8 @@ impl EditorView {
         }
         name.update(cx, |s, cx| s.focus(window, cx));
         let focus = cx.focus_handle();
+        let protected = super::protected();
+        let real_protected = super::real_places(&protected);
         let mut me = Self {
             id: rule.id,
             enabled: rule.enabled,
@@ -201,7 +205,8 @@ impl EditorView {
             error: None,
             samples: Vec::new(),
             pending_dest: None,
-            protected: super::protected(),
+            protected,
+            real_protected,
             focus,
             _subs: subs,
             _tasks: Vec::new(),
@@ -309,7 +314,7 @@ impl EditorView {
             auto: self.auto,
         };
         rule.validate().map_err(|p| problem_text(&p))?;
-        if let Some(why) = super::refusal(&self.protected, &rule.folder, rule.subfolders) {
+        if let Some(why) = super::refusal_with_real(&self.protected, &self.real_protected, &rule.folder, rule.subfolders) {
             return Err(crate::i18n::td(why.text()));
         }
         // a fixed destination in a protected place (Windows, Program Files, AppData ...)
@@ -545,7 +550,7 @@ impl Render for EditorView {
         }
 
         // --- folder
-        let refusal = self.folder.as_ref().and_then(|f| super::refusal(&self.protected, f, self.subfolders));
+        let refusal = self.folder.as_ref().and_then(|f| super::refusal_with_real(&self.protected, &self.real_protected, f, self.subfolders));
         let folder_row = h_flex()
             .gap_2()
             .items_center()

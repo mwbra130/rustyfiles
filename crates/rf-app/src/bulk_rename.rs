@@ -85,13 +85,26 @@ fn card_width(name_w: f32, free: f32) -> f32 {
 
 /// The width of the longest of `names` in the list. Only the few with the most letters are measured: a selection can hold thousands.
 fn longest_name(names: &[String], window: &Window, cx: &App) -> f32 {
-    let mut longest: Vec<(usize, &String)> = names.iter().map(|n| (n.chars().count(), n)).collect();
-    longest.sort_unstable_by_key(|(len, _)| std::cmp::Reverse(*len));
     let mut style = window.text_style();
     style.font_family = cx.global::<rf_ui::Theme>().font_family.clone();
     style.font_weight = FontWeight::MEDIUM;
     let text_sm = window.rem_size() * 0.875;
-    longest.iter().take(8).map(|(_, n)| f32::from(window.text_system().layout_line(n.as_str(), text_sm, &[style.to_run(n.len())], None).width)).fold(0., f32::max)
+    longest_eight(names).iter().map(|n| f32::from(window.text_system().layout_line(n.as_str(), text_sm, &[style.to_run(n.len())], None).width)).fold(0., f32::max)
+}
+
+/// The eight names with the most letters, longest first, ties in list order: kept as the names are
+/// read instead of sorting all of them to measure eight. Pure.
+fn longest_eight(names: &[String]) -> Vec<&String> {
+    let mut longest: Vec<(usize, &String)> = Vec::with_capacity(9);
+    for name in names {
+        let len = name.chars().count();
+        if longest.len() < 8 || len > longest.last().unwrap().0 {
+            let at = longest.partition_point(|(kept, _)| *kept >= len);
+            longest.insert(at, (len, name));
+            longest.truncate(8);
+        }
+    }
+    longest.into_iter().map(|(_, name)| name).collect()
 }
 
 pub struct BulkRename {
@@ -998,7 +1011,7 @@ impl Render for BulkRename {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{CARD_W, Tab, TabFocus, can_bulk_rename, card_width, next_row, rename_all, retyped, shown_name, tab_focus_target};
+    use super::{CARD_W, Tab, TabFocus, can_bulk_rename, card_width, longest_eight, next_row, rename_all, retyped, shown_name, tab_focus_target};
     use rf_core::rename::RenameItem;
 
     /// Issue 7318: what a row of the Manual tab holds when the extension is renamed too, and when not.
@@ -1020,6 +1033,11 @@ mod tests {
         assert_eq!(card_width(500., 1920.), 1140.);
         assert_eq!(card_width(1500., 1920.), 1872.);
         assert_eq!(card_width(500., 600.), CARD_W);
+        let names: Vec<String> = ["a", "abcd", "ab", "abcde", "abc", "abcdef", "abcdefg", "abcdefgh", "abcdefghi", "abcdefghij", "abcdefghijk"]
+            .iter().map(|n| n.to_string()).collect();
+        let longest: Vec<&str> = longest_eight(&names).iter().map(|n| n.as_str()).collect();
+        assert_eq!(longest, ["abcdefghijk", "abcdefghij", "abcdefghi", "abcdefgh", "abcdefg", "abcdef", "abcde", "abcd"]);
+        assert!(longest_eight(&[]).is_empty());
     }
 
     #[test]

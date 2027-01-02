@@ -36,12 +36,12 @@ impl Workspace {
         }
         let list: Vec<SidebarGroup> = s.sidebar_groups.clone();
         let names = s.pinned_names.clone();
+        let opens_on_hover = s.sidebar_rail_opens_on_hover;
         let mut active_shown = false;
         let count = list.len();
         for (gi, g) in list.into_iter().enumerate() {
             col = col.child(self.group_heading(gi, count, &g, rail, rail_peek, p, cx));
-            // folded, its rows are not made at all (as the other sections'); not on the rail, which has no heading to open them with
-            if g.folded && !rail {
+            if sidebar_section_folded(rail, opens_on_hover, g.folded) {
                 continue;
             }
             let named: Vec<(String, &Path)> = g.folders.iter().map(|f| (crate::places::group_folder_title(f, &names), f.as_path())).collect();

@@ -1001,7 +1001,8 @@ impl Render for PreviewView {
                 let action_base = if tip.is_empty() { action_base } else { rf_ui::a11y::menu_button(action_base, tip.clone(), enabled) };
                 bar = bar.child(action_base.w(px(width)).h(px((bar_h - 2.).max(0.)))
                     .flex().items_center().justify_center().rounded(px(6.)).overflow_hidden()
-                    .when(!tip.is_empty(), |d| d.tooltip(move |_, cx| rf_ui::tooltip::text(tip.clone(), cx)))
+                    // (no tooltip: Windows draws the window's picture over everything in the card, so a tooltip lay behind it with a
+                    // few letters looking out, issue 9379; a screen reader still gets the button's name)
                     .when(!enabled, |d| d.opacity(0.42))
                     .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(card_hot))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {

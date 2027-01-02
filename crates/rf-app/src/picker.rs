@@ -1312,6 +1312,17 @@ fn valid_save_target(target: &Path) -> bool {
     })
 }
 
+/// Whether the folder a file is to be saved in is surely not there. One that cannot be asked about (no permission, a server that does
+/// not answer) is left to the app. A name that ends in a slash is a folder's itself ("Invoices\").
+fn save_folder_missing(target: &Path) -> bool {
+    let names_folder = target.to_string_lossy().ends_with(std::path::is_separator);
+    let dir = if names_folder { Some(target) } else { target.parent() };
+    dir.is_some_and(|dir| match std::fs::metadata(dir) {
+        Ok(found) => !found.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    })
+}
+
 pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(s) = ws.picker() else { return };
     s.suggest.take();
@@ -1433,6 +1444,11 @@ fn accept_as_typed(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Wor
             // browser, which saved nothing and said nothing; a colon even names an NTFS stream)
             if !valid_save_target(&target) {
                 return tell(t!("Dosya adı şu karakterleri içeremez: \\ / : * ? \" < > | ve nokta ile bitemez."), window, cx);
+            }
+            // The dialog stays open, as Windows' own does (with FOS_PATHMUSTEXIST off too): the app was given a file in a folder that is
+            // not there, and had to cope with that after the dialog was gone.
+            if save_folder_missing(&target) {
+                return tell(t!("Klasör bulunamadı. Yolu denetleyin."), window, cx);
             }
             let typed_ext = target.extension().map(|e| e.to_string_lossy().into_owned());
             if adds_type_ext(typed_ext.as_deref(), &s.patterns(), rf_win::shell::is_known_ext)
@@ -1683,7 +1699,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, strip
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{SUGGESTED, adds_type_ext, folder_choice, name_after_folder, names_text, parse_names, renamed_for_type, resolve, save_ext, suggested, typed_shortcut, valid_save_target};
+    use super::{SUGGESTED, adds_type_ext, folder_choice, name_after_folder, names_text, parse_names, renamed_for_type, resolve, save_ext, save_folder_missing, suggested, typed_shortcut, valid_save_target};
 
     /// A name typed into the file name box may be a shortcut's (a folder of shortcuts to get around with, as in Windows' own
     /// dialog): "Projects" names "Projects.lnk" when there is one, and "Projects.lnk" itself; a path too.
@@ -1698,6 +1714,18 @@ mod tests {
         assert_eq!(of("voice"), Vec::<String>::new(), "only from the beginning");
         assert_eq!(of(" "), Vec::<String>::new());
         assert_eq!(suggested((0..20).map(|_| ("a", false)), "A").len(), SUGGESTED);
+    }
+
+    #[test]
+    fn a_file_cannot_be_saved_in_a_folder_that_is_not_there() {
+        let dir = std::env::temp_dir().join(format!("rf-save-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plan.txt"), "a file").unwrap();
+        assert!(!save_folder_missing(&dir.join("new.txt")), "the folder is there, the file need not be");
+        assert!(save_folder_missing(&dir.join("Invoices").join("new.txt")));
+        assert!(save_folder_missing(&dir.join("Invoices/")), "the folder itself, not a file named so");
+        assert!(save_folder_missing(&dir.join("plan.txt").join("new.txt")), "a file is no folder to save in");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

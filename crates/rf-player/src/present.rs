@@ -1,7 +1,7 @@
 //! Video çizimi: D3D11, sahipli pencerede flip modeli takas zinciri. YUV→RGB dönüşümü piksel
 //! gölgelendiricisinde (BT.601/709/2020, sınırlı/tam aralık); en-boy korunur, kenarlar siyah.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, anyhow};
 use filmcraft_color::{Matrix, Range};
@@ -145,6 +145,9 @@ struct Gpu {
     cb: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     textures: Option<Textures>,
+    /// The planes already in the textures, held so their identity cannot be reused by a new frame:
+    /// a redraw of the same frame (resize, repaint) does not upload them again.
+    uploaded: Option<Planes>,
 }
 
 fn create_device(kind: D3D_DRIVER_TYPE) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -154,6 +157,17 @@ fn create_device(kind: D3D_DRIVER_TYPE) -> windows::core::Result<(ID3D11Device, 
         D3D11CreateDevice(None, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))?;
     }
     Ok((device.unwrap(), ctx.unwrap()))
+}
+
+/// Whether two plane sets are the very same allocations, so their contents are the same.
+fn same_planes(a: &Planes, b: &Planes) -> bool {
+    match (a, b) {
+        (Planes::Yuv8 { planes: x, .. }, Planes::Yuv8 { planes: y, .. }) => x.iter().zip(y).all(|(p, q)| Arc::ptr_eq(p, q)),
+        (Planes::Yuv16 { planes: x, .. }, Planes::Yuv16 { planes: y, .. }) => x.iter().zip(y).all(|(p, q)| Arc::ptr_eq(p, q)),
+        (Planes::Rgba8(x), Planes::Rgba8(y)) => Arc::ptr_eq(x, y),
+        (Planes::RgbaF32(x), Planes::RgbaF32(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
 }
 
 impl Gpu {
@@ -183,7 +197,7 @@ impl Gpu {
             };
             let mut sampler = None;
             device.CreateSamplerState(&sd, Some(&mut sampler))?;
-            Ok(Gpu { device, ctx, vs: vs.unwrap(), ps: ps.unwrap(), cb: cb.unwrap(), sampler: sampler.unwrap(), textures: None })
+            Ok(Gpu { device, ctx, vs: vs.unwrap(), ps: ps.unwrap(), cb: cb.unwrap(), sampler: sampler.unwrap(), textures: None, uploaded: None })
         }
     }
 
@@ -242,6 +256,9 @@ impl Gpu {
             Planes::RgbaF32(_) => 3,
         };
         let key = (w, h, kind);
+        if self.textures.as_ref().is_some_and(|t| t.key == key) && self.uploaded.as_ref().is_some_and(|u| same_planes(u, &frame.planes)) {
+            return Ok(());
+        }
         if self.textures.as_ref().is_none_or(|t| t.key != key) {
             let mut tex = Vec::new();
             let mut views = Vec::new();
@@ -260,6 +277,7 @@ impl Gpu {
             }
             unsafe { self.ctx.UpdateSubresource(&t.tex[i], 0, None, *ptr as *const _, pitch, 0) };
         }
+        self.uploaded = Some(frame.planes.clone());
         Ok(())
     }
 

@@ -387,7 +387,15 @@ impl ClusterCode {
 
 /// Builds the codes for `num_contexts` contexts from all the tokens that will be coded with them.
 pub fn build_codes(num_contexts: usize, streams: &[&[Token]]) -> Codes {
-    let t = xlogx_table();
+    // counts past the shared table would pay a log2 per clustering comparison; cover the
+    // counts this call can reach (up to a cap) with a table of its own, same formula
+    let tokens: usize = streams.iter().map(|s| s.len()).sum();
+    let owned: Vec<f32> = if tokens >= 8192 {
+        (0..=(tokens.min(1 << 20) as u32)).map(|c| if c == 0 { 0.0 } else { c as f32 * (c as f32).log2() }).collect()
+    } else {
+        Vec::new()
+    };
+    let t: &[f32] = if owned.is_empty() { xlogx_table() } else { &owned };
     // Counts for the contexts in use, found through a slot table (most contexts are never used).
     let mut slot = vec![u16::MAX; num_contexts];
     let mut used: Vec<(usize, [u32; ALPHA])> = Vec::new();

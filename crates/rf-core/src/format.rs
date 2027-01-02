@@ -264,8 +264,10 @@ pub fn size(bytes: u64) -> String {
 pub fn size_in_step(bytes: u64, step: Option<usize>) -> String {
     let Some(step) = step else { return size(bytes) };
     let decimal = DECIMAL.load(Ordering::Relaxed);
-    let own = UNITS.read().ok().and_then(|g| g.clone());
-    fixed_in(bytes, step, ENGLISH.load(Ordering::Relaxed), decimal, !decimal && IEC.load(Ordering::Relaxed), own.as_ref())
+    // formatted under the read guard: the unit table is not cloned out for every size shown
+    let guard = UNITS.read().ok();
+    let own = guard.as_ref().and_then(|g| g.as_ref());
+    fixed_in(bytes, step, ENGLISH.load(Ordering::Relaxed), decimal, !decimal && IEC.load(Ordering::Relaxed), own)
 }
 
 /// KB are whole and rounded up, as File Explorer's Size column has them; MB and GB have two decimals, rounded up too, so that a small
@@ -283,7 +285,7 @@ fn fixed_in(bytes: u64, step: usize, en: bool, decimal: bool, iec: bool, own: Op
     let base: u128 = if decimal { 1000 } else { 1024 };
     let n = (u128::from(bytes) * parts).div_ceil(base.pow(step as u32));
     let digits = (n / parts).to_string();
-    let mut s = String::new();
+    let mut s = String::with_capacity(digits.len() + digits.len() / 3 + 8);
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i) % 3 == 0 {
             s.push(group);
@@ -291,9 +293,12 @@ fn fixed_in(bytes: u64, step: usize, en: bool, decimal: bool, iec: bool, own: Op
         s.push(c);
     }
     if parts > 1 {
-        s.push_str(&format!("{mark}{:02}", n % parts));
+        use std::fmt::Write as _;
+        let _ = write!(s, "{mark}{:02}", n % parts);
     }
-    format!("{s} {unit}")
+    s.push(' ');
+    s.push_str(unit);
+    s
 }
 
 /// The names of the units, bytes first.
@@ -309,12 +314,13 @@ fn unit_names(en: bool, iec: bool, own: Option<&Units>) -> [&'static str; 6] {
 /// The interface language's name of one unit for a list of round sizes ("100 MB", "100 Mo" in French): 1 KB, 2 MB, 3 GB. The usual
 /// name also where the IEC ones are chosen, as these lists have always had it. Pure but for the language.
 pub fn unit_name(step: usize) -> &'static str {
-    unit_names(true, false, UNITS.read().ok().and_then(|g| g.clone()).as_ref())[step.min(5)]
+    let guard = UNITS.read().ok();
+    unit_names(true, false, guard.as_ref().and_then(|g| g.as_ref()))[step.min(5)]
 }
 
 fn size_with(bytes: u64, en: bool, decimal: bool, iec: bool) -> String {
-    let own = UNITS.read().ok().and_then(|g| g.clone());
-    size_in(bytes, en, decimal, iec, own.as_ref())
+    let guard = UNITS.read().ok();
+    size_in(bytes, en, decimal, iec, guard.as_ref().and_then(|g| g.as_ref()))
 }
 
 fn size_in(bytes: u64, en: bool, decimal: bool, iec: bool, own: Option<&Units>) -> String {
@@ -328,7 +334,10 @@ fn size_in(bytes: u64, en: bool, decimal: bool, iec: bool, own: Option<&Units>) 
             "octets" if bytes < 2 => "octet",
             other => other,
         };
-        return format!("{bytes} {word}");
+        let mut s = String::with_capacity(24);
+        use std::fmt::Write as _;
+        let _ = write!(s, "{bytes} {word}");
+        return s;
     }
     let mut v = bytes as f64;
     let mut u = 0;
@@ -352,20 +361,30 @@ fn size_in(bytes: u64, en: bool, decimal: bool, iec: bool, own: Option<&Units>) 
     } else {
         (v * 100.0).round() / 100.0
     };
-    let s = if v >= 100.0 {
-        format!("{v:.0}")
+    // one string for the whole size: the number is written into it, its point swapped in place, the unit appended
+    let mut s = String::with_capacity(24);
+    use std::fmt::Write as _;
+    let _ = if v >= 100.0 {
+        write!(s, "{v:.0}")
     } else if v >= 10.0 {
-        format!("{v:.1}")
+        write!(s, "{v:.1}")
     } else {
-        format!("{v:.2}")
+        write!(s, "{v:.2}")
     };
-    let s = match own {
-        Some(o) if o.mark != '.' => s.replace('.', &o.mark.to_string()),
-        Some(_) => s,
-        None if en => s,
-        None => s.replace('.', ","),
+    let mark = match own {
+        Some(o) => o.mark,
+        None if en => '.',
+        None => ',',
     };
-    format!("{s} {}", units[u])
+    if mark != '.' {
+        if let Some(pos) = s.find('.') {
+            let mut buf = [0u8; 4];
+            s.replace_range(pos..pos + 1, mark.encode_utf8(&mut buf));
+        }
+    }
+    s.push(' ');
+    s.push_str(units[u]);
+    s
 }
 
 #[cfg(test)]

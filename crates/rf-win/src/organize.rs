@@ -124,10 +124,27 @@ pub struct Report {
     pub cancelled: bool,
 }
 
+/// Terminal summary of a run, used to decide whether follow-up work should be scheduled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RunOutcome {
+    pub cancelled: bool,
+    pub completed_count: usize,
+    pub deferred_by_cap: usize,
+}
+
 impl Report {
     /// Files to look at again later (in use, changed a moment ago).
     pub fn retry_later(&self) -> Vec<PathBuf> {
         self.skipped.iter().filter(|s| s.why.retry_later()).map(|s| s.path.clone()).collect()
+    }
+
+    /// Terminal summary of the run.
+    pub fn outcome(&self) -> RunOutcome {
+        RunOutcome {
+            cancelled: self.cancelled,
+            completed_count: self.record.count(),
+            deferred_by_cap: self.deferred_by_cap,
+        }
     }
 }
 

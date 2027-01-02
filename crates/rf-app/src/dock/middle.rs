@@ -172,6 +172,11 @@ fn wheel_target(s: Option<&Settings>, running: bool) -> WheelTarget {
     }
 }
 
+/// Whether the wheel anywhere over the middle island turns the system's overall volume (issue 3770).
+fn scroll_volume_anywhere_on(s: Option<&Settings>) -> bool {
+    s.is_some_and(|s| s.dock_scroll_volume_anywhere)
+}
+
 /// What a middle click on an app's icon does (issue 4209).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MiddleClick {
@@ -602,6 +607,8 @@ impl MiddleIsland {
             let all: Vec<PinnedApp> = left_own.iter().chain(pins.iter()).cloned().collect();
             split_own_left(model::merge(&all, groups, foreground), own_n)
         };
+        let of_pins = items.iter().filter_map(|i| if let DockItem::App(a) = i { Some(a) } else { None });
+        super::jump_source::learn_ids(left_own.iter().chain(pins.iter()), of_pins.chain(left.iter()), cx);
         // what the user left out of the island or wants a line in (Settings › Dock)
         if let Some(s) = cx.try_global::<Settings>() {
             let hidden = hidden_places(s, self.mon.is_home());
@@ -1143,7 +1150,7 @@ impl MiddleIsland {
     }
 
     /// The pins given to one screen, told apart for this dock: the ones it holds, and the ones another dock holds.
-    fn screen_pins(&self, cx: &App) -> (Vec<PinnedApp>, Vec<PinnedApp>) {
+    fn screen_pins(&self, cx: &App) -> (Vec<&PinnedApp>, Vec<&PinnedApp>) {
         // (a dock that is still being made is not in the host's list and has no name yet: until it is, it holds none of them)
         let name = host::monitor_name_on(self.mon, cx);
         split_given(&self.given, self.mon.is_home(), name.as_deref(), pins_main_only(cx))
@@ -1325,7 +1332,36 @@ impl MiddleIsland {
         }
         let Some(DockItem::App(a)) = self.items.get(ix) else { return };
         let a = a.clone();
+        if wheel_target(cx.try_global::<Settings>(), a.running()) != WheelTarget::None {
+            cx.stop_propagation();
+        }
         self.app_scrolled(&a, ev, cx);
+    }
+
+    /// The wheel over the middle island outside an app icon (empty glass, separators, places): turns the system's overall volume
+    /// when `dock_scroll_volume_anywhere` is enabled (issue 3770).
+    fn island_scrolled(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.drag.is_some() || !scroll_volume_anywhere_on(cx.try_global::<Settings>()) {
+            return;
+        }
+        let lines = match ev.delta {
+            ScrollDelta::Lines(p) => if p.y != 0.0 { p.y } else { p.x },
+            ScrollDelta::Pixels(p) => f32::from(p.y) / WHEEL_PX_PER_LINE,
+        };
+        if !self.vol_rest.0.is_empty() {
+            self.vol_rest = (String::new(), 0.0);
+        }
+        let notches = rf_win::appvolume::take_notches(&mut self.vol_rest.1, rf_win::appvolume::notches_of_lines(lines, rf_win::appvolume::wheel_lines()));
+        if notches == 0 {
+            return;
+        }
+        let step = super::right::wheel_step(cx.try_global::<Settings>(), true);
+        if let Some(right) = host::right_island_on(super::host::MonId::HOME, cx)
+            && right.update(cx, |r, cx| r.volume_on_bar(notches, step, cx))
+        {
+            return;
+        }
+        let _ = super::right::turn_system_volume(notches, step, true);
     }
 
     /// The wheel over an app's icon, here or on the left island: its launchers are drawn from this island's list, and a level turned
@@ -2188,7 +2224,13 @@ fn format_task_title(win_title: Option<&str>, app_name: &str) -> String {
         return app_name.to_string();
     };
     let app = app_name.trim();
-    if app.is_empty() || wt.to_lowercase().contains(&app.to_lowercase()) {
+    // The common case needs no lowercased copies of both strings to test containment.
+    let contains = if wt.is_ascii() && app.is_ascii() {
+        !app.is_empty() && wt.as_bytes().windows(app.len()).any(|w| w.eq_ignore_ascii_case(app.as_bytes()))
+    } else {
+        wt.to_lowercase().contains(&app.to_lowercase())
+    };
+    if app.is_empty() || contains {
         wt.to_string()
     } else {
         format!("{wt} - {app}")
@@ -2606,7 +2648,9 @@ impl Render for MiddleIsland {
                             d.child(div().absolute().bottom(u(-1.0)).right(u(-1.0)).size(u(r)).rounded_full().bg(look::attention_dot().hsla()).border(u(1.0)).border_color(gpui::hsla(0., 0., 1., 0.9)))
                         });
                     let hover_bg = pal.hover_fill().hsla();
-                    rf_ui::a11y::toggle_button(div().id(("dock-item", ix)), task_button_title(item, &self.last_groups, self.last_foreground), in_front)
+                    // Worked out once per cell: the accessibility label and the visible title are the same words.
+                    let title = task_button_title(item, &self.last_groups, self.last_foreground);
+                    rf_ui::a11y::toggle_button(div().id(("dock-item", ix)), title.clone(), in_front)
                         .absolute()
                         .left(u(0.0))
                         .bottom(u(task_foot))
@@ -2634,7 +2678,7 @@ impl Render for MiddleIsland {
                                     .text_size(u(title_size))
                                     .text_color(if in_front { pal.text().hsla() } else { pal.text_secondary().hsla() })
                                     .when(in_front, |d| d.font_weight(gpui::FontWeight::MEDIUM))
-                                    .child(task_button_title(item, &self.last_groups, self.last_foreground)),
+                                    .child(title),
                             )
                         })
                         .when_some(hud, |d, (glyph, text, fill)| {
@@ -2982,6 +3026,7 @@ impl Render for MiddleIsland {
                         me.pointer_moved(x, strength, ev.pressed_button.is_some(), cx);
                     }))
                     .on_mouse_down(MouseButton::Right, cx.listener(|me, _, _, cx| me.right_down(cx)))
+                    .on_scroll(cx.listener(|me, ev: &ScrollEvent, _, cx| me.island_scrolled(ev, cx)))
                     .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_right_click(ev.position, ev.modifiers.shift, cx)))
                     .on_mouse_up(MouseButton::Middle, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.row_middle_click(ev.position, cx)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.pressed_at(ev.position, ev.click_count, cx)))
@@ -3171,8 +3216,8 @@ fn split_own_left(mut items: Vec<DockItem>, n: usize) -> (Vec<DockItem>, Vec<rf_
 
 /// The pins a dock merges its windows with: the whole list less the pins another screen's dock holds (`elsewhere`). The list itself when
 /// there are none, which is nearly always: this runs at every change of the windows.
-fn pins_here<'a>(pins: &'a [PinnedApp], elsewhere: &[PinnedApp]) -> std::borrow::Cow<'a, [PinnedApp]> {
-    if elsewhere.is_empty() { pins.into() } else { pins.iter().filter(|p| !elsewhere.contains(p)).cloned().collect() }
+fn pins_here<'a>(pins: &'a [PinnedApp], elsewhere: &[&PinnedApp]) -> std::borrow::Cow<'a, [PinnedApp]> {
+    if elsewhere.is_empty() { pins.into() } else { pins.iter().filter(|p| !elsewhere.iter().any(|e| *e == *p)).cloned().collect() }
 }
 
 /// Settings › Dock › "Pinned apps on the main screen only" (`dock_pins_main_only`, issue 1644).
@@ -3184,12 +3229,20 @@ fn pins_main_only(cx: &App) -> bool {
 /// one on the monitor `name`: the ones it holds, and the ones another dock holds. With the pins on the main screen only
 /// (`main_only`, issue 1644) none of either: that setting says where every pin is, the ones given to another screen too, so the
 /// main dock has the whole list and the others have no idle pin. The screens stay in the file for when it is switched off.
-fn split_given(given: &[(PinnedApp, Option<String>)], home: bool, name: Option<&str>, main_only: bool) -> (Vec<PinnedApp>, Vec<PinnedApp>) {
+fn split_given<'a>(given: &'a [(PinnedApp, Option<String>)], home: bool, name: Option<&str>, main_only: bool) -> (Vec<&'a PinnedApp>, Vec<&'a PinnedApp>) {
     if main_only {
         return (Vec::new(), Vec::new());
     }
-    let (here, elsewhere): (Vec<_>, Vec<_>) = given.iter().cloned().partition(|(_, dock)| if home { dock.is_none() } else { dock.is_some() && dock.as_deref() == name });
-    (here.into_iter().map(|(pin, _)| pin).collect(), elsewhere.into_iter().map(|(pin, _)| pin).collect())
+    // borrowed, not cloned: this runs at every change of the windows, and a pin is several strings
+    let (mut here, mut elsewhere) = (Vec::new(), Vec::new());
+    for (pin, dock) in given {
+        if if home { dock.is_none() } else { dock.is_some() && dock.as_deref() == name } {
+            here.push(pin);
+        } else {
+            elsewhere.push(pin);
+        }
+    }
+    (here, elsewhere)
 }
 
 /// Whether an app of the island is this pin's (`model::merge` gives a pin's app the pin's name and what it starts).
@@ -3305,6 +3358,7 @@ mod tests {
     fn task_button_title_shows_window_title_and_app_name() {
         assert_eq!(format_task_title(Some("notes.rs - Visual Studio Code"), "Visual Studio Code"), "notes.rs - Visual Studio Code");
         assert_eq!(format_task_title(Some("draft.md"), "Notepad"), "draft.md - Notepad");
+        assert_eq!(format_task_title(Some("DRAFT.MD - notepad"), "Notepad"), "DRAFT.MD - notepad");
         assert_eq!(format_task_title(Some("   "), "Explorer"), "Explorer");
         assert_eq!(format_task_title(None, "Explorer"), "Explorer");
     }
@@ -3415,7 +3469,8 @@ mod tests {
         let pin = |id: &str| PinnedApp { name: id.into(), aumid: Some(id.into()), exe: None, launch: Launch::Packaged(id.into()), icon: IconSource::Packaged(id.into()) };
         let task = |hwnd: isize, id: &str| Task { hwnd, title: id.into(), pid: hwnd as u32, exe: None, app_id: Some(id.into()), minimized: false, relaunch: None };
         let apps = |items: &[DockItem]| items.iter().filter_map(|i| match i { DockItem::App(a) => Some((a.key.clone(), a.pinned)), _ => None }).collect::<Vec<_>>();
-        let (pins, elsewhere) = (vec![pin("a"), pin("b"), pin("c")], [pin("b")]);
+        let elsewhere_pin = pin("b");
+        let (pins, elsewhere) = (vec![pin("a"), pin("b"), pin("c")], [&elsewhere_pin]);
         // "b" is another screen's: idle it is not on this dock; a window of it here is a running app after the pinned ones, not the pin
         assert_eq!(apps(&model::merge(&pins_here(&pins, &elsewhere), Vec::new(), 0)), [("a".to_string(), true), ("c".to_string(), true)]);
         let open = vec![("b".to_string(), vec![task(2, "b")])];
@@ -3449,7 +3504,7 @@ mod tests {
         assert!(shown(false, Some("right"), true).is_empty());
         // and no pin counts as this screen's while it is on: the menu's screen rows have nothing to say
         assert_eq!(super::split_given(&given, false, Some("left"), true), (Vec::new(), Vec::new()));
-        assert_eq!(super::split_given(&given, false, Some("left"), false), (vec![pin("b")], vec![pin("c")]));
+        assert_eq!(super::split_given(&given, false, Some("left"), false), (vec![&pin("b")], vec![&pin("c")]));
     }
 
     #[test]
@@ -3677,6 +3732,10 @@ mod tests {
         assert_eq!(wheel_target(Some(&s(false, false)), true), WheelTarget::None, "both off: nothing turns");
         assert_eq!(wheel_target(Some(&s(false, false)), false), WheelTarget::None);
         assert_eq!(Settings::default().dock_scroll_volume_overall, false, "the new switch is off until asked for");
+        assert_eq!(Settings::default().dock_scroll_volume_anywhere, false, "the new switch is off until asked for");
+        assert!(!super::scroll_volume_anywhere_on(None));
+        assert!(!super::scroll_volume_anywhere_on(Some(&Settings::default())));
+        assert!(super::scroll_volume_anywhere_on(Some(&Settings { dock_scroll_volume_anywhere: true, ..Default::default() })));
     }
 
     /// What a middle click on an app's icon does: another instance as always, unless `dock_middle_click_end_task` is on and the app

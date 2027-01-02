@@ -54,7 +54,7 @@ impl Value {
             from = r.end;
         }
         result.push_str(&self.text[from..]);
-        self.text = result.into();
+        self.set_text(result.into());
         self.head = head;
         self.anchor = head;
         self.set_extra(extra);
@@ -78,9 +78,17 @@ impl InputState {
         } else {
             let key = if up { "up" } else { "down" };
             let mut newest = None;
+            // A set of heads once there are enough carets for the scan to matter:
+            // checking each new caret against every old one is quadratic.
+            let mut seen: Option<std::collections::HashSet<usize>> =
+                (all.len() > 32).then(|| all.iter().map(|&(_, b)| b).collect());
             for (_, head) in self.value.carets() {
                 let (to, _, upstream) = l.vertical(head, None, key);
-                if head != to && !all.iter().any(|&(_, b)| b == to) {
+                let known = match &mut seen {
+                    Some(seen) => !seen.insert(to),
+                    None => all.iter().any(|&(_, b)| b == to),
+                };
+                if head != to && !known {
                     all.push((to, to));
                     newest.get_or_insert((to, upstream));
                 }

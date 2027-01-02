@@ -42,13 +42,25 @@ pub fn wave(path: &Path, count: usize) -> Option<Wave> {
 fn read_whole(media: &Media, rate: u32, total: usize, out: &mut [f32]) -> Option<()> {
     let count = out.len();
     let mut at = 0;
+    let mut bin = 0;
+    let mut next = total.div_ceil(count);
     while at < total {
         let want = CHUNK.min(total - at);
         let samples = media.audio(at as i64, want, rate).ok()?;
         let channels = (samples.len() / want).max(1);
-        for (i, frame) in samples.chunks(channels).enumerate() {
-            let bin = ((at + i) * count / total).min(count - 1);
-            out[bin] = out[bin].max(loudest(frame));
+        let frames = samples.len().div_ceil(channels);
+        let mut done = 0;
+        while done < frames {
+            while at + done >= next && bin + 1 < count {
+                bin += 1;
+                next = ((bin + 1) * total).div_ceil(count);
+            }
+            let take = next.saturating_sub(at + done).min(frames - done).max(1);
+            let end = ((done + take) * channels).min(samples.len());
+            for frame in samples[done * channels..end].chunks(channels) {
+                out[bin] = out[bin].max(loudest(frame));
+            }
+            done += take;
         }
         at += want;
     }

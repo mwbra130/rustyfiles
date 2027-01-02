@@ -156,31 +156,61 @@ pub fn searching_bar(id: impl Into<ElementId>, p: &Palette) -> AnyElement {
 }
 
 /// One look at the add-on: its downloads (torrents with their piece maps), or `None` when it is not running.
+/// The downloads themselves are the proof it is alive: asking for its version first was one
+/// round trip every 600 ms that proved nothing the answers below do not.
 fn fetch(rpc: &Option<Rpc>) -> (Option<Rpc>, Option<Vec<Live>>) {
-    let rpc = rpc.clone().filter(|r| r.call("aria2.getVersion", vec![]).is_ok()).or_else(crate::hyperdownload::running);
-    let Some(r) = rpc else { return (None, None) };
-    let mut all: Vec<Value> = Vec::new();
-    for (m, p) in [("aria2.tellActive", vec![]), ("aria2.tellWaiting", vec![json!(0), json!(1000)])] {
-        // either half failing is the whole look failing: half a list would make the other
-        // half's downloads vanish as if they had finished
-        match r.call(m, p) {
-            Ok(Value::Array(a)) => all.extend(a),
-            _ => return (Some(r), None),
+    if let Some(r) = rpc {
+        if let Some(list) = fetch_from(r) {
+            return (Some(r.clone()), list);
         }
     }
-    let list = all
-        .iter()
-        .map(|v| {
-            let mut l = live_of(v);
-            if l.torrent
-                && let Ok(full) = r.call("aria2.tellStatus", vec![json!(l.gid)])
-            {
-                l.map = full.get("hdMap").and_then(Value::as_str).unwrap_or_default().to_string();
+    // the remembered add-on did not answer: look for the running one, as before
+    let Some(r) = crate::hyperdownload::running() else { return (None, None) };
+    let list = fetch_from(&r).unwrap_or(None);
+    (Some(r), list)
+}
+
+/// The downloads `r` lists: `None` when it answered neither question, so it is not there,
+/// `Some(None)` when it is there but a half of the list failed, so the list shown is kept,
+/// and `Some(Some(list))` when both halves answered. Either half failing is the whole look
+/// failing: half a list would make the other half's downloads vanish as if they had finished.
+fn fetch_from(r: &Rpc) -> Option<Option<Vec<Live>>> {
+    let mut all: Vec<Value> = Vec::new();
+    let mut answered = false;
+    let mut failed = false;
+    for (m, p) in [("aria2.tellActive", vec![]), ("aria2.tellWaiting", vec![json!(0), json!(1000)])] {
+        match r.call(m, p) {
+            Ok(Value::Array(a)) => {
+                answered = true;
+                all.extend(a);
             }
-            l
-        })
-        .collect();
-    (Some(r), Some(list))
+            // one too busy to answer in time is there, its list is just not had this look
+            Err(e) if e.starts_with("timeout") => {
+                answered = true;
+                failed = true;
+            }
+            _ => failed = true,
+        }
+    }
+    if !answered {
+        return None;
+    }
+    if failed {
+        return Some(None);
+    }
+    Some(Some(
+        all.iter()
+            .map(|v| {
+                let mut l = live_of(v);
+                if l.torrent
+                    && let Ok(full) = r.call("aria2.tellStatus", vec![json!(l.gid)])
+                {
+                    l.map = full.get("hdMap").and_then(Value::as_str).unwrap_or_default().to_string();
+                }
+                l
+            })
+            .collect(),
+    ))
 }
 
 /// What to ask about the disk `folder` is on: its drive (`C:\`), and where there are no drive letters the folder itself, since
@@ -479,8 +509,8 @@ pub fn map_bar(map: &str, total: u64, done: u64, p: &Palette) -> AnyElement {
     if map.is_empty() {
         return segment_bar(&[], total, done, p);
     }
-    let cells: Vec<f32> = map.bytes().map(|b| f32::from(b.saturating_sub(b'0').min(9)) / 9.0).collect();
-    let n = cells.len().min(MAP_CELLS).max(1);
+    let cells: Vec<f32> = map.bytes().take(MAP_CELLS).map(|b| f32::from(b.saturating_sub(b'0').min(9)) / 9.0).collect();
+    let n = cells.len().max(1);
     let mut row = h_flex().h(px(6.)).w_full().rounded_full().overflow_hidden().bg(p.divider);
     for f in cells.into_iter().take(n) {
         row = row.child(div().h_full().w(relative(1.0 / n as f32)).when(f > 0.0, |d| d.bg(ember().opacity(0.2 + 0.8 * f))));

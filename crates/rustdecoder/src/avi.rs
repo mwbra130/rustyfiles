@@ -56,10 +56,21 @@ fn chunk_at<R: Read + Seek>(r: &mut R, pos: u64) -> Result<([u8; 4], u32)> {
 }
 
 fn read_at<R: Read + Seek>(r: &mut R, pos: u64, len: usize) -> Result<Vec<u8>> {
-    let mut v = vec![0u8; len];
-    r.seek(SeekFrom::Start(pos))?;
-    r.read_exact(&mut v)?;
+    let mut v = Vec::new();
+    read_into(r, pos, len, &mut v)?;
     Ok(v)
+}
+
+/// `read_at` into a buffer the caller keeps, so scanning every sample of a long file neither
+/// allocates nor zeroes a fresh buffer per sample. A short file errors as `read_exact` did.
+fn read_into<R: Read + Seek>(r: &mut R, pos: u64, len: usize, buf: &mut Vec<u8>) -> Result<()> {
+    r.seek(SeekFrom::Start(pos))?;
+    buf.clear();
+    r.take(len as u64).read_to_end(buf)?;
+    if buf.len() != len {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer").into());
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -416,8 +427,9 @@ fn build_video<R: Read + Seek>(r: &mut R, s: &Stream, t: &mut Track) -> Result<(
     let from_content = samples.iter().all(|s| s.key);
     let mut params = Params::default();
     let mut any_key = false;
+    let mut data = Vec::new();
     for (i, smp) in samples.iter_mut().enumerate() {
-        let data = read_at(r, smp.offset, raw[i] as usize)?;
+        read_into(r, smp.offset, raw[i] as usize, &mut data)?;
         let info = scan_au(&data, hevc, &mut params);
         smp.size = info.size;
         if from_content {
@@ -456,11 +468,14 @@ fn reorder_h264<R: Read + Seek>(r: &mut R, samples: &mut [Sample], raw: &[u32], 
     let mut pocs: Vec<(usize, i32)> = Vec::with_capacity(samples.len()); // (period, poc)
     let mut period = 0usize;
     let mut started = false;
+    let mut data = Vec::new();
     for (i, smp) in samples.iter().enumerate() {
         let mut found = None;
         let mut want = raw[i].min(PEEK as u32) as usize;
         loop {
-            let Ok(data) = read_at(r, smp.offset, want) else { return };
+            if read_into(r, smp.offset, want, &mut data).is_err() {
+                return;
+            }
             for u in nal::annexb_units(&data) {
                 let Some(ty) = h264::nal_unit_type(u) else { continue };
                 match ty {

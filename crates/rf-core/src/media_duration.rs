@@ -45,12 +45,14 @@ impl MediaProbe {
 
 /// Exact duration in 100-nanosecond ticks from MP4/MOV or MKV/WebM headers, or `None` to fall back to the OS.
 pub fn duration_100ns(path: &Path) -> Option<u64> {
-    probe(path).duration_100ns
+    let Ok(mut f) = File::open(path) else { return None };
+    let Ok(md) = f.metadata() else { return None };
+    probe_reader_mode(&mut f, md.len(), true).duration_100ns
 }
 
 /// Exact duration in 100-nanosecond ticks from any seekable reader of known byte length `file_len`.
 pub fn duration_100ns_reader<R: Read + Seek>(r: &mut R, file_len: u64) -> Option<u64> {
-    probe_reader(r, file_len).duration_100ns
+    probe_reader_mode(r, file_len, true).duration_100ns
 }
 
 /// The header probe of a file; every field `None` for a container not read here.
@@ -62,6 +64,10 @@ pub fn probe(path: &Path) -> MediaProbe {
 
 /// The header probe from any seekable reader of known byte length `file_len`.
 pub fn probe_reader<R: Read + Seek>(r: &mut R, file_len: u64) -> MediaProbe {
+    probe_reader_mode(r, file_len, false)
+}
+
+fn probe_reader_mode<R: Read + Seek>(r: &mut R, file_len: u64, duration_only: bool) -> MediaProbe {
     if file_len < 16 {
         return MediaProbe::default();
     }
@@ -70,10 +76,10 @@ pub fn probe_reader<R: Read + Seek>(r: &mut R, file_len: u64) -> MediaProbe {
         return MediaProbe::default();
     }
     if head[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
-        return parse_matroska(r, file_len);
+        return parse_matroska(r, file_len, duration_only);
     }
     if matches!(&head[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot" | b"uuid") {
-        return parse_isobmff(r, file_len);
+        return parse_isobmff(r, file_len, duration_only);
     }
     MediaProbe::default()
 }
@@ -143,7 +149,7 @@ fn read_iso_box<R: Read + Seek>(r: &mut R, pos: u64, limit: u64) -> Option<([u8;
     (end <= limit && end > pos && payload <= end).then_some((kind, payload, end))
 }
 
-fn parse_isobmff<R: Read + Seek>(r: &mut R, file_len: u64) -> MediaProbe {
+fn parse_isobmff<R: Read + Seek>(r: &mut R, file_len: u64, duration_only: bool) -> MediaProbe {
     let mut pos = 0u64;
     for _ in 0..128 {
         if pos >= file_len {
@@ -151,7 +157,7 @@ fn parse_isobmff<R: Read + Seek>(r: &mut R, file_len: u64) -> MediaProbe {
         }
         let Some((kind, payload, end)) = read_iso_box(r, pos, file_len) else { break };
         if &kind == b"moov" {
-            return parse_moov(r, payload, end);
+            return parse_moov(r, payload, end, duration_only);
         }
         pos = end;
     }
@@ -174,7 +180,7 @@ fn find_iso_box<R: Read + Seek>(r: &mut R, start: u64, end: u64, want: &[u8; 4])
     None
 }
 
-fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> MediaProbe {
+fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64, duration_only: bool) -> MediaProbe {
     let mut probe = MediaProbe::default();
     let mut timescale: Option<u32> = None;
     let mut fragmented = false;
@@ -199,7 +205,7 @@ fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> MediaProbe {
                     mehd_dur = parse_mvex_mehd(r, payload, box_end);
                 }
             }
-            b"trak" => {
+            b"trak" if !duration_only => {
                 // the first video track that says anything wins; an audio track's empty tkhd
                 // size must not stand in for the picture (issue 2852)
                 let t = parse_trak(r, payload, box_end);
@@ -479,7 +485,7 @@ fn ebml_uint_at<R: Read + Seek>(r: &mut R, data: u64, elem_end: u64) -> Option<u
     read_ebml_uint(r, elem_end - data)
 }
 
-fn parse_matroska<R: Read + Seek>(r: &mut R, file_len: u64) -> MediaProbe {
+fn parse_matroska<R: Read + Seek>(r: &mut R, file_len: u64, duration_only: bool) -> MediaProbe {
     let mut probe = MediaProbe::default();
     if r.seek(SeekFrom::Start(0)).is_err() {
         return probe;
@@ -539,7 +545,7 @@ fn parse_matroska<R: Read + Seek>(r: &mut R, file_len: u64) -> MediaProbe {
                     parse_mkv_info(r, data, elem_end)
                 };
             }
-            EBML_ID_TRACKS if probe.width.is_none() && probe.height.is_none() && probe.frame_rate_milli.is_none() => {
+            EBML_ID_TRACKS if !duration_only && probe.width.is_none() && probe.height.is_none() && probe.frame_rate_milli.is_none() => {
                 let (w, h, fps) = parse_mkv_tracks(r, data, elem_end);
                 probe.width = w;
                 probe.height = h;
@@ -547,7 +553,7 @@ fn parse_matroska<R: Read + Seek>(r: &mut R, file_len: u64) -> MediaProbe {
             }
             _ => {}
         }
-        if probe.duration_100ns.is_some() && probe.width.is_some() && probe.height.is_some() && probe.frame_rate_milli.is_some() {
+        if probe.duration_100ns.is_some() && (duration_only || (probe.width.is_some() && probe.height.is_some() && probe.frame_rate_milli.is_some())) {
             break;
         }
         pos = elem_end;

@@ -360,6 +360,8 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("sidebar_tree_follow", Some(AppearanceSidebar), Child),
     p("sidebar_tree_close_others", Some(AppearanceSidebar), Child),
     p("sidebar_tree_follow_pins", Some(AppearanceSidebar), Child),
+    p("sidebar_tree_hide_profile", Some(AppearanceSidebar), Child),
+    p("sidebar_tree_per_tab", Some(AppearanceSidebar), Child),
     p("sidebar_pins_tree", Some(AppearanceSidebar), Top),
     p("sidebar_open", Some(AppearanceSidebar), State),
     p("sidebar_width", Some(AppearanceSidebar), State),
@@ -426,6 +428,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("shell_taskbar_fully_hidden", Some(Dock), Child),
     p("dock_minimize_flight", Some(Dock), Child),
     p("dock_gap_menu", Some(Dock), Top),
+    p("dock_menu_hidden", Some(Dock), Top),
     p("dock_gap_click_at_once", Some(Dock), Top),
     // 1.3 dock/look
     p("dock_backdrop_always", Some(DockLook), Top),
@@ -497,6 +500,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_calendar_weeks", Some(DockTray), Child),
     p("dock_scroll_volume", Some(DockApps), Top),
     p("dock_scroll_volume_overall", Some(DockApps), Top),
+    p("dock_scroll_volume_anywhere", Some(DockApps), Child),
     p("dock_attention_bounce", Some(DockApps), Top),
     p("dock_app_badges", Some(DockApps), Top),
     p("dock_pins_left", Some(DockApps), Top),
@@ -512,6 +516,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("shell_tray_host", Some(DockTray), Top),
     p("dock_tray_all_icons", Some(DockTray), Child),
     p("dock_tray_compact", Some(DockTray), Child),
+    p("dock_tray_wide", Some(DockTray), Child),
     p("dock_tray_two_rows", Some(DockTray), Child),
     p("dock_tray_chevron_left", Some(DockTray), Child),
     p("dock_status_order", Some(DockTray), Top),
@@ -524,12 +529,14 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_volume_mixer", Some(DockTray), Child),
     p("dock_volume_right_click_menu", Some(DockTray), Top),
     p("shell_volume_keys", Some(DockTray), Top),
+    p("shell_volume_indicator", Some(DockTray), Top),
     p("dock_hide_volume_popup", Some(DockTray), Top),
     p("dock_own_calendar", Some(DockTray), Top),
     p("dock_calendar_url", Some(DockTray), Child),
     p("dock_clock_seconds", Some(DockTray), Top),
     p("dock_clock_hide_date", Some(DockTray), Top),
     p("dock_own_notifications", Some(DockTray), Top),
+    p("dock_hide_bell", Some(DockTray), Child),
     p("dock_battery_level", Some(DockTray), Top),
     p("dock_battery_block", Some(DockTray), Child),
     p("dock_network_speed", Some(DockTray), Top),
@@ -539,6 +546,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("dock_language_hint", Some(DockTray), Top),
     // 1.3 dock/alttab
     p("shell_own_switcher", Some(DockAltTab), Hero),
+    p("dock_switcher_this_monitor", Some(DockAltTab), Top),
     p("dock_switcher_hover_selects", Some(DockAltTab), Top),
     p("dock_switcher_glass", Some(DockAltTab), Top),
     p("dock_switcher_leave_grave", Some(DockAltTab), Top),
@@ -704,6 +712,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("sidebar_in_new_tab", Some(TabsOpening), Top),
     p("bookmarks_in_new_tab", Some(TabsOpening), Top),
     p("pages_in_new_tab", Some(TabsOpening), Top),
+    p("settings_sections", Some(TabsOpening), Top),
     p("sessions_in_this_window", Some(TabsOpening), Top),
     p("startup", Some(TabsOpening), Top),
     p("startup_pages", Some(TabsOpening), Child),
@@ -723,6 +732,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("focus_new_tab", Some(Tabs), Top),
     p("last_tab_close", Some(Tabs), Top),
     p("double_click_closes_tab", Some(Tabs), Top),
+    p("middle_click_opens_tab", Some(Tabs), Top),
     p("close_unused_tabs_hours", Some(Tabs), Top),
     p("tab_close_buttons", Some(Tabs), Top),
     p("tab_title_centered", Some(Tabs), Top),
@@ -785,10 +795,12 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("quick_search_keys", Some(HyperSearch), Top),
     p("quick_search_file_limit", Some(HyperSearch), Top),
     p("quick_search_typos", Some(HyperSearch), Top),
+    p("quick_search_stay_open", Some(HyperSearch), Top),
     p("web_search", Some(HyperSearch), Top),
     p("quick_search_bookmarks", Some(HyperSearch), Top),
     p("quick_search_recent", Some(HyperSearch), Top),
     p("quick_search_preview_keys", Some(HyperSearch), Top),
+    p("quick_search_here", Some(HyperSearch), Top),
     p("quick_search_commands", Some(HyperSearch), Top),
     p("quick_search_bar", Some(HyperSearch), Top),
     p("quick_search_bar_moved", Some(HyperSearch), Child),
@@ -816,6 +828,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     // 1.9 input/global
     p("shell_clip_panel", Some(ShortcutsGlobal), Top),
     p("clip_keep_pins", Some(ShortcutsGlobal), Child),
+    p("clip_copy_only", Some(ShortcutsGlobal), Child),
     // (new in M33, design 6.11: group "As the Windows shell")
     p("dock_leave_win_shift_s", Some(ShortcutsGlobal), Top),
     p("dock_leave_win_v", Some(ShortcutsGlobal), Top),
@@ -926,6 +939,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("parts_unnamed_in_old_file", None, Bookkeeping),
     p("window", None, Bookkeeping),
     p("window_display", None, Bookkeeping),
+    p("archive_window_size", None, Bookkeeping),
     p("props_size", None, Bookkeeping),
     // (Settings' own memory, design 1.14 since M26: the last changes the Overview offers to undo, and the page it opens on)
     p("settings_recent", None, Bookkeeping),
@@ -1390,6 +1404,8 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("sidebar_tree_follow", "Açık klasörü izle", Shown::Switch),
     ("sidebar_tree_close_others", "Diğer dalları kapat", Shown::Switch),
     ("sidebar_tree_follow_pins", "Sabitlenen klasörleri ağaçta göster", Shown::Switch),
+    ("sidebar_tree_hide_profile", "Klasör ağacında kullanıcı klasörünü gizle", Shown::Switch),
+    ("sidebar_tree_per_tab", "Her sekmenin kendi ağacı olsun", Shown::Switch),
     ("sidebar_pins_tree", "Sabitlenen klasörler yerinde açılsın", Shown::Switch),
     ("sidebar_user_folders", "Kullanıcı klasörleri", Shown::Switch),
     ("sidebar_recent", "Son klasörler", Shown::Name),
@@ -1411,11 +1427,13 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("startup", "rustyfiles açılınca", Shown::Name),
     ("startup_pages", "Belirli sayfalar", Shown::Name),
     ("pages_in_new_tab", "Ayarlar, Geri Dönüşüm Kutusu ve hyperdownload yeni sekmede açılsın", Shown::Switch),
+    ("settings_sections", "Ayarlar listesindeki bölümler", Shown::Name),
     ("reuse_existing_tab", "Klasör zaten bir sekmede açıksa yenisini açmak yerine o sekmeye geç", Shown::Switch),
     ("sessions_in_this_window", "Kayıtlı oturumlar bu pencerede açılsın", Shown::Switch),
     ("tab_close_buttons", "Sekmelerde kapatma düğmesi", Shown::Switch),
     ("tab_title_centered", "Sekmenin simgesi ve adı ortada", Shown::Switch),
     ("double_click_closes_tab", "Sekmeye çift tıklayınca kapat", Shown::Switch),
+    ("middle_click_opens_tab", "Sekme çubuğunda orta tıkla yeni sekme aç", Shown::Switch),
     ("vertical_tabs", "Dikey sekmeler", Shown::Switch),
     ("vertical_tabs_collapsed", "Daraltılmış sekme sütunu", Shown::Switch),
     ("tab_shows_path", "Sekmede klasörün yolu", Shown::Switch),
@@ -1551,7 +1569,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("preview_autoplay_audio", "Ses dosyaları kendiliğinden oynasın", Shown::Switch),
     ("preview_narrow_mode", "Pencere darken önizleme paneli", Shown::Name),
     ("preview_compare", "Önizlemede iki dosyayı karşılaştır", Shown::Switch),
-    ("preview_prefetch_jpeg", "Sonraki JPEG veya PNG resmini önceden yükle", Shown::Switch),
+    ("preview_prefetch_jpeg", "Sonraki resmi önceden yükle", Shown::Switch),
     ("preview_folder_size_on_request", "Klasör boyutu yalnızca istenince", Shown::Switch),
     ("preview_open", "Önizleme paneli", Shown::Switch),
     ("preview_position", "Önizleme paneli yeri", Shown::Name),
@@ -1564,6 +1582,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("show_flatten", "Düzleştirme seçeneğini göster", Shown::Switch),
     ("shell_clip_panel", "Win+V ile rustyfiles pano geçmişini aç", Shown::Switch),
     ("clip_keep_pins", "Sabitlenenler yeniden başlatınca da kalsın", Shown::Switch),
+    ("clip_copy_only", "Tıklayınca sadece kopyala, yapıştırma", Shown::Switch),
     ("emoji_panel", "Win+. ile rustyfiles emoji panelini aç", Shown::Switch),
     ("emoji_panel_stay_open", "Emoji ekledikten sonra paneli açık tut", Shown::Switch),
     ("palette_folder_history", "Komut paletinde geçmiş klasörleri göster", Shown::Switch),
@@ -1585,6 +1604,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("quick_search_file_limit", "Gösterilen dosya ve klasör sayısı", Shown::Name),
     ("quick_search_recent", "Boşken son kullanılanları göster", Shown::Switch),
     ("quick_search_commands", "Açık klasör için komutlar", Shown::Switch),
+    ("quick_search_here", "Önce açık klasördekileri göster", Shown::Switch),
     ("web_search", "Web araması", Shown::Name),
     ("index_hard_drives", "Sabit diskleri de dizinle", Shown::Switch),
     ("name_index", "rustyfiles'ın ad dizini (hızlı)", Shown::Switch),
@@ -1717,10 +1737,12 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("dock_weather_location", "Konumumu kullan", Shown::Switch),
     ("dock_weather_fahrenheit", "Fahrenheit kullan", Shown::Switch),
     ("dock_app_menu_hidden", "Sağ tık menüsünde gösterilenler", Shown::Name),
+    ("dock_menu_hidden", "Dock'un kendi menüsünde gösterilenler", Shown::Name),
     ("dock_status_order", "Ağ, ses, pil ve dil simgeleri", Shown::Name),
     ("dock_status_hidden", "Ağ, ses, pil ve dil simgeleri", Shown::Name),
     ("dock_cc_hidden", "Denetim merkezinde gösterilenler", Shown::Name),
     ("quick_search_typos", "Yanlış ya da eksik yazılan adları da bul", Shown::Switch),
+    ("quick_search_stay_open", "Sonuç açılınca pencere açık kalsın", Shown::Switch),
 ];
 
 /// The most lines the page reset's dialog names; the rest are counted.
@@ -1809,7 +1831,7 @@ fn said(field: &str, s: &Settings) -> Option<String> {
     use crate::i18n::pct;
     use crate::settings::{
         AnimPref, BackdropPref, DatePref, FerryVisibility, FolderAnimPref, GridLines, HeatDate, HeatStyle, InactiveTabStyle,
-        LastTabClose, LayoutDirection, NewTabOpens, PlainDrag, SidebarRecyclePlace, SizeUnit, StartupPref, ThemePref, TransferProgress,
+        LastTabClose, LayoutDirection, NewTabOpens, PlainDrag, SettingsSections, SidebarRecyclePlace, SizeUnit, StartupPref, ThemePref, TransferProgress,
     };
     use rf_core::previewpane::PreviewPos;
     use rf_core::thumbcache;
@@ -1977,6 +1999,11 @@ fn said(field: &str, s: &Settings) -> Option<String> {
             NewTabOpens::Home => t!("Ana sayfa").to_string(),
             NewTabOpens::Current => t!("Açık olan klasör").to_string(),
             NewTabOpens::Folder => t!("Seçtiğim klasör").to_string(),
+        },
+        "settings_sections" => match s.settings_sections {
+            SettingsSections::Remember => t!("Bırakıldığı gibi").to_string(),
+            SettingsSections::Collapsed => t!("Hep kapalı").to_string(),
+            SettingsSections::Expanded => t!("Hep açık").to_string(),
         },
         "last_tab_close" => match s.last_tab_close {
             LastTabClose::Window => t!("Pencereyi kapat").to_string(),
@@ -2223,7 +2250,7 @@ pub(crate) mod tests {
         "seasonal_snow_smooth", "open_rules", "space_quicklook", "space_seer", "quick_search_keys", "quick_search_preview_keys",
         "quick_search_bar_moved", "index_drives", "index_clouds", "index_excluded", "index_let_in", "usb_stop_hotkey_keys",
         "beta_updates", "dismissed_update", "terminal_path", "terminal_profile", "git_path", "dock_app_menu_hidden", "dock_status_order", "dock_status_hidden",
-        "dock_cc_hidden",
+        "dock_cc_hidden", "dock_menu_hidden",
     ];
 
     /// Issue 6082: a setting with a row on a page has a title, so the Changed list shows it as a row with a reset of its own and
