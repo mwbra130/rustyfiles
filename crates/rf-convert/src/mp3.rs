@@ -21,6 +21,7 @@
 
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
+use std::sync::OnceLock;
 
 use anyhow::{bail, ensure};
 
@@ -272,6 +273,15 @@ impl Tables {
     }
 }
 
+impl Tables {
+    /// The tables for a rate, built once and shared by every encoder of the run. They are only ever read.
+    /// Three rates at most are held, each well under a megabyte.
+    fn shared(rate_index: usize) -> &'static Tables {
+        static TABLES: [OnceLock<Box<Tables>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+        TABLES[rate_index].get_or_init(|| Tables::new(rate_index))
+    }
+}
+
 /// One channel's running state.
 struct Channel {
     /// The filterbank's last 512 samples; X[0] is the newest.
@@ -343,7 +353,7 @@ pub struct Mp3Encoder {
     channels: usize,
     rate_index: usize,
     bitrate_index: usize,
-    t: Box<Tables>,
+    t: &'static Tables,
     state: Vec<Channel>,
     /// Samples not yet through the filterbank, one list a channel, and how many were given in all.
     pending: Vec<Vec<f32>>,
@@ -384,7 +394,7 @@ impl Mp3Encoder {
             channels,
             rate_index,
             bitrate_index,
-            t: Tables::new(rate_index),
+            t: Tables::shared(rate_index),
             state: (0..channels).map(|_| Channel { fifo: [0.0; 512], previous: [[0.0; 18]; 32], thirds: [0.0; 3], last_masking: [f64::MAX; 22] }).collect(),
             pending: vec![Vec::new(); channels],
             taken: 0,
@@ -546,7 +556,7 @@ impl Mp3Encoder {
 
     /// 18 times 32 samples of `ch` through the polyphase filterbank: `subbands[subband][t]`.
     fn filterbank(&mut self, ch: usize, samples: &[f32; GRANULE]) -> [[f64; 18]; 32] {
-        let t = &*self.t;
+        let t = self.t;
         let state = &mut self.state[ch];
         let mut subbands = [[0.0f64; 18]; 32];
         for (time, block) in samples.as_chunks::<32>().0.iter().enumerate() {
@@ -569,7 +579,7 @@ impl Mp3Encoder {
 
     /// The 576 lines of a granule of `ch` in the MDCT's order (subband by subband; a short block's three windows interleaved).
     fn spectrum(&mut self, ch: usize, subbands: &[[f64; 18]; 32], block: u8) -> [f64; GRANULE] {
-        let t = &*self.t;
+        let t = self.t;
         let state = &mut self.state[ch];
         let mut xr = [0.0f64; GRANULE];
         for (sb, out) in xr.as_chunks_mut::<18>().0.iter_mut().enumerate() {
@@ -614,7 +624,7 @@ impl Mp3Encoder {
 
     /// A granule of `ch` as the quantizer takes it: its lines in the order they are written, and the noise each band hides.
     fn unit(&mut self, ch: usize, lines: &[f64; GRANULE], block: u8) -> Unit {
-        let t = &*self.t;
+        let t = self.t;
         let state = &mut self.state[ch];
         let mut u = Unit { block, x: [0.0; GRANULE], xmin: [0.0; 39] };
         let mut masking = [0.0f64; 22];
@@ -662,10 +672,10 @@ impl Mp3Encoder {
                 units.push(self.unit(ch, &lines, kind));
             }
         }
-        let mid_side = self.channels == 2 && mid_side(&self.t, &mut units);
+        let mid_side = self.channels == 2 && mid_side(self.t, &mut units);
         let (bytes, padding) = self.next_size();
         let part = bytes - 4 - self.side_len();
-        let t = &*self.t;
+        let t = self.t;
         let fits: Vec<Fit> = units.iter().map(|u| Fit::new(t, u)).collect();
         let prepared: Vec<(i32, Steps, usize)> = fits.iter().zip(&units).map(|(f, u)| f.prepare(&u.xmin)).collect();
 
