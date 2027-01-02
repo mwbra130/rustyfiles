@@ -509,7 +509,7 @@ mod tests {
     // (not `super::*`: GPUI's own `test` attribute would come with it and stand for the standard one)
     use std::sync::Arc;
 
-    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, load, parse_html, save, to_html};
+    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, followed, followed_apply, load, parse_html, save, to_html};
 
     const SAMPLE: &str = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
 <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
@@ -591,23 +591,20 @@ mod tests {
 
     #[test]
     fn bookmarks_follow_the_nearest_renamed_folder() {
-        let mut items = vec![
-            Bookmark::Link { name: "file.txt".into(), target: r"C:\Work\App\file.txt".into() },
-            Bookmark::Link { name: "Mine".into(), target: r"C:\Work\notes.txt".into() },
-            Bookmark::Link { name: "Other".into(), target: r"D:\Elsewhere\x.txt".into() },
-        ];
-        let pairs = vec![
-            (PathBuf::from(r"C:\Work"), PathBuf::from(r"C:\Job")),
-            (PathBuf::from(r"C:\Work\App"), PathBuf::from(r"C:\Apps\App2")),
-        ];
+        let top = if cfg!(windows) { r"C:\top" } else { "/top" };
+        let at = |path: &str| path.split('/').fold(std::path::PathBuf::from(top), |dir, part| dir.join(part));
+        let link = |name: &str, target: std::path::PathBuf| Bookmark::Link { name: name.into(), target: target.to_string_lossy().into_owned() };
+        let mut items = vec![link("file.txt", at("Work/App/file.txt")), link("Mine", at("Work/notes.txt")), link("Other", at("Elsewhere/x.txt"))];
+        let pairs = vec![(at("Work"), at("Job")), (at("Work/App"), at("Apps/App2"))];
         assert!(followed(&items, &pairs));
         followed_apply(&mut items, &pairs);
         let targets: Vec<&str> = items.iter().map(|b| match b { Bookmark::Link { target, .. } => target.as_str(), _ => "" }).collect();
-        assert_eq!(targets, [r"C:\Apps\App2\file.txt", r"C:\Job\notes.txt", r"D:\Elsewhere\x.txt"]);
+        let want = [at("Apps/App2/file.txt"), at("Job/notes.txt"), at("Elsewhere/x.txt")];
+        assert_eq!(targets, want.iter().map(|p| p.to_str().unwrap()).collect::<Vec<_>>());
         // a swap: each takes the other's name, looked up once
-        let mut items = vec![Bookmark::Link { name: "A".into(), target: r"C:\A".into() }];
-        followed_apply(&mut items, &[(PathBuf::from(r"C:\A"), PathBuf::from(r"C:\B")), (PathBuf::from(r"C:\B"), PathBuf::from(r"C:\A"))]);
-        assert!(matches!(&items[0], Bookmark::Link { target, .. } if target == r"C:\B"));
+        let mut items = vec![link("A", at("A"))];
+        followed_apply(&mut items, &[(at("A"), at("B")), (at("B"), at("A"))]);
+        assert!(matches!(&items[0], Bookmark::Link { target, .. } if target == &at("B").to_string_lossy()));
     }
 
     #[test]
@@ -685,8 +682,10 @@ mod tests {
         let web = Bookmark::Link { name: "a".into(), target: "https://example.com/a".into() };
         let group = |children| Bookmark::Folder { name: "a".into(), children };
         let mut items = vec![link("a", at("a")), link("Mine", at("b")), web.clone(), group(vec![link("in", at("a/in"))]), link("ab", at("ab"))];
-        assert!(!super::followed(&mut items, &[(at("x"), at("y"))]), "nothing of it is a bookmark");
-        assert!(super::followed(&mut items, &[(at("a"), at("b")), (at("b"), at("a"))]));
+        assert!(!super::followed(&items, &[(at("x"), at("y"))]), "nothing of it is a bookmark");
+        let pairs = [(at("a"), at("b")), (at("b"), at("a"))];
+        assert!(super::followed(&items, &pairs));
+        super::followed_apply(&mut items, &pairs);
         assert_eq!(items, [link("b", at("b")), link("Mine", at("a")), web, group(vec![link("in", at("b/in"))]), link("ab", at("ab"))]);
     }
 
