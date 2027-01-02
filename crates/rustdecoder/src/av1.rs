@@ -566,8 +566,7 @@ impl Parser {
         self.slots = Default::default();
     }
 
-    fn rel_dist(&self, a: u32, b: u32) -> i32 {
-        let s = self.seq.as_ref().unwrap();
+    fn rel_dist(s: &Sequence, a: u32, b: u32) -> i32 {
         if !s.enable_order_hint {
             return 0;
         }
@@ -578,7 +577,15 @@ impl Parser {
 
     /// Reads a frame header (the payload of a frame header OBU, or the start of a frame OBU).
     pub fn parse_frame_header(&mut self, payload: &[u8]) -> Result<Header> {
-        let seq = self.seq.clone().ok_or(Error::Invalid("AV1 frame before the sequence header"))?;
+        // taken out and put back, so the header is read against a borrow instead of a clone
+        // of the sequence header (and its two Vecs) for every frame; restored on error too
+        let seq = self.seq.take().ok_or(Error::Invalid("AV1 frame before the sequence header"))?;
+        let h = self.parse_frame_header_with(&seq, payload);
+        self.seq = Some(seq);
+        h
+    }
+
+    fn parse_frame_header_with(&mut self, seq: &Sequence, payload: &[u8]) -> Result<Header> {
         let mut r = BitReader::new(payload);
         let id_len = seq.additional_frame_id_length + seq.delta_frame_id_length;
         let mut h = Header {
@@ -752,7 +759,7 @@ impl Parser {
             }
         }
         if h.frame_type == KEY_FRAME || h.frame_type == INTRA_ONLY_FRAME {
-            self.frame_size(&seq, &mut h, &mut r)?;
+            self.frame_size(seq, &mut h, &mut r)?;
             self.render_size(&mut h, &mut r)?;
             if h.allow_screen_content_tools && h.upscaled_width == h.frame_width {
                 h.allow_intrabc = r.flag()?;
@@ -764,7 +771,7 @@ impl Parser {
                 if short_signaling {
                     let last = r.bits(3)? as usize;
                     let gold = r.bits(3)? as usize;
-                    h.ref_frame_idx = self.set_frame_refs(&seq, h.order_hint, last, gold);
+                    h.ref_frame_idx = self.set_frame_refs(seq, h.order_hint, last, gold);
                 }
             }
             for i in 0..7 {
@@ -796,14 +803,14 @@ impl Parser {
                     }
                 }
                 if found {
-                    self.superres_params(&seq, &mut h, &mut r)?;
+                    self.superres_params(seq, &mut h, &mut r)?;
                     Self::compute_image_size(&mut h);
                 } else {
-                    self.frame_size(&seq, &mut h, &mut r)?;
+                    self.frame_size(seq, &mut h, &mut r)?;
                     self.render_size(&mut h, &mut r)?;
                 }
             } else {
-                self.frame_size(&seq, &mut h, &mut r)?;
+                self.frame_size(seq, &mut h, &mut r)?;
                 self.render_size(&mut h, &mut r)?;
             }
             h.allow_high_precision_mv = if h.force_integer_mv { false } else { r.flag()? };
@@ -829,7 +836,7 @@ impl Parser {
             h.mode_deltas = s.mode_deltas;
             h.seg = s.seg.clone();
         }
-        self.tile_info(&seq, &mut h, &mut r)?;
+        self.tile_info(seq, &mut h, &mut r)?;
         // quantization_params
         h.base_q_idx = r.bits(8)? as u8;
         let dq = |r: &mut BitReader| -> Result<i8> { Ok(if r.flag()? { su(r, 7)? as i8 } else { 0 }) };
@@ -994,12 +1001,12 @@ impl Parser {
             let (mut fwd_hint, mut bwd_hint) = (0u32, 0u32);
             for i in 0..7 {
                 let hint = self.slots[h.ref_frame_idx[i] as usize].order_hint;
-                if self.rel_dist(hint, h.order_hint) < 0 {
-                    if fwd < 0 || self.rel_dist(hint, fwd_hint) > 0 {
+                if Self::rel_dist(seq, hint, h.order_hint) < 0 {
+                    if fwd < 0 || Self::rel_dist(seq, hint, fwd_hint) > 0 {
                         fwd = i as i32;
                         fwd_hint = hint;
                     }
-                } else if self.rel_dist(hint, h.order_hint) > 0 && (bwd < 0 || self.rel_dist(hint, bwd_hint) < 0) {
+                } else if Self::rel_dist(seq, hint, h.order_hint) > 0 && (bwd < 0 || Self::rel_dist(seq, hint, bwd_hint) < 0) {
                     bwd = i as i32;
                     bwd_hint = hint;
                 }
@@ -1012,7 +1019,7 @@ impl Parser {
                 let (mut second, mut second_hint) = (-1i32, 0u32);
                 for i in 0..7 {
                     let hint = self.slots[h.ref_frame_idx[i] as usize].order_hint;
-                    if self.rel_dist(hint, fwd_hint) < 0 && (second < 0 || self.rel_dist(hint, second_hint) > 0) {
+                    if Self::rel_dist(seq, hint, fwd_hint) < 0 && (second < 0 || Self::rel_dist(seq, hint, second_hint) > 0) {
                         second = i as i32;
                         second_hint = hint;
                     }
@@ -1056,7 +1063,7 @@ impl Parser {
             }
         }
         // film_grain_params
-        self.film_grain(&seq, &mut h, &mut r)?;
+        self.film_grain(seq, &mut h, &mut r)?;
         h.header_bytes = r.position().div_ceil(8);
         Ok(h)
     }
@@ -1117,7 +1124,7 @@ impl Parser {
         let cur = 1i32 << (seq.order_hint_bits - 1);
         let mut shifted = [0i32; 8];
         for i in 0..8 {
-            shifted[i] = cur + self.rel_dist(self.slots[i].order_hint, order_hint);
+            shifted[i] = cur + Self::rel_dist(seq, self.slots[i].order_hint, order_hint);
         }
         let last_hint = shifted[last];
         let gold_hint = shifted[gold];
@@ -1377,14 +1384,14 @@ impl Parser {
         let Some(seq) = self.seq.as_ref() else { return };
         if h.show_existing_frame {
             if h.frame_type == KEY_FRAME {
-                let s = self.slots[h.frame_to_show as usize].clone();
-                for slot in self.slots.iter_mut() {
-                    *slot = s.clone();
+                let mut s = Some(self.slots[h.frame_to_show as usize].clone());
+                for (i, slot) in self.slots.iter_mut().enumerate() {
+                    *slot = if i == 7 { s.take().unwrap() } else { s.as_ref().unwrap().clone() };
                 }
             }
             return;
         }
-        let st = SlotState {
+        let mut st = Some(SlotState {
             valid: true,
             frame_id: self.current_frame_id,
             upscaled_width: h.upscaled_width,
@@ -1402,10 +1409,12 @@ impl Parser {
             film_grain: h.film_grain.clone(),
             showable: h.showable_frame,
             bit_depth: seq.bit_depth,
-        };
+        });
+        // moved into the last refreshed slot, cloned only for the ones before it
+        let last = (0..8).rev().find(|&i| h.refresh_frame_flags >> i & 1 != 0);
         for i in 0..8 {
             if h.refresh_frame_flags >> i & 1 != 0 {
-                self.slots[i] = st.clone();
+                self.slots[i] = if Some(i) == last { st.take().unwrap() } else { st.as_ref().unwrap().clone() };
             }
         }
     }

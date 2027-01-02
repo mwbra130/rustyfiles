@@ -318,14 +318,13 @@ fn read() -> NetworkSnapshot {
     // missing only when the class itself cannot be activated, which `GetInternetConnectionProfile` reports the same way, so the
     // list of profiles is asked as well.
     let internet = NetworkInformation::GetInternetConnectionProfile().ok();
-    let known = NetworkInformation::GetConnectionProfiles().map(|v| v.Size().unwrap_or(0)).ok();
-    if internet.is_none() && known.is_none() {
+    // the profiles are asked for once and shared by the checks below: one reading, one snapshot
+    let profiles: Option<Vec<ConnectionProfile>> = NetworkInformation::GetConnectionProfiles().ok().map(|v| v.into_iter().collect());
+    if internet.is_none() && profiles.is_none() {
         return NetworkSnapshot { available: false, ..Default::default() };
     }
     // no internet profile: a profile that only reaches the local network may still be there
-    let profile = internet.or_else(|| {
-        NetworkInformation::GetConnectionProfiles().ok().and_then(|v| v.into_iter().find(|p| level_of(p) != NetworkConnectivityLevel::None))
-    });
+    let profile = internet.or_else(|| profiles.as_ref().and_then(|v| v.iter().find(|p| level_of(p) != NetworkConnectivityLevel::None).cloned()));
     let Some(profile) = profile else { return NetworkSnapshot { available: true, ..Default::default() } };
     let level = level_of(&profile);
     if level == NetworkConnectivityLevel::None {
@@ -339,8 +338,7 @@ fn read() -> NetworkSnapshot {
         // A tunnel (issue 3891: Cloudflare One) sits on a real link: the tile stands for that link, and the tunnel
         // adapter's nominal speed (100 Gbps) is not the speed of the link under it. The gateway and the name
         // servers stay the tunnel profile's own.
-        if let Ok(profiles) = NetworkInformation::GetConnectionProfiles() {
-            let profiles: Vec<ConnectionProfile> = profiles.into_iter().collect();
+        if let Some(profiles) = &profiles {
             let links: Vec<(Link, bool)> = profiles
                 .iter()
                 .map(|p| {

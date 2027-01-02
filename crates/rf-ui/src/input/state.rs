@@ -76,6 +76,49 @@ fn without_letter(text: &SharedString, marked: &Range<usize>) -> SharedString {
 }
 
 impl Value {
+    /// Replaces the text; the kept UTF-16 length goes with the old text.
+    pub(super) fn set_text(&mut self, text: SharedString) {
+        self.text = text;
+        self.units.set(None);
+    }
+
+    /// The text's length in UTF-16 units, scanned once and then kept.
+    fn utf16_len(&self) -> usize {
+        match self.units.get() {
+            Some(units) => units,
+            None => {
+                let units = self.text.encode_utf16().count();
+                self.units.set(Some(units));
+                units
+            }
+        }
+    }
+
+    /// Whether the text is ASCII: its UTF-16 length is its byte length exactly then.
+    fn is_ascii(&self) -> bool { self.utf16_len() == self.text.len() }
+
+    /// The UTF-16 offset of byte `byte` in the text.
+    fn utf16_at(&self, byte: usize) -> usize {
+        if byte >= self.text.len() {
+            self.utf16_len()
+        } else if self.is_ascii() {
+            byte
+        } else {
+            utf16(&self.text, byte)
+        }
+    }
+
+    /// The byte range a UTF-16 range names in the text.
+    fn bytes_range(&self, range: Range<usize>) -> Range<usize> {
+        if self.is_ascii() {
+            clip(&self.text, range)
+        } else if range.start >= self.utf16_len() {
+            self.text.len()..self.text.len()
+        } else {
+            bytes(&self.text, range)
+        }
+    }
+
     pub(super) fn range(&self) -> Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }
@@ -107,13 +150,13 @@ impl Value {
         self.head = result.len();
         self.anchor = self.head;
         result.push_str(&self.text[r.end..]);
-        self.text = result.into();
+        self.set_text(result.into());
     }
 }
 
 /// Where an edit without an explicit platform range lands: the active preedit, or the selection.
 fn target_range(value: &Value, composition: Option<&Composition>, range: Option<Range<usize>>) -> Range<usize> {
-    range.map(|r| bytes(&value.text, r))
+    range.map(|r| value.bytes_range(r))
         .or_else(|| composition.map(|c| c.marked.clone()))
         .unwrap_or_else(|| value.range())
 }
@@ -236,7 +279,8 @@ impl InputState {
     pub fn set_context_menu_enabled(&mut self, enabled: bool) { self.menu_enabled = enabled; }
 
     pub fn default_value(mut self, text: impl Into<SharedString>) -> Self {
-        self.value.text = self.normalized(text.into());
+        let text = self.normalized(text.into());
+        self.value.set_text(text);
         self
     }
 
@@ -268,7 +312,7 @@ impl InputState {
     pub fn set_value(&mut self, text: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.normalized(text.into());
         let head = if self.rows.is_some() { 0 } else { text.len() };
-        self.value = Value { text, anchor: head, head, extra: None };
+        self.value = Value { text, units: std::cell::Cell::new(None), anchor: head, head, extra: None };
         self.undo.clear();
         self.redo.clear();
         self.composition = None;
@@ -387,19 +431,19 @@ impl InputState {
     }
 
     fn units(&self, r: Range<usize>) -> Range<usize> {
-        utf16(&self.value.text, r.start)..utf16(&self.value.text, r.end)
+        self.value.utf16_at(r.start)..self.value.utf16_at(r.end)
     }
 }
 
 impl EntityInputHandler for InputState {
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
-        let r = bytes(&self.value.text, range);
+        let r = self.value.bytes_range(range);
         *adjusted = Some(self.units(r.clone()));
         Some(self.value.text[r].to_owned())
     }
 
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(self.value.text.encode_utf16().count())
+        Some(self.value.utf16_len())
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
@@ -407,7 +451,7 @@ impl EntityInputHandler for InputState {
     }
 
     fn set_selected_text_range(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_selected_range(bytes(&self.value.text, range), cx);
+        self.set_selected_range(self.value.bytes_range(range), cx);
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
@@ -459,7 +503,7 @@ impl EntityInputHandler for InputState {
 
     fn bounds_for_range(&mut self, range: Range<usize>, element_bounds: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         if let Some(layout) = &self.layout {
-            return Some(layout.bounds(bytes(&self.value.text, range)));
+            return Some(layout.bounds(self.value.bytes_range(range)));
         }
         // Clear the cached target so the next paint replaces these approximate bounds with exact layout bounds.
         self.ime_target = None;
@@ -469,13 +513,13 @@ impl EntityInputHandler for InputState {
     fn selection_bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Vec<Bounds<Pixels>> {
         let mut bands = Vec::new();
         if let Some(layout) = &self.layout {
-            layout.bands(bytes(&self.value.text, range), |b| bands.push(b));
+            layout.bands(self.value.bytes_range(range), |b| bands.push(b));
         }
         bands
     }
 
     fn character_index_for_point(&mut self, at: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(utf16(&self.value.text, self.layout.as_ref()?.hit(at)))
+        Some(self.value.utf16_at(self.layout.as_ref()?.hit(at)))
     }
 
     fn text_input_configuration(&mut self, _: &mut Window, _: &mut Context<Self>) -> gpui::TextInputConfiguration {
@@ -520,6 +564,16 @@ mod tests {
     }
 
     #[test]
+    fn the_kept_utf16_length_follows_every_text_change() {
+        let mut v = Value { text: "a😀b".into(), ..Default::default() };
+        assert_eq!((v.utf16_len(), v.is_ascii(), v.utf16_at(5), v.bytes_range(4..4)), (4, false, 3, 6..6));
+        v.replace(0..6, "hello");
+        assert_eq!((v.utf16_len(), v.is_ascii(), v.utf16_at(99), v.bytes_range(99..99)), (5, true, 5, 5..5));
+        v.set_text("猫".into());
+        assert_eq!((v.utf16_len(), v.is_ascii()), (1, false));
+    }
+
+    #[test]
     fn preedit_offsets_are_relative_to_the_mark_and_commit_replaces_only_that_mark() {
         let mut v = Value { text: "猫.txt".into(), ..Default::default() };
         let mark = v.preedit(3..3, "😀a", Some(2..3));
@@ -544,7 +598,7 @@ mod tests {
 
     #[test]
     fn deleting_part_of_a_searched_korean_syllable_searches_for_the_text_before_it() {
-        let mut v = Value { text: "러스.txt".into(), anchor: 6, head: 6, extra: None };
+        let mut v = Value { text: "러스.txt".into(), anchor: 6, head: 6, extra: None, ..Default::default() };
         let mut composition = None;
         assert!(apply_preedit(&mut v, &mut composition, None, "티", None).is_none());
         let marked = composition.as_ref().unwrap().marked.clone();
@@ -572,7 +626,7 @@ mod tests {
 
     #[test]
     fn clearing_preedit_ends_composition_and_inserts_at_the_moved_caret() {
-        let mut v = Value { text: "hello.txt".into(), anchor: 5, head: 5, extra: None };
+        let mut v = Value { text: "hello.txt".into(), anchor: 5, head: 5, extra: None, ..Default::default() };
         let mut composition = None;
         assert!(apply_preedit(&mut v, &mut composition, None, "a", None).is_none());
         assert_eq!(v.text.as_str(), "helloa.txt");
@@ -593,7 +647,7 @@ mod tests {
 
     #[test]
     fn clearing_preedit_over_a_selection_returns_the_original_text_for_undo() {
-        let mut v = Value { text: "hello.txt".into(), anchor: 0, head: 5, extra: None };
+        let mut v = Value { text: "hello.txt".into(), anchor: 0, head: 5, extra: None, ..Default::default() };
         let mut composition = None;
         assert!(apply_preedit(&mut v, &mut composition, None, "a", None).is_none());
         assert_eq!(v.text.as_str(), "a.txt");
@@ -608,7 +662,7 @@ mod tests {
 
     #[test]
     fn filtered_empty_preedit_also_ends_composition() {
-        let mut v = Value { text: "hello".into(), anchor: 5, head: 5, extra: None };
+        let mut v = Value { text: "hello".into(), anchor: 5, head: 5, extra: None, ..Default::default() };
         let mut composition = None;
         assert!(apply_preedit(&mut v, &mut composition, None, "ni", None).is_none());
         let filtered = plain("\r\n", None, false);

@@ -15,7 +15,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail, ensure};
@@ -150,20 +150,37 @@ impl Default for AudioOptions {
 }
 
 /// How far a file has been read, for the progress of a file whose length in samples is not known up front.
-struct Counting {
-    file: File,
+struct Counting<R> {
+    file: R,
+    len: u64,
     pos: Arc<AtomicU64>,
+    /// Why the file could not be read on. The decoder's library says the end of a file and a disk that is gone in the same way, and a
+    /// sound cut off in the middle was called done.
+    failed: Arc<OnceLock<String>>,
 }
 
-impl Read for Counting {
+impl<R> Counting<R> {
+    fn told<T>(&self, done: std::io::Result<T>) -> std::io::Result<T> {
+        if let Err(e) = &done
+            && e.kind() != std::io::ErrorKind::Interrupted
+        {
+            let _ = self.failed.set(e.to_string());
+        }
+        done
+    }
+}
+
+impl<R: Read> Read for Counting<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.file.read(buf)?;
+        let n = self.file.read(buf);
+        let n = self.told(n)?;
         self.pos.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
 }
 
-impl Seek for Counting {
+impl<R: Seek> Seek for Counting<R> {
+    // (a seek that fails is often one to a wrong place the file names, which the library handles: only a read counts)
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         let p = self.file.seek(to)?;
         self.pos.store(p, Ordering::Relaxed);
@@ -171,12 +188,12 @@ impl Seek for Counting {
     }
 }
 
-impl MediaSource for Counting {
+impl<R: Read + Seek + Send + Sync> MediaSource for Counting<R> {
     fn is_seekable(&self) -> bool {
         true
     }
     fn byte_len(&self) -> Option<u64> {
-        self.file.metadata().ok().map(|m| m.len())
+        Some(self.len)
     }
 }
 
@@ -204,6 +221,7 @@ pub struct AudioReader {
     engine: Engine,
     track_id: u32,
     pos: Arc<AtomicU64>,
+    failed: Arc<OnceLock<String>>,
     len: u64,
     /// The decoded samples [`Self::next_block`] returns.
     block: Vec<f32>,
@@ -227,8 +245,13 @@ impl AudioReader {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let file = File::open(path).with_context(|| format!("{} cannot be opened", path.display()))?;
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let pos = Arc::new(AtomicU64::new(0));
-        let mss = MediaSourceStream::new(Box::new(Counting { file, pos: pos.clone() }), Default::default());
+        Self::read_from(file, len, path)
+    }
+
+    /// [`Self::open`] of an opened file of `len` bytes.
+    fn read_from(file: impl Read + Seek + Send + Sync + 'static, len: u64, path: &Path) -> anyhow::Result<Self> {
+        let (pos, failed) = (Arc::new(AtomicU64::new(0)), Arc::new(OnceLock::new()));
+        let mss = MediaSourceStream::new(Box::new(Counting { file, len, pos: pos.clone(), failed: failed.clone() }), Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
@@ -242,7 +265,7 @@ impl AudioReader {
         let params = track.codec_params.clone();
         let bits_per_sample = params.bits_per_sample.or(params.bits_per_coded_sample);
         let engine = Engine::new(&params)?;
-        let mut reader = Self { format, engine, track_id, pos, len, block: Vec::new(), first: None, now: (0, 0), resampler: None, tail: Vec::new(), sample_rate: 0, channels: 0, bits_per_sample };
+        let mut reader = Self { format, engine, track_id, pos, failed, len, block: Vec::new(), first: None, now: (0, 0), resampler: None, tail: Vec::new(), sample_rate: 0, channels: 0, bits_per_sample };
         // the first sound: its size says the channels and the rate
         let first = reader.decode_next()?.context("the file has no sound")?;
         ensure!(reader.channels > 0 && reader.sample_rate > 0, "the file's sound has no channels or no sample rate");
@@ -305,13 +328,21 @@ impl AudioReader {
         }
     }
 
+    /// No more sound: the end of the file, or an error when the file could not be read up to there.
+    fn ended(&self) -> anyhow::Result<Option<Vec<f32>>> {
+        match self.failed.get() {
+            Some(why) => bail!("the file could not be read: {why}"),
+            None => Ok(None),
+        }
+    }
+
     /// The next decoded samples as the recording being read has them ([`Self::now`]).
     fn decode_own(&mut self) -> anyhow::Result<Option<Vec<f32>>> {
         let mut bad = 0u32;
         loop {
             let packet = match self.format.next_packet() {
                 Ok(p) => p,
-                Err(SymError::IoError(_)) => return Ok(None),
+                Err(SymError::IoError(_)) => return self.ended(),
                 // one recording ends and the next begins in the same file, as in the Ogg a web radio sends, one a song: it has a
                 // header of its own, and so a decoder of its own
                 Err(SymError::ResetRequired) => {
@@ -351,7 +382,7 @@ impl AudioReader {
                         bad += 1;
                         ensure!(bad < 500 || self.channels != 0, "the sound is damaged");
                     }
-                    Err(SymError::IoError(_)) | Err(SymError::ResetRequired) => return Ok(None),
+                    Err(SymError::IoError(_)) | Err(SymError::ResetRequired) => return self.ended(),
                     Err(e) => bail!("the sound could not be decoded: {e}"),
                 },
                 Engine::Opus { decoder } => match decoder.decode(Some(packet.buf())) {
@@ -1013,6 +1044,55 @@ mod tests {
         let mut out = Vec::new();
         mix_channels(&[1.0; 7], 7, 2, &mut out);
         assert!(out.iter().all(|v| *v <= 1.0), "{out:?}");
+    }
+
+    /// A file on a disk that goes away after `left` bytes.
+    struct Going {
+        file: File,
+        left: usize,
+    }
+
+    impl Read for Going {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Err(std::io::Error::other("the disk is gone"));
+            }
+            let n = buf.len().min(self.left);
+            let n = self.file.read(&mut buf[..n])?;
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Going {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_disk_that_goes_away_is_an_error_and_not_the_end_of_the_sound() {
+        let dir = tmp("going");
+        let path = dir.join("long.wav");
+        write_wav(&path, 48_000, 2, 16, &vec![0.25; 2_000_000]);
+        let len = std::fs::metadata(&path).unwrap().len();
+        let read = |left: usize| {
+            let mut r = AudioReader::read_from(Going { file: File::open(&path).unwrap(), left }, len, &path).unwrap();
+            let mut samples = 0;
+            loop {
+                match r.next_block() {
+                    Ok(Some(b)) => samples += b.len(),
+                    Ok(None) => return Ok(samples),
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+        };
+        assert_eq!(read(usize::MAX), Ok(2_000_000));
+        assert!(read(1_000_000).unwrap_err().contains("the disk is gone"));
+        // (a file that was cut off is read as far as it goes, as before)
+        File::options().write(true).open(&path).unwrap().set_len(1_000_000).unwrap();
+        assert!(AudioReader::open(&path).unwrap().next_block().unwrap().is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

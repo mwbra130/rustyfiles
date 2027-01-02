@@ -83,11 +83,11 @@ fn probe(source: &Path) -> Probe {
     let value = |text: &str, key: &str| -> Option<String> {
         text.lines().find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')).map(|v| v.trim().to_string()))
     };
-    let format = ask("format=duration", None);
-    let stream = ask("stream=channels,bits_per_raw_sample,bits_per_sample", Some("a:0"));
-    let number = |key: &str| value(&stream, key).and_then(|v| v.parse::<u32>().ok());
+    // one ffprobe for both: selecting the audio stream does not suppress the format duration
+    let text = ask("format=duration:stream=channels,bits_per_raw_sample,bits_per_sample", Some("a:0"));
+    let number = |key: &str| value(&text, key).and_then(|v| v.parse::<u32>().ok());
     Probe {
-        duration: value(&format, "duration").and_then(|v| v.parse::<f64>().ok()).filter(|d| d.is_finite() && *d > 0.0),
+        duration: value(&text, "duration").and_then(|v| v.parse::<f64>().ok()).filter(|d| d.is_finite() && *d > 0.0),
         channels: number("channels"),
         bits: number("bits_per_raw_sample").filter(|b| *b > 0).or_else(|| number("bits_per_sample")).unwrap_or(0),
     }

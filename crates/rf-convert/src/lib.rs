@@ -160,6 +160,22 @@ pub fn ext_of(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
 }
 
+/// The distinct extensions of `paths`, in first-seen order, as [`ext_of`] writes them.
+/// Which targets a selection gets depends only on which extensions are present and
+/// whether they are all one format, so the menu asks this once instead of collecting
+/// every file's extension for every kind it tries. A path whose extension is already
+/// known allocates nothing.
+pub fn distinct_exts<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Vec<String> {
+    let mut exts: Vec<String> = Vec::new();
+    for path in paths {
+        let ext = path.as_ref().extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !exts.iter().any(|known| known.eq_ignore_ascii_case(ext)) {
+            exts.push(ext.to_ascii_lowercase());
+        }
+    }
+    exts
+}
+
 /// The targets to offer for a selection of files with these extensions (lower case, no dot). Nothing when the selection is empty
 /// or one of the files is no picture: the entry is for a selection that converts whole, not for a part of it. A format that every
 /// file already is, is left out (PNG to PNG is not a conversion).

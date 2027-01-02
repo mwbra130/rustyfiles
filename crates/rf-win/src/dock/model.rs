@@ -263,7 +263,7 @@ fn pin_matches_with(pin: &PinnedApp, group: &str, tasks: &[Task], is_mozilla: im
         && pin_publisher != Some(MICROSOFT_PUBLISHER)
         && pin.aumid.as_deref().is_some_and(looks_packaged)
         && looks_packaged(group);
-    if same_publisher && pin.exe.is_some() && pin.exe.as_deref() == tasks.first().and_then(|t| t.exe.as_deref()).map(|p| p.to_string_lossy().to_lowercase()).as_deref() {
+    if same_publisher && pin.exe.is_some() && tasks.first().and_then(|t| t.exe.as_deref()).is_some_and(|p| pin.exe.as_deref().is_some_and(|exe| path_lower_eq(p, exe))) {
         return true;
     }
     // Firefox gives a taskbar tab window a plain UUID as its id (issue 2687: that window matched the Firefox pin by program alone and
@@ -287,7 +287,7 @@ fn pin_matches_with(pin: &PinnedApp, group: &str, tasks: &[Task], is_mozilla: im
         }
         // (the program of the window, or the one the window names to be started again: Steam's window is its helper's, the pin is
         // steam.exe)
-        let same = |p: &std::path::Path| p.to_string_lossy().to_lowercase() == *exe;
+        let same = |p: &std::path::Path| path_lower_eq(p, exe);
         return tasks.iter().any(|t| t.exe.as_deref().is_some_and(same) || t.relaunch.as_ref().is_some_and(|r| same(&r.program)));
     }
     false
@@ -302,7 +302,19 @@ pub fn is_web_app(aumid: &str) -> bool {
 /// Whether an AppUserModelID (either case) is that of a Firefox-based browser's private windows: the browser's own id with
 /// `;PrivateBrowsingAUMID` after it.
 fn is_private_browsing(aumid: &str) -> bool {
-    aumid.to_ascii_lowercase().ends_with(";privatebrowsingaumid")
+    const SUFFIX: &str = ";privatebrowsingaumid";
+    aumid.len() >= SUFFIX.len() && aumid.get(aumid.len() - SUFFIX.len()..).is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX))
+}
+
+/// Whether `path`, lower-cased, is `lower` (already lower case), without building the lower-cased string: this is
+/// asked for every pin against every group on every dock refresh.
+fn path_lower_eq(path: &Path, lower: &str) -> bool {
+    let path = path.to_string_lossy();
+    if path.is_ascii() && lower.is_ascii() {
+        path.eq_ignore_ascii_case(lower)
+    } else {
+        path.to_lowercase() == lower
+    }
 }
 
 /// Whether the text is a UUID in its plain hyphenated form.
@@ -609,20 +621,24 @@ impl HiddenPlaces {
 /// separated by commas or semicolons), and a line between the pinned apps and the running ones that are not pinned (`divider`). Pure.
 pub fn shape(items: Vec<DockItem>, hidden_places: HiddenPlaces, ignored: &str, divider: bool, show_task_manager: bool) -> Vec<DockItem> {
     let ignored: Vec<String> = ignored.split([',', ';']).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    let ignored_suffixes: Vec<(String, String)> = ignored.iter().map(|i| (format!("\\{i}"), format!("\\{i}.exe"))).collect();
     let is_ignored = |a: &DockApp| {
+        if ignored.is_empty() {
+            return false;
+        }
         let file = match &a.launch {
             Some(Launch::Exe { path, .. }) => path.file_name().map(|n| n.to_string_lossy().to_lowercase()),
             Some(Launch::Link(path)) => path.file_stem().map(|n| n.to_string_lossy().to_lowercase()),
             _ => None,
         };
         let name = a.name.to_lowercase();
-        ignored.iter().any(|i| {
+        ignored.iter().zip(&ignored_suffixes).any(|(i, (suffix, suffix_exe))| {
             // (a Store app has no program file to match: "spotify.exe" is matched by its name too)
             *i == name
                 || i.strip_suffix(".exe") == Some(name.as_str())
                 || file.as_deref().is_some_and(|f| f == i || f.strip_suffix(".exe") == Some(i.as_str()))
-                || a.key.ends_with(&format!("\\{i}"))
-                || a.key.ends_with(&format!("\\{i}.exe"))
+                || a.key.ends_with(suffix.as_str())
+                || a.key.ends_with(suffix_exe.as_str())
         })
     };
     let mut out: Vec<DockItem> = items

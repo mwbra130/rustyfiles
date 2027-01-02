@@ -567,15 +567,25 @@ pub fn mf_decodes(codec: &str) -> bool {
         MFVideoFormat_HEVC, MFVideoFormat_VP90,
     };
     let c = codec.to_ascii_lowercase();
-    let sub = if c.contains("hevc") || c.contains("265") {
-        MFVideoFormat_HEVC
+    let (bucket, sub) = if c.contains("hevc") || c.contains("265") {
+        (0usize, MFVideoFormat_HEVC)
     } else if c.contains("h264") || c.contains("avc") || c.contains("264") {
-        MFVideoFormat_H264
+        (1, MFVideoFormat_H264)
     } else if c.contains("vp9") || c.contains("vp09") {
-        MFVideoFormat_VP90
+        (2, MFVideoFormat_VP90)
     } else {
         return false;
     };
+    // Three buckets, and the answer only changes when a codec extension is installed or removed: kept for a
+    // few minutes instead of enumerating decoders at every heavy-video open.
+    static KEPT: std::sync::Mutex<[Option<(std::time::Instant, bool)>; 3]> = std::sync::Mutex::new([None; 3]);
+    if let Ok(kept) = KEPT.lock() {
+        if let Some((at, answer)) = kept[bucket] {
+            if at.elapsed() < std::time::Duration::from_secs(300) {
+                return answer;
+            }
+        }
+    }
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: sub };
     // DirectLook may ask from a worker thread that has no apartment yet (already in one is fine)
     let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
@@ -583,14 +593,20 @@ pub fn mf_decodes(codec: &str) -> bool {
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut n = 0u32;
         let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-        if MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut list, &mut n).is_err() || list.is_null() {
-            return false;
+        let answer = if MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None, &mut list, &mut n).is_err() || list.is_null() {
+            false
+        } else {
+            for i in 0..n as usize {
+                drop(std::ptr::read(list.add(i)));
+            }
+            windows::Win32::System::Com::CoTaskMemFree(Some(list as *const _));
+            n > 0
+        };
+        // (a "no" is not kept: a codec installed a moment ago has to work at the next open)
+        if answer && let Ok(mut kept) = KEPT.lock() {
+            kept[bucket] = Some((std::time::Instant::now(), answer));
         }
-        for i in 0..n as usize {
-            drop(std::ptr::read(list.add(i)));
-        }
-        windows::Win32::System::Com::CoTaskMemFree(Some(list as *const _));
-        n > 0
+        answer
     }
 }
 

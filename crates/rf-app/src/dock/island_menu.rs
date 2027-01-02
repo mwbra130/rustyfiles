@@ -253,6 +253,106 @@ pub fn items(spot: Spot, right: bool, home: bool, offered: &[Status], tray: bool
     v
 }
 
+/// A row, or a group of rows, the user can take out of the empty glass's menu (Settings > Dock, `dock_menu_hidden`). "Dock settings" is
+/// not among them: it is the way back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    TaskManager,
+    ShowDesktop,
+    AutoHide,
+    LockIcons,
+    Labels,
+    Magnify,
+    Symbols,
+    DesktopStrip,
+    Tray,
+    Quit,
+}
+
+impl Choice {
+    /// In the menu's order.
+    pub const ALL: [Choice; 10] = [
+        Choice::TaskManager,
+        Choice::ShowDesktop,
+        Choice::AutoHide,
+        Choice::LockIcons,
+        Choice::Labels,
+        Choice::Magnify,
+        Choice::Symbols,
+        Choice::DesktopStrip,
+        Choice::Tray,
+        Choice::Quit,
+    ];
+
+    /// Its name in the settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Choice::TaskManager => "task_manager",
+            Choice::ShowDesktop => "show_desktop",
+            Choice::AutoHide => "autohide",
+            Choice::LockIcons => "lock",
+            Choice::Labels => "labels",
+            Choice::Magnify => "magnify",
+            Choice::Symbols => "symbols",
+            Choice::DesktopStrip => "desktop_strip",
+            Choice::Tray => "tray",
+            Choice::Quit => "quit",
+        }
+    }
+
+    /// What Settings calls it: the row's own text, or the title of its group.
+    pub fn name(self) -> String {
+        match self {
+            Choice::TaskManager => label(Row::TaskManager).1,
+            Choice::ShowDesktop => label(Row::ShowDesktop).1,
+            Choice::AutoHide => label(Row::AutoHide).1,
+            Choice::LockIcons => label(Row::LockIcons).1,
+            Choice::Labels => label(Row::Labels).1,
+            Choice::Magnify => t!("Simge büyütme").to_string(),
+            Choice::Symbols => t!("Gösterilen simgeler").to_string(),
+            Choice::DesktopStrip => label(Row::DesktopStrip).1,
+            Choice::Tray => t!("Tepsi").to_string(),
+            Choice::Quit => label(Row::Quit).1,
+        }
+    }
+
+    fn of(row: Row) -> Option<Choice> {
+        Some(match row {
+            Row::TaskManager => Choice::TaskManager,
+            Row::ShowDesktop => Choice::ShowDesktop,
+            Row::AutoHide | Row::ShownHere => Choice::AutoHide,
+            Row::LockIcons => Choice::LockIcons,
+            Row::Labels => Choice::Labels,
+            Row::Magnify(_) => Choice::Magnify,
+            Row::Shown(_) => Choice::Symbols,
+            Row::DesktopStrip => Choice::DesktopStrip,
+            Row::TrayCompact | Row::TrayTwoRows | Row::TrayAllIcons => Choice::Tray,
+            Row::Quit => Choice::Quit,
+            _ => return None,
+        })
+    }
+}
+
+/// The empty glass's menu without the rows the user hid (`hidden`: names of [`Choice::key`]; an unknown one hides nothing), and without
+/// the titles and lines that have nothing left under or above them. Pure.
+fn without_hidden(items: Vec<Item>, hidden: &[String]) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    for item in items {
+        match item {
+            Item::Row(r) if Choice::of(r).is_some_and(|c| hidden.iter().any(|h| h == c.key())) => continue,
+            Item::Separator => {
+                out.pop_if(|i| matches!(i, Item::Header(_)));
+                if out.is_empty() || out.last() == Some(&Item::Separator) {
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(item);
+    }
+    out
+}
+
 /// The menu's height, logical px.
 pub fn height(items: &[Item]) -> f32 {
     2.0 * PAD
@@ -510,6 +610,11 @@ fn open_now(req: MenuRequest, cx: &mut App) {
     }
     if req.spot == Spot::Glass && crate::shell::mode().is_some_and(super::control::exit_allowed) {
         items.push(Item::Row(Row::Quit));
+    }
+    if req.spot == Spot::Glass
+        && let Some(s) = cx.try_global::<crate::settings::Settings>()
+    {
+        items = without_hidden(items, &s.dock_menu_hidden);
     }
     if let Some(ime) = &req.ime {
         let mut rows = ime_items(ime.target.is_some(), ime.tools.len(), ime.switch);
@@ -1198,6 +1303,24 @@ mod tests {
         assert!(!rows(&items(Spot::Glass, true, true, &offered, false)).contains(&Row::TrayAllIcons), "no tray strip: no tray rows");
         // the middle and the left island's empty glass: the dock's switches, none of the right island's own groups
         assert_eq!(rows(&items(Spot::Glass, false, true, &offered, true)), plain);
+    }
+
+    /// Discussion 8425: hidden rows go with their titles and lines, and "Dock settings" always stays.
+    #[test]
+    fn hidden_rows_leave_no_title_or_line_behind() {
+        let all = items(Spot::Glass, true, true, &[Status::Network], true);
+        let hide = |keys: &[&str]| super::without_hidden(all.clone(), &keys.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        assert_eq!(hide(&[]), all);
+        assert_eq!(hide(&["a later version's row"]), all);
+        let every: Vec<&str> = super::Choice::ALL.map(|c| c.key()).to_vec();
+        assert_eq!(hide(&every), [Item::Row(Row::DockSettings)]);
+        let but_tasks: Vec<&str> = every[1..].to_vec();
+        assert_eq!(hide(&but_tasks), [Item::Row(Row::TaskManager), Item::Separator, Item::Row(Row::DockSettings)]);
+        let m = hide(&["magnify", "lock"]);
+        assert!(!m.contains(&Item::Header(super::Head::Magnify)) && m.contains(&Item::Header(super::Head::Dock)) && m.contains(&Item::Row(Row::Labels)));
+        assert!(!m.windows(2).any(|w| w == [Item::Separator, Item::Separator]));
+        let names: std::collections::HashSet<String> = super::Choice::ALL.into_iter().map(super::Choice::name).collect();
+        assert_eq!(names.len(), super::Choice::ALL.len(), "two rows read the same: {names:?}");
     }
 
     #[test]
