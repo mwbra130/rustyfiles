@@ -10,7 +10,7 @@
 //! an archive), a link that was in that folder before can be on the way of one made here, and lead it outside: [`recheck_links`] looks
 //! again there. Not covered: a copy that another program pastes, and copies out of an archive in the Linux app.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -118,6 +118,8 @@ impl Links {
     /// Makes them; the ones left out are counted as skipped.
     pub(crate) fn make(self, dest: &Path, only: &Only, mark: &Mark, relinked: &mut HashMap<PathBuf, PathBuf>, stats: &mut ExtractStats) -> Result<()> {
         let mut made = Vec::new();
+        // parent folders already made in this pass: many links in one folder ask the system to make it once
+        let mut parents: HashSet<PathBuf> = HashSet::new();
         for (rel, to) in self.0 {
             let at = unlinked(dest, &rel, false, relinked)?;
             let dir = at.parent().unwrap_or(Path::new(""));
@@ -126,7 +128,12 @@ impl Links {
             let wanted = only.settle(&rel, dest.join(&at)).0;
             let path = unique_path(&wanted, true);
             // (a disk that has no links refuses: the files stay, the link is left out)
-            if inside(&top, &dir, &to, false) && quarantine::create_dir_all(mark, &top.join(&dir)).is_ok() && symlink(&to, &path).is_ok() {
+            let parent = top.join(&dir);
+            let parent_ready = inside(&top, &dir, &to, false) && (parents.contains(&parent) || quarantine::create_dir_all(mark, &parent).is_ok());
+            if parent_ready {
+                parents.insert(parent);
+            }
+            if parent_ready && symlink(&to, &path).is_ok() {
                 quarantine::path(mark, &path);
                 stats.renamed += u64::from(path != wanted);
                 made.push((path, top, dir, to, only.picked(&rel)));

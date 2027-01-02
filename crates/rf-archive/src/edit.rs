@@ -152,11 +152,16 @@ impl AddTargets {
 fn add_targets(archive: &Path, inner: &str, opts: &Options) -> Result<AddTargets> {
     let prefix = join(inner, "");
     let mut targets = AddTargets::default();
+    // entries of one top folder come together: its lower case form is made once, not once per entry below it
+    let mut last_top = String::new();
     for mut e in super::list_with(archive, opts)? {
         let n = norm(&e.path);
         let Some(rel) = n.strip_prefix(&prefix).filter(|r| !r.is_empty()) else { continue };
         let top = rel.split('/').next().unwrap();
-        targets.folded.entry(top.to_lowercase()).or_insert_with(|| top.to_string());
+        if top != last_top {
+            targets.folded.entry(top.to_lowercase()).or_insert_with(|| top.to_string());
+            last_top = top.to_string();
+        }
         if rel == top {
             e.path = join(inner, top);
             targets.exact.insert(top.to_string(), e);
@@ -222,6 +227,13 @@ impl Member {
     }
 }
 
+/// A name `norm` returns as it is and lower casing does not change: plain lower case ASCII, no empty or dot parts, no backslash.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase() && b != b'\\')
+        && name.split('/').all(|c| !c.is_empty() && c != ".")
+}
+
 /// The one file at `inner` (letter case ignored, as everywhere here). `None` when nothing is there, when it is no plain file, and
 /// when the name is not its alone (two members of one name, "a.txt" beside "A.TXT", a file and a folder): a save back must be
 /// unambiguous.
@@ -230,7 +242,14 @@ fn member_among(entries: &[crate::ArchiveEntry], inner: &str) -> Option<Member> 
     let below = format!("{at}/");
     let mut found = None;
     for e in entries {
-        let n = norm(&e.path).to_lowercase();
+        // most names are already plain: compare them as they stand, with no lowered copy built
+        let lowered;
+        let n: &str = if plain_name(&e.path) {
+            &e.path
+        } else {
+            lowered = norm(&e.path).to_lowercase();
+            &lowered
+        };
         if n.starts_with(&below) {
             return None;
         }
@@ -625,6 +644,7 @@ fn ensure_editable(archive: &Path) -> Result<()> {
 struct Editing(u64);
 
 static EDITING: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
+static EDITING_WAKE: std::sync::Condvar = std::sync::Condvar::new();
 static NEXT_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Editing {
@@ -634,27 +654,35 @@ impl Editing {
         #[cfg(windows)]
         let key = PathBuf::from(key.to_string_lossy().to_lowercase());
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
-        EDITING.lock().unwrap_or_else(|e| e.into_inner()).push((key.clone(), ticket));
+        let mut queue = EDITING.lock().unwrap_or_else(|e| e.into_inner());
+        queue.push((key.clone(), ticket));
         loop {
-            {
-                let queue = EDITING.lock().unwrap_or_else(|e| e.into_inner());
-                let first = queue.iter().find(|(path, _)| *path == key).map(|(_, t)| *t);
-                if first == Some(ticket) {
-                    return Ok(Editing(ticket));
-                }
+            let first = queue.iter().find(|(path, _)| *path == key).map(|(_, t)| *t);
+            if first == Some(ticket) {
+                return Ok(Editing(ticket));
             }
+            // woken at once when the edit in front ends; the short wait is only to notice a cancel,
+            // which is asked with no lock held, as the answer may wait on the edit in front
+            queue = EDITING_WAKE.wait_timeout(queue, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+            if queue.iter().find(|(path, _)| *path == key).map(|(_, t)| *t) == Some(ticket) {
+                continue;
+            }
+            drop(queue);
             if cancelled() {
-                EDITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, t)| *t != ticket);
+                let mut queue = EDITING.lock().unwrap_or_else(|e| e.into_inner());
+                queue.retain(|(_, t)| *t != ticket);
+                EDITING_WAKE.notify_all();
                 return Err(Cancelled.into());
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            queue = EDITING.lock().unwrap_or_else(|e| e.into_inner());
         }
     }
 }
 
 impl Drop for Editing {
     fn drop(&mut self) {
-        EDITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, t)| *t != self.0);
+EDITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, t)| *t != self.0);
+        EDITING_WAKE.notify_all();
     }
 }
 
@@ -1578,6 +1606,10 @@ mod tests {
         assert!(member_among(&[entry("note.txt", false), entry("note.txt/a", false)], "note.txt").is_none());
         assert!(member_among(&[entry("note.txt", true)], "note.txt").is_none());
         assert!(member_among(&[], "note.txt").is_none());
+        assert!(member_among(&[entry("./NOTE.txt", false)], "note.txt").is_some());
+        assert!(member_among(&[entry("sub\\note.txt", false)], "sub/note.txt").is_some());
+        assert!(member_among(&[entry("sub//note.txt", false)], "sub/note.txt").is_some());
+        assert!(member_among(&[entry("sub/note.txt/", false)], "sub/note.txt").is_some());
         let _ = fs::remove_dir_all(&out);
         let _ = fs::remove_dir_all(&out2);
     }
