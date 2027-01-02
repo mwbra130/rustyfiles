@@ -1231,8 +1231,11 @@ fn plain_key(p: &Path) -> String {
 
 /// `inner` is `outer` or lies inside it, by name alone (no disk): the prefix has to end at a separator, so `C:\ab` is not in `C:\a`.
 pub fn name_inside(inner: &Path, outer: &Path) -> bool {
-    let (i, o) = (plain_key(inner), plain_key(outer));
-    i == o || i.strip_prefix(&o).is_some_and(|rest| rest.starts_with('\\'))
+    key_inside(&plain_key(inner), &plain_key(outer))
+}
+
+fn key_inside(inner: &str, outer: &str) -> bool {
+    inner == outer || inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// `p` with every link, junction, `subst` drive, 8.3 name, `..` and case settled by the disk: the real path of the longest part that
@@ -1256,21 +1259,52 @@ fn resolved(p: &Path) -> PathBuf {
 
 /// Whether `dest_dir` is `src` or inside it, by its name as given and by the real folders both name.
 pub fn lands_inside(dest_dir: &Path, src: &Path) -> bool {
-    if name_inside(dest_dir, src) {
-        return true;
+    Destination::new(dest_dir).contains(src, None)
+}
+
+/// The destination side of the into-itself check for one paste: its name, and the real folder it names, are worked out once and
+/// reused for every source folder, instead of asking the disk for the same destination again per folder.
+struct Destination<'a> {
+    dir: &'a Path,
+    key: Option<String>,
+    resolved_key: Option<String>,
+}
+
+impl<'a> Destination<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Self { dir, key: None, resolved_key: None }
     }
-    // a link or junction at the destination (or `subst`, a mapped drive against its share, an 8.3 name) leading back into the source
-    match std::fs::symlink_metadata(exact(src)) {
-        Ok(m) if m.is_dir() && !crate::fastcopy::is_reparse(&m) => name_inside(&resolved(dest_dir), &resolved(src)),
-        _ => false,
+
+    /// Whether the destination is `src` or inside it. `src_meta` is what the caller already read about `src`, if anything.
+    fn contains(&mut self, src: &Path, src_meta: Option<&std::fs::Metadata>) -> bool {
+        let dir = self.dir;
+        if key_inside(self.key.get_or_insert_with(|| plain_key(dir)), &plain_key(src)) {
+            return true;
+        }
+        // a link or junction at the destination (or `subst`, a mapped drive against its share, an 8.3 name) leading back into the source
+        let owned;
+        let meta = match src_meta {
+            Some(m) => Some(m),
+            None => {
+                owned = std::fs::symlink_metadata(exact(src)).ok();
+                owned.as_ref()
+            }
+        };
+        match meta {
+            Some(m) if m.is_dir() && !crate::fastcopy::is_reparse(m) => {
+                key_inside(self.resolved_key.get_or_insert_with(|| plain_key(&resolved(dir))), &plain_key(&resolved(src)))
+            }
+            _ => false,
+        }
     }
 }
 
 /// The refusal for a copy or move of folders into themselves, before the first byte of either engine.
 pub fn refuse_into_own_folder(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<()> {
+    let mut dest = Destination::new(dest_dir);
     for s in sources {
-        let is_dir = std::fs::symlink_metadata(exact(s)).map(|m| m.is_dir()).unwrap_or(false);
-        if is_dir && lands_inside(dest_dir, s) {
+        let meta = std::fs::symlink_metadata(exact(s)).ok();
+        if meta.as_ref().is_some_and(|m| m.is_dir()) && dest.contains(s, meta.as_ref()) {
             return Err(IntoOwnFolder { folder: s.clone() }.into());
         }
     }
@@ -1496,6 +1530,9 @@ mod tests {
         if made {
             assert!(lands_inside(&link, &a), "through a junction");
             assert!(lands_inside(&link.join("x"), &a), "below a junction");
+            // the destination is settled once for the whole paste, and a later source is still refused through it
+            let err = refuse_into_own_folder(&[base.join("other"), a.clone()], &link).unwrap_err();
+            assert_eq!(err.downcast_ref::<IntoOwnFolder>().map(|e| &e.folder), Some(&a));
         }
         let err = refuse_into_own_folder(&[a.clone()], &a.join("sub")).unwrap_err();
         assert!(err.downcast_ref::<IntoOwnFolder>().is_some());
