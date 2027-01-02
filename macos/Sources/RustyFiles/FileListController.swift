@@ -112,6 +112,11 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
     private var hoverAnchor: Int?
     /// Each row's group header, for the first row of every group (details only).
     private var groupTitles: [Int: String] = [:]
+    /// Group titles worked out by `foldGroups`, carried to `computeGroups` for the rows
+    /// that stay, so each item's title is worked out once per arrange.
+    private var carriedTitles: [String]?
+    /// Bumped by every column-data load: a superseded load stops instead of scanning on.
+    private var columnLoadGeneration = 0
     /// Tags and Git states of the folder shown, by name (Git when its column is on, tags for the dots too).
     private var tagsByName: [String: [String]] = [:]
     private var gitByName: [String: String] = [:]
@@ -599,10 +604,15 @@ final class FileListController: NSObject, NSTableViewDataSource, NSTableViewDele
         let sizes: [UInt64] = [1023, 1023 << 10, 104_752_742, 10_726_932_152, 1023 << 30]
         var sizeW = sizes.map { w(formatSize(bytes: $0)) }.max() ?? 0
         var types = Set<String>()
+        var seenKinds = Set<String>()
         var hasDir = false
         if let folder {
             for r in 0..<min(folder.count(), 20_000) {
                 guard let item = folder.item(row: r) else { continue }
+                // a kind depends only on the extension and whether it is a folder/package:
+                // 20,000 text files are one kind, worked out once
+                let key = item.isDir ? "dir:\((item.name as NSString).pathExtension.lowercased())" : "file:\(item.ext)"
+                guard seenKinds.insert(key).inserted else { continue }
                 if item.isDir && !display.isPackage(item) { hasDir = true } else { types.insert(display.kind(item)) }
                 if types.count > 48 { break }
             }
@@ -3506,9 +3516,15 @@ extension FileListController {
         }
         guard groupBy != .none, viewMode == .details || grid, let folder else { return }
         var last: String?
+        let carried = carriedTitles?.count == Int(folder.count()) ? carriedTitles : nil
         for r in 0..<folder.count() {
-            guard let item = folder.item(row: r) else { continue }
-            let t = Grouping.title(item, by: groupBy, display: display)
+            let t: String
+            if let carried {
+                t = carried[Int(r)]
+            } else {
+                guard let item = folder.item(row: r) else { continue }
+                t = Grouping.title(item, by: groupBy, display: display)
+            }
             if t != last {
                 groupTitles[Int(r)] = t
                 if collapsedGroups.contains(t) { foldedRows.insert(Int(r)) }
@@ -3564,19 +3580,26 @@ extension FileListController {
     private func foldGroups(_ folder: Folder) {
         groupCounts = [:]
         isFolded = false
+        carriedTitles = nil
         guard groupsApply else { return }
         var drop: [UInt32] = []
+        var titles: [String] = []
         var last: String?
         for r in 0..<folder.count() {
-            guard let item = folder.item(row: r) else { continue }
+            guard let item = folder.item(row: r) else { titles.append(last ?? ""); continue }
             let t = Grouping.title(item, by: groupBy, display: display)
+            titles.append(t)
             groupCounts[t, default: 0] += 1
             if t == last, collapsedGroups.contains(t) { drop.append(r) }
             last = t
         }
         if !drop.isEmpty {
+            let dropped = Set(drop)
+            carriedTitles = titles.enumerated().filter { !dropped.contains(UInt32($0.offset)) }.map(\.element)
             folder.fold(rows: drop)
             isFolded = true
+        } else {
+            carriedTitles = titles
         }
     }
 
@@ -3594,18 +3617,27 @@ extension FileListController {
         let wantTags = AppSettings.showsColumn(.tags) || viewMode == .details && !onNetwork, wantGit = AppSettings.showsColumn(.git)
         let props = ListColumn.optional.filter { $0.isProperty && AppSettings.showsColumn($0) }
         guard wantTags || wantGit || !props.isEmpty else { return }
-        DispatchQueue.global(qos: .utility).async {
+        columnLoadGeneration += 1
+        let generation = columnLoadGeneration
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            func current() -> Bool {
+                var ok = false
+                DispatchQueue.main.sync { MainActor.assumeIsolated { ok = self?.columnLoadGeneration == generation } }
+                return ok
+            }
             var tags: [String: [String]] = [:]
+            let names = (wantTags || !props.isEmpty) ? ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []) : []
             if wantTags {
-                let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-                for n in names {
+                for (i, n) in names.enumerated() {
+                    if i % 256 == 255 && !current() { return }
                     if let t = try? dir.appendingPathComponent(n).resourceValues(forKeys: [.tagNamesKey]).tagNames, !t.isEmpty {
                         tags[n] = t
                     }
                 }
             }
+            guard current() else { return }
             let git = wantGit ? (GitStatus.read(dir) ?? [:]) : [:]
-            let found = props.isEmpty ? [:] : SpotlightProps.read(dir, props)
+            let found = props.isEmpty ? [:] : SpotlightProps.read(dir, props, names: names)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self, self.url?.standardizedFileURL == dir.standardizedFileURL else { return }
@@ -3758,8 +3790,8 @@ final class ProgressCard {
 /// The property columns' values (Windows' "More columns…"), read from Spotlight's metadata.
 enum SpotlightProps {
     /// For each item in `dir` that has any of `columns`: its texts. Blocks: off the main thread.
-    nonisolated static func read(_ dir: URL, _ columns: [ListColumn]) -> [String: [ListColumn: String]] {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+    nonisolated static func read(_ dir: URL, _ columns: [ListColumn], names given: [String]? = nil) -> [String: [ListColumn: String]] {
+        let names = given ?? ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
         var out: [String: [ListColumn: String]] = [:]
         // a folder of many thousands: only the first 5000 are read, so it never holds up
         for n in names.prefix(5000) {

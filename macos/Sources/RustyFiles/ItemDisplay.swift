@@ -198,18 +198,28 @@ final class ItemDisplay {
 
     /// The Type column, worded as on Windows (icons.rs `type_label_of`): "File folder",
     /// "PDF Document", "XLSX File". An app is "Application".
+    private var kindByKey: [String: String] = [:]
+
     func kind(_ item: FileItem) -> String {
+        let key = item.isDir ? "dir:\(ext(item))" : "file:\(item.ext)"
+        if let hit = kindByKey[key] { return hit }
+        let made: String
         if isPackage(item) {
-            return ext(item) == "app" ? String(localized: "Application") : String(localized: "\(ext(item).uppercased()) File")
+            made = ext(item) == "app" ? String(localized: "Application") : String(localized: "\(ext(item).uppercased()) File")
+        } else if item.isDir {
+            made = String(localized: "File folder")
+        } else {
+            switch item.ext {
+            case "": made = String(localized: "File")
+            case "txt": made = String(localized: "Text Document")
+            case "pdf": made = String(localized: "PDF Document")
+            case "zip": made = String(localized: "Compressed (zipped) Folder")
+            default: made = String(localized: "\(item.ext.uppercased()) File")
+            }
         }
-        if item.isDir { return String(localized: "File folder") }
-        switch item.ext {
-        case "": return String(localized: "File")
-        case "txt": return String(localized: "Text Document")
-        case "pdf": return String(localized: "PDF Document")
-        case "zip": return String(localized: "Compressed (zipped) Folder")
-        default: return String(localized: "\(item.ext.uppercased()) File")
-        }
+        if kindByKey.count >= 512 { kindByKey.removeAll() }
+        kindByKey[key] = made
+        return made
     }
 
     /// Files show their size; folders leave the cell empty (Windows offers "Calculate size" there).
