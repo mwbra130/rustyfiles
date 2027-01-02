@@ -133,7 +133,7 @@ fn md_span(s: &Span, before: Option<char>, after: Option<char>) -> String {
         let t = s.text.trim_matches(|c: char| c == ' ' || c == '\t');
         let lead = &s.text[..s.text.len() - s.text.trim_start_matches([' ', '\t']).len()];
         let trail = &s.text[s.text.trim_end_matches([' ', '\t']).len()..];
-        (lead.to_string(), t.to_string(), if t.is_empty() { String::new() } else { trail.to_string() })
+        (lead, t, if t.is_empty() { "" } else { trail })
     };
     if core.is_empty() {
         return s.text.clone();
@@ -142,9 +142,14 @@ fn md_span(s: &Span, before: Option<char>, after: Option<char>) -> String {
         let longest = core.split(|c| c != '`').map(str::len).max().unwrap_or(0);
         let fence = "`".repeat(longest + 1);
         let pad = if core.starts_with('`') || core.ends_with('`') { " " } else { "" };
-        format!("{fence}{pad}{}{pad}{fence}", core.replace('\n', " "))
+        if core.contains('\n') {
+            format!("{fence}{pad}{}{pad}{fence}", core.replace('\n', " "))
+        } else {
+            format!("{fence}{pad}{core}{pad}{fence}")
+        }
     } else {
-        md_escape(&core).replace('\n', "\\\n")
+        let escaped = md_escape(core);
+        if escaped.contains('\n') { escaped.replace('\n', "\\\n") } else { escaped }
     };
     // Stars mark nothing between a letter and a sign: `**Name:**Ada` shows its stars. HTML's own tags do there, and between two
     // marked spans, whose stars would run together.
@@ -177,20 +182,27 @@ fn md_span(s: &Span, before: Option<char>, after: Option<char>) -> String {
     }
     body = level_tag(s.level, body);
     if let Some(url) = &s.link {
-        let url = if url.contains([' ', '(', ')']) { format!("<{}>", url.replace('>', "%3E")) } else { url.clone() };
-        body = format!("[{body}]({url})");
+        body = if url.contains([' ', '(', ')']) {
+            if url.contains('>') { format!("[{body}](<{}>)", url.replace('>', "%3E")) } else { format!("[{body}](<{url}>)") }
+        } else {
+            format!("[{body}]({url})")
+        };
     }
     format!("{lead}{body}{trail}")
 }
 
 fn md_spans(spans: &[Span]) -> String {
     let mut out = String::new();
+    let mut last = None;
     for (i, s) in spans.iter().enumerate() {
         let after = spans.get(i + 1).and_then(|next| next.text.chars().next());
-        let mut piece = md_span(s, out.chars().last(), after);
+        let mut piece = md_span(s, last, after);
         // (an address would take the backslash of the line break in)
         if s.text == "\n" && crate::text::ends_in_address(&out) {
             piece = "  \n".to_string();
+        }
+        if let Some(c) = piece.chars().last() {
+            last = Some(c);
         }
         out.push_str(&piece);
     }
@@ -298,8 +310,9 @@ fn md_lines(blocks: &[Block], pictures: &mut usize, tight: bool) -> Vec<String> 
 // ---------------------------------------------------------------------------------------------------------------------------
 
 fn safe_href(url: &str) -> bool {
-    let low = url.trim().to_ascii_lowercase();
-    !low.starts_with("javascript:") && !low.starts_with("data:") && !low.starts_with("vbscript:")
+    let url = url.trim();
+    let starts = |with: &str| url.get(..with.len()).is_some_and(|head| head.eq_ignore_ascii_case(with));
+    !starts("javascript:") && !starts("data:") && !starts("vbscript:")
 }
 
 fn html_spans(spans: &[Span]) -> String {
@@ -441,6 +454,8 @@ fn xml_esc(s: &str) -> String {
 struct DocxOut {
     /// (relationship id, target, external)
     rels: Vec<(String, String, bool)>,
+    /// target to its relationship ids, internal first then external, so a link is a lookup and not a search
+    rel_ids: std::collections::HashMap<String, [Option<String>; 2]>,
     media: Vec<(String, Vec<u8>)>,
     /// the `w:num` entries beyond the bullet one: (numId, start, level)
     nums: Vec<(u32, u32, u32)>,
@@ -453,11 +468,12 @@ const CODE_FONT: &str = "<w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:c
 
 impl DocxOut {
     fn rel(&mut self, target: String, external: bool) -> String {
-        if let Some((id, ..)) = self.rels.iter().find(|(_, t, e)| *t == target && *e == external) {
+        if let Some(id) = self.rel_ids.get(&target).and_then(|ids| ids[usize::from(external)].as_ref()) {
             return id.clone();
         }
         let id = format!("rId{}", self.next_rel + 10);
         self.next_rel += 1;
+        self.rel_ids.entry(target.clone()).or_default()[usize::from(external)] = Some(id.clone());
         self.rels.push((id.clone(), target, external));
         id
     }
@@ -467,45 +483,48 @@ impl DocxOut {
             out.push_str("<w:r><w:br/></w:r>");
             return;
         }
-        let mut props = String::new();
-        if s.link.is_some() {
-            props.push_str("<w:rStyle w:val=\"Hyperlink\"/>");
+        let link = s.link.as_ref().filter(|u| safe_href(u) && !u.starts_with('#')).map(|u| self.rel(u.clone(), true));
+        if let Some(id) = &link {
+            let _ = write!(out, "<w:hyperlink r:id=\"{id}\">");
         }
-        if s.code {
-            props.push_str(CODE_FONT);
+        out.push_str("<w:r>");
+        let has_props = s.link.is_some() || s.code || s.bold || extra_bold || s.italic || s.strike || s.level != Level::Line;
+        if has_props {
+            out.push_str("<w:rPr>");
+            if s.link.is_some() {
+                out.push_str("<w:rStyle w:val=\"Hyperlink\"/>");
+            }
+            if s.code {
+                out.push_str(CODE_FONT);
+            }
+            if s.bold || extra_bold {
+                out.push_str("<w:b/>");
+            }
+            if s.italic {
+                out.push_str("<w:i/>");
+            }
+            if s.strike {
+                out.push_str("<w:strike/>");
+            }
+            if s.code {
+                out.push_str("<w:sz w:val=\"20\"/>");
+            }
+            match s.level {
+                Level::Line => {}
+                Level::Above => out.push_str("<w:vertAlign w:val=\"superscript\"/>"),
+                Level::Below => out.push_str("<w:vertAlign w:val=\"subscript\"/>"),
+            }
+            out.push_str("</w:rPr>");
         }
-        if s.bold || extra_bold {
-            props.push_str("<w:b/>");
-        }
-        if s.italic {
-            props.push_str("<w:i/>");
-        }
-        if s.strike {
-            props.push_str("<w:strike/>");
-        }
-        if s.code {
-            props.push_str("<w:sz w:val=\"20\"/>");
-        }
-        match s.level {
-            Level::Line => {}
-            Level::Above => props.push_str("<w:vertAlign w:val=\"superscript\"/>"),
-            Level::Below => props.push_str("<w:vertAlign w:val=\"subscript\"/>"),
-        }
-        let rpr = if props.is_empty() { String::new() } else { format!("<w:rPr>{props}</w:rPr>") };
-        let mut run = String::new();
         for (i, line) in s.text.split('\n').enumerate() {
             if i > 0 {
-                run.push_str("<w:br/>");
+                out.push_str("<w:br/>");
             }
-            let _ = write!(run, "<w:t xml:space=\"preserve\">{}</w:t>", xml_esc(line));
+            let _ = write!(out, "<w:t xml:space=\"preserve\">{}</w:t>", xml_esc(line));
         }
-        let run = format!("<w:r>{rpr}{run}</w:r>");
-        match s.link.as_ref().filter(|u| safe_href(u) && !u.starts_with('#')) {
-            Some(url) => {
-                let id = self.rel(url.clone(), true);
-                let _ = write!(out, "<w:hyperlink r:id=\"{id}\">{run}</w:hyperlink>");
-            }
-            None => out.push_str(&run),
+        out.push_str("</w:r>");
+        if link.is_some() {
+            out.push_str("</w:hyperlink>");
         }
     }
 
@@ -804,7 +823,7 @@ pub fn docx(doc: &Document, notes: &mut Vec<String>) -> anyhow::Result<Vec<u8>> 
 /// page setup; `None` keeps the built-in layout.
 pub fn docx_with_template(doc: &Document, template: Option<&[u8]>, _notes: &mut Vec<String>) -> anyhow::Result<Vec<u8>> {
     let template = template.map(DocxTemplate::read).transpose()?;
-    let mut o = DocxOut { rels: Vec::new(), media: Vec::new(), nums: Vec::new(), next_rel: 0, next_num: 1, next_doc_pr: 0 };
+    let mut o = DocxOut { rels: Vec::new(), rel_ids: std::collections::HashMap::new(), media: Vec::new(), nums: Vec::new(), next_rel: 0, next_num: 1, next_doc_pr: 0 };
     let mut body = String::new();
     o.blocks(&doc.blocks, 0, false, None, &mut body);
     // a landscape source keeps its way round in the Word file too, as it does in the PDF (issue 4060)
