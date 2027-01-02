@@ -150,6 +150,31 @@ pub fn explorer_is_shell() -> bool {
     }
 }
 
+/// The start at sign-in waits here until Explorer has its desktop, `longest` at most; how long it waited, `None` when it had no reason
+/// to. WHY: the sign-in task starts the app beside Explorer, before Explorer has made its desktop and its taskbar. On a user's
+/// Windows 10 Explorer then never made them: no Win+R, and none of the start-up programs, which Windows starts from there. With the
+/// task off all of it came (2027-01-01). What of ours held Explorer up is not known, so nothing of ours runs before it is ready.
+/// Not where rustyfiles is the shell: there is no Explorer to wait for.
+pub fn wait_for_explorers_desktop(longest: std::time::Duration) -> Option<std::time::Duration> {
+    // (the value too: the task can start the app before Winlogon has started the guard)
+    let ours = std::env::var_os(crate::shellhost::ready::VAR).is_some() || current().is_some_and(|v| is_ours(&v)) || guard_running();
+    wait_until(ours, longest, std::time::Duration::from_millis(50), explorer_is_shell)
+}
+
+fn wait_until(ours: bool, longest: std::time::Duration, step: std::time::Duration, ready: impl Fn() -> bool) -> Option<std::time::Duration> {
+    if ours || ready() {
+        return None;
+    }
+    let began = std::time::Instant::now();
+    while began.elapsed() < longest {
+        std::thread::sleep(step);
+        if ready() {
+            break;
+        }
+    }
+    Some(began.elapsed())
+}
+
 /// The event a guard watching this session's shell keeps open for its whole life (its escape chord's, see rf-shellguard's `main`).
 pub const GUARD_EVENT: &str = "Local\\rustyfiles-shellguard-escape";
 
@@ -252,6 +277,23 @@ pub fn undo_for_uninstall() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sign_in_start_waits_for_explorers_desktop_and_not_for_ever() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        assert_eq!(wait_until(true, ms(1000), ms(1), || false), None, "rustyfiles is the shell: nothing to wait for");
+        assert_eq!(wait_until(false, ms(1000), ms(1), || true), None, "the desktop is there");
+        let asked = Cell::new(0);
+        let waited = wait_until(false, Duration::from_secs(60), ms(1), || {
+            asked.set(asked.get() + 1);
+            asked.get() == 4
+        });
+        assert!(waited.is_some());
+        assert_eq!(asked.get(), 4, "goes on as soon as the desktop comes");
+        assert!(wait_until(false, ms(5), ms(1), || false).is_some_and(|w| w >= ms(5)), "no desktop: the start goes on all the same");
+    }
 
     #[test]
     fn a_shell_value_is_ours_when_it_names_the_guard_wherever_it_was_installed() {

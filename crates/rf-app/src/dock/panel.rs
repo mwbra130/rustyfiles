@@ -1116,6 +1116,11 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
                 log::warn!("tray panel: a left click's program took the foreground ({w:#x}) and showed no menu in {LEFT_MENU_WAIT_MS} ms");
                 cx.global_mut::<PanelHost>().menu_hold = None;
             }
+            // (the program's own small window, not a menu: the panel would stay open over it, issue 9369)
+            geo::HoldStep::Held(w) if h.menus_only && !h.seen_menu && !in_menu && geo::is_flyout(w) => {
+                close(CloseCause::ForegroundLost, cx);
+                return false;
+            }
             geo::HoldStep::Held(w) => {
                 // (a left click's menu may be a window with no title that the style test does not take for one: Steam's)
                 let menu_window = if h.menus_only { geo::is_left_click_menu(w) } else { geo::is_menu_like(w) };

@@ -129,6 +129,46 @@ const ACCESS_CHECK_EVERY: Duration = Duration::from_secs(10);
 /// How often the input desktop is looked at while a capture waits for the user's ordinary one.
 const INPUT_DESKTOP_CHECK_EVERY: Duration = Duration::from_millis(250);
 
+/// When the glass asks for a new picture of the screen after the user's desktop is back: at once it can still be the lock screen that
+/// fades away.
+const PICTURES_AFTER_LOCK: [Duration; 3] = [Duration::from_millis(500), Duration::from_secs(2), Duration::from_secs(6)];
+
+/// Sees the user come back from the lock screen or a UAC prompt, and says when the screen's picture is to be taken anew.
+///
+/// WHY: the capture goes on over the lock, and on a desktop where nothing moves the last picture it took can be the lock screen's: it
+/// stood behind the Dock for minutes, until something changed there (issue 9368).
+#[derive(Default)]
+struct AfterLock {
+    looked: Option<Instant>,
+    away: bool,
+    back: Option<Instant>,
+    /// How many of `PICTURES_AFTER_LOCK` were taken since `back`.
+    taken: usize,
+}
+
+impl AfterLock {
+    /// Whether a new picture is due at `now`. `ready` tells whether the input desktop is the user's own; asked for four times a second.
+    fn due(&mut self, now: Instant, ready: impl FnOnce() -> bool) -> bool {
+        if self.looked.is_none_or(|at| now.saturating_duration_since(at) >= INPUT_DESKTOP_CHECK_EVERY) {
+            self.looked = Some(now);
+            let was_away = std::mem::replace(&mut self.away, !ready());
+            if self.away {
+                self.back = None;
+            } else if was_away {
+                (self.back, self.taken) = (Some(now), 0);
+            }
+        }
+        let Some(back) = self.back else { return false };
+        let passed = PICTURES_AFTER_LOCK.iter().filter(|after| now.saturating_duration_since(back) >= **after).count();
+        let due = passed > self.taken;
+        self.taken = passed;
+        if passed == PICTURES_AFTER_LOCK.len() {
+            self.back = None;
+        }
+        due
+    }
+}
+
 /// Whether a desktop's name is the user's ordinary input desktop. The lock screen and a secure desktop (UAC) are named "Winlogon":
 /// a capture opened from our desktop while those are the input desktop belongs to the wrong desktop and never delivers a frame, and
 /// a glass window that never gets a frame stays `Starting` for ever (it neither falls back nor retries: the island keeps its own fill).
@@ -1237,6 +1277,8 @@ struct Engine {
     last_foreground: isize,
     /// The root owner that counted as in front at the last look (see `front_root`).
     front_root: isize,
+    /// The window in front that filled its monitor at the last look, and whether another program's (see `cover::game_monitor`).
+    front_program: Option<(isize, bool)>,
     last_cover_check: Instant,
     cover_due: bool,
     /// What the window manager last said about each window (`DwmFacts`, asked at most every `DWM_ASK_EVERY`).
@@ -1258,6 +1300,7 @@ struct Engine {
     /// Whether the input desktop was the user's ordinary one ("Default") at the last look, and when. Cached: the check opens the
     /// desktop, and the loop may come back every few milliseconds while it waits.
     input_desktop: Option<(Instant, bool)>,
+    after_lock: AfterLock,
     /// The device was made ahead of a window that has not come yet, and is let go at this moment.
     warm_until: Option<Instant>,
     /// The device was made before the window's monitor was known: whether it is on that monitor's adapter is still to be checked.
@@ -1341,6 +1384,7 @@ impl Engine {
             parked: Parking::default(),
             last_foreground: 0,
             front_root: 0,
+            front_program: None,
             last_cover_check: Instant::now(),
             cover_due: true,
             dwm: BTreeMap::new(),
@@ -1352,6 +1396,7 @@ impl Engine {
             throttle: None,
             session_retry: None,
             input_desktop: None,
+            after_lock: AfterLock::default(),
             warm_until: None,
             warm_unchecked: false,
             input_desktop_waiting: false,
@@ -1549,9 +1594,12 @@ impl Engine {
         let under_pointer = root_at_pointer();
         let freeze_all = super::freeze_when_behind();
         let rules = rest::rules_on();
+        let game = if rules { cover::game_monitor(&mut self.front_program) } else { None };
         let mut thawed = false;
         for w in self.wins.values_mut().filter(|w| w.visible && !w.covered) {
-            let (facts, last) = rest::facts_of(root_owner(w.hwnd), fg_root, under_pointer, w.last_front, now, freeze_all && w.freezable, w.had_picture);
+            let settled = w.presented.is_some() && !w.dirty && !w.shape_moving(now) && !w.lenses.animating();
+            let rests = rest::rests_for_game(game, w.geo.map(|g| g.hmon), settled);
+            let (facts, last) = rest::facts_of(root_owner(w.hwnd), fg_root, under_pointer, w.last_front, now, (freeze_all && w.freezable) || rests, w.had_picture);
             w.last_front = last;
             w.care = rest::care_under(rules, &facts);
             thawed |= w.set_frozen(w.care == Care::Frozen);
@@ -1736,6 +1784,10 @@ impl Engine {
         let pre_measure = std::mem::take(&mut self.pre_measure);
         if needs_pre_measure(self.wins.values().any(|w| w.geo.is_none()), self.wins.values().any(|w| !w.visible), pre_measure) {
             self.measure_all();
+        }
+        if self.after_lock.due(Instant::now(), input_desktop_ready) {
+            self.mons.values_mut().for_each(Monitor::resume);
+            self.wins.values_mut().for_each(Win::restale);
         }
         self.update_cover();
         self.update_care();
@@ -2768,6 +2820,21 @@ mod tests {
         assert!(!counts_as_cloaked(CLOAKED_BY_APP, true));
         assert!(counts_as_cloaked(2, true), "the shell's cloak (another virtual desktop) still counts");
         assert!(counts_as_cloaked(CLOAKED_BY_APP | 4, true), "cloaked through its owner too");
+    }
+
+    #[test]
+    fn the_screen_is_looked_at_anew_after_the_lock_screen() {
+        let (start, mut a) = (Instant::now(), AfterLock::default());
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        assert!(!a.due(at(0), || true) && !a.due(at(300), || true), "nothing was locked");
+        assert!(!a.due(at(600), || false) && !a.due(at(5000), || false), "no picture of the lock screen");
+        assert!(!a.due(at(5100), || unreachable!("asked four times a second only")));
+        assert!(!a.due(at(5300), || true), "the lock screen still fades");
+        assert!(a.due(at(5850), || true) && !a.due(at(5900), || true), "once");
+        assert!(a.due(at(7400), || true));
+        assert!(a.due(at(11_400), || true) && !a.due(at(60_000), || true), "and then no more");
+        // locked again before the last one
+        assert!(!a.due(at(61_000), || false) && !a.due(at(61_300), || true) && !a.due(at(61_600), || false) && !a.due(at(70_000), || false));
     }
 
     #[test]

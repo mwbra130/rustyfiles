@@ -88,7 +88,14 @@ impl Resampler {
         let ch = self.channels;
         self.buf.extend_from_slice(input);
         let frames = self.buf.len() / ch;
-        let mut acc = vec![0f32; ch];
+        let mut acc_buf = [0f32; 8];
+        let mut acc_vec;
+        let acc: &mut [f32] = if ch <= 8 {
+            &mut acc_buf[..ch]
+        } else {
+            acc_vec = vec![0f32; ch];
+            &mut acc_vec
+        };
         // an output needs input up to pos + half
         while frames > 0 && self.pos + self.half < frames as f64 {
             let lo = (self.pos - self.half).ceil().max(0.0) as usize;
@@ -101,7 +108,7 @@ impl Resampler {
                     acc[c] += k * self.buf[base + c];
                 }
             }
-            out.extend_from_slice(&acc);
+            out.extend_from_slice(acc);
             self.pos += self.step;
         }
         // drop frames no later output can reach
@@ -138,9 +145,9 @@ pub fn map_channels(input: &[f32], from: usize, to: usize, out: &mut Vec<f32>) {
     }
     out.reserve(input.len() / from * to);
     const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    for f in input.chunks_exact(from) {
-        match (from, to) {
-            (1, _) => {
+    match (from, to) {
+        (1, _) => {
+            for f in input.chunks_exact(from) {
                 // front pair; any further channels silent
                 out.push(f[0]);
                 if to > 1 {
@@ -148,34 +155,50 @@ pub fn map_channels(input: &[f32], from: usize, to: usize, out: &mut Vec<f32>) {
                 }
                 out.extend(std::iter::repeat_n(0.0, to.saturating_sub(2)));
             }
-            (_, 1) => out.push(f.iter().sum::<f32>() / from as f32),
-            (3, 2) => {
-                let g = 1.0 / (1.0 + H);
+        }
+        (_, 1) => {
+            for f in input.chunks_exact(from) {
+                out.push(f.iter().sum::<f32>() / from as f32);
+            }
+        }
+        (3, 2) => {
+            let g = 1.0 / (1.0 + H);
+            for f in input.chunks_exact(from) {
                 out.push((f[0] + H * f[2]) * g);
                 out.push((f[1] + H * f[2]) * g);
             }
-            (5, 2) => {
-                let g = 1.0 / (1.0 + 2.0 * H);
+        }
+        (5, 2) => {
+            let g = 1.0 / (1.0 + 2.0 * H);
+            for f in input.chunks_exact(from) {
                 out.push((f[0] + H * f[2] + H * f[3]) * g);
                 out.push((f[1] + H * f[2] + H * f[4]) * g);
             }
-            (6, 2) => {
-                let g = 1.0 / (1.0 + 2.0 * H);
+        }
+        (6, 2) => {
+            let g = 1.0 / (1.0 + 2.0 * H);
+            for f in input.chunks_exact(from) {
                 out.push((f[0] + H * f[2] + H * f[4]) * g);
                 out.push((f[1] + H * f[2] + H * f[5]) * g);
             }
-            (8, 2) => {
-                // L R C LFE Ls Rs Lb Rb
-                let g = 1.0 / (1.0 + 3.0 * H);
+        }
+        (8, 2) => {
+            // L R C LFE Ls Rs Lb Rb
+            let g = 1.0 / (1.0 + 3.0 * H);
+            for f in input.chunks_exact(from) {
                 out.push((f[0] + H * f[2] + H * f[4] + H * f[6]) * g);
                 out.push((f[1] + H * f[2] + H * f[5] + H * f[7]) * g);
             }
-            (5, 6..) => {
+        }
+        (5, 6..) => {
+            for f in input.chunks_exact(from) {
                 // 5.0 has no LFE, and the device's comes before its surrounds
                 out.extend([f[0], f[1], f[2], 0.0, f[3], f[4]]);
                 out.extend(std::iter::repeat_n(0.0, to - 6));
             }
-            _ => {
+        }
+        _ => {
+            for f in input.chunks_exact(from) {
                 // the channels both have in common, the rest silent (or dropped)
                 for c in 0..to {
                     out.push(if c < from { f[c] } else { 0.0 });

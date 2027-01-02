@@ -105,6 +105,8 @@ pub fn on_shell_changed(mode: ShellMode, cx: &mut App) {
     super::cover::shell_changed(cx);
     // Win+E and Win+D follow who owns the shell window
     super::keylayer::shell_changed(cx);
+    // the volume indicator follows its setting while no shell draws Windows' own
+    crate::dock::hyperisland::on_settings(cx);
     sync_keys(cx);
     sync_minimized();
     sync_saved_files();

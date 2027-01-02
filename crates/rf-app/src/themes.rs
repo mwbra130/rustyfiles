@@ -90,7 +90,7 @@ pub fn read_list(d: &std::path::Path) -> std::io::Result<Vec<String>> {
         // (a store install unpacks into `.<id>.<pid>.install` first: one left by a crash is not a theme)
         .filter(|n| !n.starts_with('.'))
         .collect();
-    v.sort_by_key(|s| s.to_lowercase());
+    v.sort_by_cached_key(|s| s.to_lowercase());
     Ok(v)
 }
 
@@ -224,15 +224,19 @@ pub fn parse(text: &str) -> Result<Theme, String> {
     });
     let (light, dark) = (part("light"), part("dark"));
     let cards = [&light, &dark].map(|set| set.iter().find(|(key, _)| key == "card_bg").map(|(_, c)| *c));
-    Ok(Theme { dark, light, cards, font, text_percent, file_colors: parse_file_colors(text), ..Default::default() })
+    Ok(Theme { dark, light, cards, font, text_percent, file_colors: file_colors_of(&table), ..Default::default() })
 }
 
 /// The `[[file_colors]]` of a `theme.toml`: each entry a list of `extensions` and its colour, `dark` and `light` for each theme or
 /// `color` for both (`dark` / `light` win over it). The first entry that names an extension gives its colour. An entry that cannot
 /// be read is left out and logged. Pure.
 pub fn parse_file_colors(text: &str) -> FileColors {
+    let Ok(table) = text.parse::<toml::Table>() else { return FileColors::default() };
+    file_colors_of(&table)
+}
+
+fn file_colors_of(table: &toml::Table) -> FileColors {
     let mut out = FileColors::default();
-    let Ok(table) = text.parse::<toml::Table>() else { return out };
     let Some(entries) = table.get("file_colors") else { return out };
     let Some(entries) = entries.as_array() else {
         log::warn!("theme: file_colors is a list of [[file_colors]] entries (docs/themes.md)");

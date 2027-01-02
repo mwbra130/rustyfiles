@@ -16,10 +16,19 @@ const TAG_MOUNT_POINT: u32 = 0xA000_0003;
 /// Makes `link` a junction to the folder `target` (a full path with a drive letter). One that is there already is turned to the new
 /// target in place, so the name never goes missing in between. A folder with something in it is refused by Windows and stays as it is.
 pub fn point(link: &Path, target: &Path) -> anyhow::Result<()> {
+    set_target(link, target, true)
+}
+
+/// A copy must leave an existing folder or junction alone, even if it appeared after the plan was made.
+pub(crate) fn point_new(link: &Path, target: &Path) -> anyhow::Result<()> {
+    set_target(link, target, false)
+}
+
+fn set_target(link: &Path, target: &Path, replace: bool) -> anyhow::Result<()> {
     let data = reparse_data(target)?;
     let made = match std::fs::create_dir(link) {
         Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) if replace && e.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e.into()),
     };
     let set = write(link, &data);

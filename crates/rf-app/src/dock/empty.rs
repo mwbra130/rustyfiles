@@ -58,6 +58,11 @@ pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32
 
 /// As [`right_controls`], with each of the island's own buttons as wide as `widths` says (the battery block's is wider).
 pub fn right_controls_with(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, widths: &[f32]) -> Vec<Box4> {
+    right_controls_with_bell(clock_width, tray, tray_extra, widths, true)
+}
+
+/// As [`right_controls_with`], omitting the notification bell box when `bell` is false (issue 8332).
+pub fn right_controls_with_bell(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, widths: &[f32], bell: bool) -> Vec<Box4> {
     let y = |h: f32| (SIDE_HEIGHT - h) / 2.0;
     let mut out = Vec::new();
     let mut x = plan::SIDE_PAD;
@@ -79,9 +84,11 @@ pub fn right_controls_with(clock_width: f32, tray: Option<TrayShape>, tray_extra
         at += w + plan::RIGHT_GAP;
     }
     let clock = x + plan::status_block_of(widths);
-    let bell = clock + clock_width + plan::RIGHT_GAP;
     out.push([clock, y(plan::CLOCK_H), clock_width, plan::CLOCK_H]);
-    out.push([bell, y(plan::BUTTON), plan::BUTTON, plan::BUTTON]);
+    if bell {
+        let bell_x = clock + clock_width + plan::RIGHT_GAP;
+        out.push([bell_x, y(plan::BUTTON), plan::BUTTON, plan::BUTTON]);
+    }
     out
 }
 
@@ -486,6 +493,9 @@ mod tests {
         let extra = plan::BATTERY_BLOCK_BUTTON - plan::BUTTON;
         let plain = right_controls(cw, None, 0.0, 3);
         let wide = right_controls_with(cw, None, 0.0, &[plan::BUTTON, plan::BATTERY_BLOCK_BUTTON, plan::BUTTON]);
+        let without_bell = right_controls_with_bell(cw, None, 0.0, &[plan::BUTTON, plan::BATTERY_BLOCK_BUTTON, plan::BUTTON], false);
+        assert_eq!(without_bell.len() + 1, wide.len());
+        assert_eq!(without_bell.last(), wide.get(wide.len() - 2));
         assert_eq!(wide[0], plain[0]);
         assert_eq!((wide[1][0], wide[1][2]), (plain[1][0], plan::BATTERY_BLOCK_BUTTON));
         for i in 2..5 {

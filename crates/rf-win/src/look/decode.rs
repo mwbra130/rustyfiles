@@ -378,8 +378,13 @@ impl Animation {
             return None;
         }
         file.seek(SeekFrom::Start(0)).ok()?;
-        animation_frames(file, format)?;
-        Some(Self { bytes: std::fs::read(path).ok()?.into(), format })
+        animation_frames(&mut file, format)?;
+        // the same open file, read once: opening it again by path to read it whole was a second open of a
+        // file that may be large, and could even name a different file by then
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(Self { bytes: bytes.into(), format })
     }
 
     /// How many frames it seems to have, without decoding one; 0 when that is not known. One that is broken gives fewer.
@@ -597,6 +602,11 @@ fn tiff(path: &Path, max_side: u32) -> Option<Decoded> {
 
 /// Windows Imaging Component: kurulu codec'ler (HEIC, AVIF, JXL, JPEG XR, kamera RAW…).
 fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+    // (WIC finds one of the three planes of such a file: a red picture, issue 5334)
+    if let Some(b) = super::avif_rgb::decode(path) {
+        let (width, height) = (b.width, b.height);
+        return Ok(Decoded { source: DecodedSource::WindowsCodec, frames: vec![(super::avif_rgb::within(b, max_side), 0)], orientation: 1, exif: Vec::new(), width, height });
+    }
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};

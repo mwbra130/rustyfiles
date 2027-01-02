@@ -119,16 +119,16 @@ impl Tuning {
             "strength" => self.strength = v,
             "dc" => self.dc_mult = v,
             "round" => self.round_threshold = v,
-            "epf" => self.epf_iters = v as u32,
+            "epf" => self.epf_iters = (v as u32).min(3),
             "gab" => self.gaborish = v > 0.0,
-            "sharp" => self.epf_sharpness = v as u8,
+            "sharp" => self.epf_sharpness = (v as u8).min(7),
             "verbose" => self.verbose = v > 0.0,
             "eq" => self.epf_sigma[0] = v,
             "e0" => self.epf_sigma[1] = v,
             "e2" => self.epf_sigma[2] = v,
             "eb" => self.epf_sigma[3] = v,
-            "xqm" => self.x_qm_scale = v as u32,
-            "bqm" => self.b_qm_scale = v as u32,
+            "xqm" => self.x_qm_scale = (v as u32).min(7),
+            "bqm" => self.b_qm_scale = (v as u32).min(7),
             "cfl" => self.cfl = v > 0.0,
             "tiles" => self.cfl_tiles = v > 0.0,
             "threads" => self.threads = v as usize,
@@ -141,14 +141,14 @@ impl Tuning {
             "dcy" => self.dc_scale[1] = v,
             "dcb" => self.dc_scale[2] = v,
             k if k.len() == 3 && k.starts_with('w') => {
-                // wy2 = 0.2: the band step 2 of Y moved by 0.2
-                let c = match &k[1..2] {
-                    "x" => 0,
-                    "y" => 1,
-                    "b" => 2,
+                // wy2 = 0.2: the band step 2 of Y moved by 0.2 (by bytes: a three-byte key like "w\u{e9}" is no setting, not a panic)
+                let c = match k.as_bytes()[1] {
+                    b'x' => 0,
+                    b'y' => 1,
+                    b'b' => 2,
                     _ => return false,
                 };
-                let i: usize = k[2..3].parse().unwrap_or(9);
+                let i: usize = (k.as_bytes()[2] as char).to_digit(10).map_or(9, |d| d as usize);
                 if i > 5 {
                     return false;
                 }
@@ -202,6 +202,10 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
     if rgba.len() < needed {
         return Err(Error::BufferTooShort { needed, got: rgba.len() });
     }
+    // the header holds these in two and three bits, and the sharpness table in three: a value past that was
+    // written cut down while the picture was made with the whole of it, which no decoder could read back
+    let clamped = Tuning { epf_iters: tuning.epf_iters.min(3), epf_sharpness: tuning.epf_sharpness.min(7), x_qm_scale: tuning.x_qm_scale.min(7), b_qm_scale: tuning.b_qm_scale.min(7), ..tuning.clone() };
+    let tuning = &clamped;
     let threads = par::thread_count(tuning.threads, w * h);
     let started = std::time::Instant::now();
     let lap =|what: &str| {
@@ -250,7 +254,8 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
     lap("dct");
     // How much of Y the decoder adds back to X and B: the format's defaults (nothing, all) or a fit to this picture,
     // in the form the header stores it (two 16-bit floats and, for the low frequencies, an offset in 84ths).
-    let fit = if tuning.cfl { vardct::fit_cfl(&coefs) } else { [0.0, 1.0, 0.0, 1.0] };
+    let (fit, tile_sums) = if tuning.cfl || tuning.cfl_tiles { vardct::cfl_sums(&coefs, bw, bh) } else { ([0.0, 1.0, 0.0, 1.0], Vec::new()) };
+    let fit = if tuning.cfl { fit } else { [0.0, 1.0, 0.0, 1.0] };
     let small = |v: f32| if v.abs() < 1e-3 { 0.0 } else { v };
     let base_bits = [bits::f16_bits(small(fit[0])), bits::f16_bits(small(fit[1]))];
     let base = [bits::f16_value(base_bits[0]), bits::f16_value(base_bits[1])];
@@ -269,7 +274,7 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
     // every block gets the same quant (an activity-based map was tried, and cost more than it saved)
     let quant_map = vec![raw_quant as u16; bw * bh];
     let tiles = (bw.div_ceil(8), bh.div_ceil(8));
-    let tile_cfl = if tuning.cfl_tiles { vardct::fit_cfl_tiles(&coefs, bw, bh, [cfl[0], cfl[1]]) } else { vec![[0, 0]; tiles.0 * tiles.1] };
+    let tile_cfl = if tuning.cfl_tiles { vardct::fit_cfl_tiles(&tile_sums, [cfl[0], cfl[1]]) } else { vec![[0, 0]; tiles.0 * tiles.1] };
     let big = (tuning.big_blocks && w * h >= tuning.big_min_pixels).then_some(vardct::BigParams { max_nonzero: tuning.big_max_nonzero, bias: tuning.big_bias });
     let blocks = vardct::quantize(&planes, &coefs, bw, bh, &quant_map, &tile_cfl, &q, big.as_ref(), threads);
     drop((planes, coefs));
@@ -317,7 +322,6 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
         let mut dc_tokens = Vec::new();
         modular::encode_channels(&vardct::dc_channels(&blocks, x0, y0, x1, y1), 1 + lg as u32, &tree, &mut dc_tokens);
         let (lw, lh) = (x1 - x0, y1 - y0);
-        let nb = lw * lh;
         let (tw, th) = (lw.div_ceil(8), lh.div_ceil(8));
         let mut tile = [Vec::with_capacity(tw * th), Vec::with_capacity(tw * th)];
         for ty in 0..th {
@@ -336,10 +340,15 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
             Chan { w: tw, h: th, data: t0 },
             Chan { w: tw, h: th, data: t1 },
             Chan { w: count, h: 2, data: qdata },
-            Chan { w: lw, h: lh, data: vec![tuning.epf_sharpness as i32; nb] },
         ];
         let mut meta_tokens = Vec::new();
-        modular::encode_channels(&meta, 1 + 2 * n_lf as u32 + lg as u32, &tree, &mut meta_tokens);
+        let stream = 1 + 2 * n_lf as u32 + lg as u32;
+        modular::encode_channels(&meta, stream, &tree, &mut meta_tokens);
+        // the fourth channel is the filter sharpness, the same for every block: its tokens are written
+        // directly instead of building a plane of the one value (the tree gives channel 3 the gradient leaf)
+        let (pred, id) = tree.leaf_of(stream, 3);
+        debug_assert_eq!(pred, modular::PRED_GRADIENT);
+        modular::encode_constant(lw, lh, tuning.epf_sharpness as i32, id, &mut meta_tokens);
         (dc_tokens, meta_tokens, count)
     });
 
@@ -348,20 +357,15 @@ pub fn encode_tuned(width: u32, height: u32, rgba: &[u8], has_alpha: bool, tunin
     let mut alpha_groups: Vec<Vec<ans::Token>> = Vec::new();
     if has_alpha {
         if n_groups == 1 {
-            let alpha: Vec<i32> = rgba.chunks_exact(4).take(w * h).map(|p| p[3] as i32).collect();
             let (pred, id) = tree.leaf_of(0, 0);
-            modular::encode_gradient(&Chan { w, h, data: alpha }, pred, id, &mut alpha_global);
+            modular::encode_alpha_gradient(rgba, w, 0, 0, w, h, pred, id, &mut alpha_global);
         } else {
             alpha_groups = par::par_map(n_groups, threads, |g| {
                 let (x0, y0) = (g % gw * GROUP, g / gw * GROUP);
                 let (x1, y1) = ((x0 + GROUP).min(w), (y0 + GROUP).min(h));
-                let mut data = Vec::with_capacity((x1 - x0) * (y1 - y0));
-                for y in y0..y1 {
-                    data.extend(rgba[(y * w + x0) * 4..(y * w + x1) * 4].chunks_exact(4).map(|p| p[3] as i32));
-                }
                 let (pred, id) = tree.leaf_of(3 * n_lf as u32 + 18 + g as u32, 0);
                 let mut t = Vec::new();
-                modular::encode_gradient(&Chan { w: x1 - x0, h: y1 - y0, data }, pred, id, &mut t);
+                modular::encode_alpha_gradient(rgba, w, x0, y0, x1 - x0, y1 - y0, pred, id, &mut t);
                 t
             });
         }
@@ -660,5 +664,40 @@ fn put_quant_lf(bw: &mut BitWriter, v: u32) {
             bw.put(3, 2);
             bw.put((v - 1) as u64, 16);
         }
+    }
+}
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+
+    #[test]
+    fn a_setting_name_that_is_not_ascii_is_no_setting_not_a_panic() {
+        let mut t = Tuning::from_quality(90.0);
+        assert!(!t.set("w\u{e9}", 1.0));
+        assert!(t.set("wy2", 0.2));
+        assert_eq!(t.band_delta[1][2], 0.2);
+    }
+
+    #[test]
+    fn values_past_their_bits_are_held_to_what_the_header_can_say() {
+        let mut t = Tuning::from_quality(90.0);
+        assert!(t.set("epf", 9.0) && t.epf_iters == 3);
+        assert!(t.set("sharp", 99.0) && t.epf_sharpness == 7);
+        assert!(t.set("xqm", 9.0) && t.x_qm_scale == 7);
+        assert!(t.set("bqm", 9.0) && t.b_qm_scale == 7);
+        // set by hand, past the bits: the same file as the largest value the header can say
+        let px = vec![200u8, 100, 50, 255].repeat(64 * 64);
+        let mut over = Tuning::from_quality(90.0);
+        over.epf_iters = 9;
+        over.epf_sharpness = 99;
+        over.x_qm_scale = 9;
+        over.b_qm_scale = 12;
+        let mut at = Tuning::from_quality(90.0);
+        at.epf_iters = 3;
+        at.epf_sharpness = 7;
+        at.x_qm_scale = 7;
+        at.b_qm_scale = 7;
+        assert_eq!(encode_tuned(64, 64, &px, false, &over).unwrap(), encode_tuned(64, 64, &px, false, &at).unwrap());
     }
 }
