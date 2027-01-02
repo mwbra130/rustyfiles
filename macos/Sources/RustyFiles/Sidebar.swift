@@ -49,13 +49,25 @@ final class SidebarView: FlippedView {
     /// The folders inside `dir` (not hidden, not packages), by name.
     private static func subfolders(_ dir: URL) -> [URL] {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isHiddenKey]
-        let all = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])) ?? []
-        return all.filter {
-            let v = try? $0.resourceValues(forKeys: Set(keys))
-            return v?.isDirectory == true && v?.isPackage != true
+        guard let walk = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: keys,
+                                                         options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]) else { return [] }
+        // the first 400 by name, kept while enumerating: a folder with 100,000 subfolders
+        // is not sorted whole to show 400 of them
+        func byName(_ a: URL, _ b: URL) -> Bool {
+            a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending
         }
-        .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        .prefix(400).map { $0 }
+        var kept: [URL] = []
+        for case let url as URL in walk {
+            let v = try? url.resourceValues(forKeys: Set(keys))
+            guard v?.isDirectory == true && v?.isPackage != true else { continue }
+            kept.append(url)
+            if kept.count >= 800 {
+                kept.sort(by: byName)
+                kept.removeLast(kept.count - 400)
+            }
+        }
+        kept.sort(by: byName)
+        return Array(kept.prefix(400))
     }
 
     private func treeItems(_ dir: URL, depth: Int, title: String? = nil, icon: String = "folder") -> [Item] {
@@ -216,20 +228,28 @@ final class SidebarView: FlippedView {
     @objc private func volumesChanged() { reload() }
 
     /// A pinned folder's icon: the known folders have their own (on macOS icons), as in Finder.
-    static func placeIcon(_ url: URL) -> String {
+    private static let knownPlaces: [String: String] = {
         let fm = FileManager.default
         let known: [(FileManager.SearchPathDirectory, String)] = [
             (.desktopDirectory, "place-desktop"), (.downloadsDirectory, "place-downloads"), (.documentDirectory, "place-documents"),
             (.picturesDirectory, "place-pictures"), (.musicDirectory, "place-music"), (.moviesDirectory, "place-movies"),
             (.developerDirectory, "place-developer"),
         ]
-        let path = url.standardizedFileURL.path
-        for (dir, icon) in known where fm.urls(for: dir, in: .userDomainMask).first?.standardizedFileURL.path == path { return icon }
-        return path == fm.homeDirectoryForCurrentUser.standardizedFileURL.path ? "place-home" : "folder"
+        var out: [String: String] = [fm.homeDirectoryForCurrentUser.standardizedFileURL.path: "place-home"]
+        for (dir, icon) in known {
+            if let path = fm.urls(for: dir, in: .userDomainMask).first?.standardizedFileURL.path { out[path] = icon }
+        }
+        return out
+    }()
+
+    static func placeIcon(_ url: URL) -> String {
+        knownPlaces[url.standardizedFileURL.path] ?? "folder"
     }
 
     func reload() {
         let fm = FileManager.default
+        let hidden = Set(AppSettings.hiddenPlaces)
+        func hides(_ url: URL) -> Bool { hidden.contains(url.standardizedFileURL.path) }
         var items: [Item] = [
             Item(kind: .home, title: String(localized: "Home"), icon: "house", url: BrowserTab.homeURL),
             Item(kind: .place, title: String(localized: "Recents"), icon: "clock", url: BrowserTab.recentsURL),
@@ -244,10 +264,10 @@ final class SidebarView: FlippedView {
         for section in AppSettings.sidebarSectionOrder where AppSettings.showsSection(section) {
             switch section {
             case .libraries:
-                if !AppSettings.hidesPlace(URL(fileURLWithPath: "/Applications")) {
+                if !hides(URL(fileURLWithPath: "/Applications")) {
                     items.append(Item(kind: .place, title: fm.displayName(atPath: "/Applications"), icon: "app-window-mac", url: URL(fileURLWithPath: "/Applications")))
                 }
-                if let lib = fm.urls(for: .libraryDirectory, in: .userDomainMask).first, !AppSettings.hidesPlace(lib) {
+                if let lib = fm.urls(for: .libraryDirectory, in: .userDomainMask).first, !hides(lib) {
                     items.append(Item(kind: .place, title: String(localized: "Library"), icon: "library", url: lib))
                 }
             case .pinned:
@@ -262,7 +282,8 @@ final class SidebarView: FlippedView {
                     }
                 }
             case .drives:
-                let keys: [URLResourceKey] = [.volumeLocalizedNameKey, .volumeIsLocalKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey]
+                let keys: [URLResourceKey] = [.volumeLocalizedNameKey, .volumeIsLocalKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
+                                              .volumeIsBrowsableKey, .volumeIsEjectableKey, .volumeIsRemovableKey, .volumeIsInternalKey]
                 // no .skipHiddenVolumes: macOS hides browsable volumes from that list, e.g. virtiofs
                 // shared folders (issue 1023) - filter on volumeIsBrowsable ourselves instead
                 let volumes = (fm.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: []) ?? [])
@@ -270,7 +291,7 @@ final class SidebarView: FlippedView {
                 if !volumes.isEmpty {
                     addSection(.drives, String(localized: "Drives")) {
                         // without it a Mac that is not on a share has no way to reach one from here
-                        volumes.filter { !AppSettings.hidesPlace($0) }.map { v in
+                        volumes.filter { !hides($0) }.map { v in
                             let values = try? v.resourceValues(forKeys: Set(keys))
                             let icon = values?.volumeIsLocal == false ? "server" : "hard-drive"
                             var item = Item(kind: .drive, title: values?.volumeLocalizedName ?? v.lastPathComponent, icon: icon, url: v)
@@ -280,7 +301,8 @@ final class SidebarView: FlippedView {
                                 item.used = Double(used) / Double(total)
                                 item.space = "\(formatSize(bytes: UInt64(used))) / \(formatSize(bytes: UInt64(total)))"
                             }
-                            item.ejectable = Self.isEjectable(v)
+                            item.ejectable = values?.volumeIsEjectable == true || values?.volumeIsRemovable == true
+                                || values?.volumeIsLocal == false || values?.volumeIsInternal == false
                             return item
                         } + [Item(kind: .connect, title: String(localized: "Connect to Server…"), icon: "server", url: nil)]
                     }
@@ -327,13 +349,16 @@ final class SidebarView: FlippedView {
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         let names: [String: String] = ["GoogleDrive": "Google Drive", "OneDrive": "OneDrive", "Dropbox": "Dropbox", "Box": "Box", "pCloudDrive": "pCloud Drive"]
         let providers = roots.map { $0.lastPathComponent.split(separator: "-", maxSplits: 1).map(String.init) }
+        var counts: [String: Int] = [:]
+        for parts in providers { counts[parts[0], default: 0] += 1 }
         for (url, parts) in zip(roots, providers) {
             let provider = names[parts[0]] ?? parts[0]
-            let several = providers.filter { $0[0] == parts[0] }.count > 1
+            let several = (counts[parts[0]] ?? 0) > 1
             let title = several && parts.count > 1 ? "\(provider) (\(parts[1]))" : provider
             out.append((title, url))
         }
-        return out.filter { !AppSettings.hidesPlace($0.1) }
+        let hidden = Set(AppSettings.hiddenPlaces)
+        return out.filter { !hidden.contains($0.1.standardizedFileURL.path) }
     }
 
     override func layout() {
@@ -363,6 +388,7 @@ final class SidebarView: FlippedView {
     static func norm(_ u: URL) -> URL {
         guard u.isFileURL else { return u }
         if let cached = normCache[u.path] { return cached }
+        if normCache.count >= 10_000 { normCache.removeAll() }
         let standardized = u.standardizedFileURL
         normCache[u.path] = standardized
         return standardized
@@ -427,11 +453,12 @@ final class SidebarListView: HoverView {
 
     private func rects() -> [NSRect] {
         var y: CGFloat = 4
+        let compact = AppSettings.compactSidebar
+        let driveSpace = AppSettings.sidebarDriveSpace
         return items.map { item in
-            let compact = AppSettings.compactSidebar
             var h: CGFloat = item.kind == .header ? (compact ? 6 : 12) + 16 + 4 : (compact ? 24 : 32)
             // a drive's bar, and its numbers under it (Settings › Show drive space in numbers)
-            if item.used != nil { h = AppSettings.sidebarDriveSpace ? 54 : 38 }
+            if item.used != nil { h = driveSpace ? 54 : 38 }
             let r = NSRect(x: 8, y: y, width: bounds.width - 16, height: h)
             y += h + 2
             return r
@@ -614,19 +641,22 @@ final class SidebarListView: HoverView {
 
     override func draw(_ dirtyRect: NSRect) {
         let p = Palette.of(self)
-        let hot = hoverPoint.flatMap(rowIndex(at:))
+        let rows = rects()
+        let font = Self.itemFont
+        let compact = AppSettings.compactSidebar
+        let hot = hoverPoint.flatMap { pt in rows.firstIndex { $0.contains(pt) } }
         let selected = owner?.selectedURL.map(SidebarView.norm)
         let preferred = pinnedTreeIndex
         if let gap = pinGap {
             // a line where the dragged folder will be pinned
-            let rows = zip(items, rects()).filter { $0.0.kind == .pinned }.map(\.1)
+            let rows = zip(items, rows).filter { $0.0.kind == .pinned }.map(\.1)
             if let r = rows.indices.contains(gap) ? rows[gap] : rows.last {
                 p.accent.setFill()
                 NSBezierPath(roundedRect: NSRect(x: r.minX + 4, y: rows.indices.contains(gap) ? r.minY - 2 : r.maxY, width: r.width - 8, height: 2),
                              xRadius: 1, yRadius: 1).fill()
             }
         }
-        for (i, (item, r)) in zip(items, rects()).enumerated() {
+        for (i, (item, r)) in zip(items, rows).enumerated() where r.intersects(dirtyRect) {
             if item.kind == .header {
                 if item.pinHeader, fileDrag {
                     if dropIndex == i { Draw.roundedRect(r, radius: Metrics.radiusSmall, fill: p.selection) }
@@ -635,7 +665,7 @@ final class SidebarListView: HoverView {
                               font: Metrics.textXsSemibold, color: p.accent)
                     continue
                 }
-                let y = r.minY + (AppSettings.compactSidebar ? 6 : 12)
+                let y = r.minY + (compact ? 6 : 12)
                 let color = hot == i ? p.textSecondary : p.textTertiary
                 Draw.text(item.title, in: NSRect(x: r.minX + 8, y: y, width: r.width - 32, height: 16), font: Metrics.textXsSemibold, color: color)
                 Draw.icon(item.expanded ? "chevron-down" : "chevron-right",
@@ -684,7 +714,7 @@ final class SidebarListView: HoverView {
                     Draw.icon(item.expanded ? "chevron-down" : "chevron-right", in: NSRect(x: x, y: r.minY, width: 12, height: r.height), size: 12, color: p.textTertiary)
                 }
                 Draw.icon(item.icon, in: NSRect(x: x + 14, y: r.minY, width: 16, height: r.height), size: 16, color: p.accent)
-                Draw.text(item.title, in: NSRect(x: x + 14 + 16 + 8, y: r.minY, width: max(r.maxX - (x + 38) - 4, 0), height: r.height), font: Self.itemFont, color: p.text)
+                Draw.text(item.title, in: NSRect(x: x + 14 + 16 + 8, y: r.minY, width: max(r.maxX - (x + 38) - 4, 0), height: r.height), font: font, color: p.text)
                 continue
             } else {
                 Draw.icon(item.icon, in: NSRect(x: r.minX + 8, y: r.minY, width: 16, height: r.height), size: 16, color: iconColor)
@@ -692,13 +722,13 @@ final class SidebarListView: HoverView {
             // (an ejectable drive's name and bar make room for its eject button)
             let ejectW: CGFloat = item.ejectable ? 22 : 0
             if item.ejectable, let url = item.url, !SidebarView.isEjecting(url) {
-                let hotEject = hoverPoint.map { ejectRect(i).contains($0) } ?? false
-                Draw.icon("eject", in: ejectRect(i), size: 14, color: hotEject ? p.text : p.textTertiary)
+                let hotEject = hoverPoint.map { ejectRect(i, row: r).contains($0) } ?? false
+                Draw.icon("eject", in: ejectRect(i, row: r), size: 14, color: hotEject ? p.text : p.textTertiary)
             }
             if let used = item.used {
                 // the name, a 2 px bar 5 under it, the numbers 2 under that (workspace.rs sidebar drives)
                 let x = r.minX + 8 + 16 + 8, w = r.width - 40 - ejectW
-                Draw.text(item.title, in: NSRect(x: x, y: r.minY + 6, width: w, height: 20), font: Self.itemFont, color: p.text)
+                Draw.text(item.title, in: NSRect(x: x, y: r.minY + 6, width: w, height: 20), font: font, color: p.text)
                 let bar = NSRect(x: x, y: r.minY + 6 + 20 + 3, width: w, height: 2)
                 Draw.roundedRect(bar, radius: 1, fill: p.pressed)
                 Draw.roundedRect(NSRect(x: bar.minX, y: bar.minY, width: bar.width * CGFloat(min(max(used, 0), 1)), height: 2), radius: 1, fill: used > 0.9 ? p.danger : p.accent)
@@ -707,7 +737,7 @@ final class SidebarListView: HoverView {
                 }
                 continue
             }
-            Draw.text(item.title, in: NSRect(x: r.minX + 8 + 16 + 8, y: r.minY, width: r.width - 40 - ejectW, height: r.height), font: Self.itemFont, color: p.text)
+            Draw.text(item.title, in: NSRect(x: r.minX + 8 + 16 + 8, y: r.minY, width: r.width - 40 - ejectW, height: r.height), font: font, color: p.text)
         }
     }
 
