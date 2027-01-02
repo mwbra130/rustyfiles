@@ -125,7 +125,11 @@ pub struct Writer<W: Write> {
 
 impl<W: Write> Writer<W> {
     pub fn new(w: W) -> Self {
-        Writer { w, buf: Vec::with_capacity(FRAME_TARGET + 2048), in_buf: 0, total: 0 }
+        // the first four bytes hold the frame link count, filled in at flush time, so a frame
+        // is written from this buffer with no second copy of the whole frame
+        let mut buf = Vec::with_capacity(FRAME_TARGET + 2048);
+        buf.resize(4, 0);
+        Writer { w, buf, in_buf: 0, total: 0 }
     }
 
     pub fn begin(&mut self, volume: char, records: u32) -> io::Result<()> {
@@ -157,19 +161,19 @@ impl<W: Write> Writer<W> {
         self.buf.extend_from_slice(l.name.as_bytes());
         self.in_buf += 1;
         self.total += 1;
-        if self.buf.len() >= FRAME_TARGET { self.flush_links() } else { Ok(()) }
+        if self.buf.len() >= FRAME_TARGET + 4 { self.flush_links() } else { Ok(()) }
     }
 
     fn flush_links(&mut self) -> io::Result<()> {
         if self.in_buf == 0 {
             return Ok(());
         }
-        let mut p = Vec::with_capacity(4 + self.buf.len());
-        p.extend_from_slice(&self.in_buf.to_le_bytes());
-        p.extend_from_slice(&self.buf);
+        self.buf[..4].copy_from_slice(&self.in_buf.to_le_bytes());
+        let result = frame(&mut self.w, tag::LINKS, &self.buf);
         self.buf.clear();
+        self.buf.resize(4, 0);
         self.in_buf = 0;
-        frame(&mut self.w, tag::LINKS, &p)
+        result
     }
 
     pub fn end(mut self) -> io::Result<()> {
@@ -214,9 +218,13 @@ pub fn read_stream<R: Read>(
         if len > MAX_FRAME {
             return Err(WireError::Malformed("frame too long"));
         }
-        payload.clear();
-        payload.resize(len, 0);
-        r.read_exact(&mut payload)?;
+        // the buffer keeps the longest frame it has held, so a frame is read over the
+        // last one with no zeroing of the whole frame first
+        if payload.len() < len {
+            payload.resize(len, 0);
+        }
+        r.read_exact(&mut payload[..len])?;
+        let payload = &payload[..len];
         match (fh[0], volume) {
             (tag::ERROR, _) => return Err(WireError::Helper(payload.first().copied().unwrap_or(0))),
             (tag::BEGIN, None) => {
