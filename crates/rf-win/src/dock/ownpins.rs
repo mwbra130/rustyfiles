@@ -113,7 +113,7 @@ impl OwnPin {
 /// process. WHY a classic app's id is kept too: its jump list is named by it, and with the app closed there is no window left to ask
 /// (Visual Studio, pinned from its window, lost Pinned and Recent from its menu each time it was closed). A browser's site is left
 /// out: the pin starts the browser, and with the site's id it would no longer take the browser's windows (issues 150 and 2687).
-fn app_id_of(key: &str, exe: &str) -> Option<String> {
+pub fn app_id_of(key: &str, exe: &str) -> Option<String> {
     let key = key.to_lowercase();
     let program = key == exe || key.contains(['\\', '/']) || key.starts_with("pid:");
     (!key.is_empty() && !program && !is_web_app(&key) && !is_uuid(&key)).then_some(key)

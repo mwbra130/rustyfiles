@@ -64,11 +64,19 @@ pub fn type_ext(path: &Path) -> Option<String> {
 
 /// A file's extension as the rules keep it; `None` for a name without one.
 pub fn ext_of(path: &Path) -> Option<String> {
-    clean_ext(&type_ext(path)?)
+    let name = path.file_name()?.to_string_lossy();
+    let (_, ext) = name.rsplit_once('.')?;
+    if ext.is_empty() { None } else { clean_ext(ext) }
 }
 
 /// The list for an extension: the first that names it.
 pub fn rule_for<'a>(rules: &'a [OpenRule], ext: &str) -> Option<&'a OpenRule> {
+    if ext.is_ascii() {
+        // Stored extensions are lower case; compare without building a lowered copy.
+        return rules.iter().find(|r| {
+            r.exts.iter().any(|e| e.len() == ext.len() && e.bytes().zip(ext.bytes()).all(|(a, b)| a == b.to_ascii_lowercase()))
+        });
+    }
     let ext = ext.to_lowercase();
     rules.iter().find(|r| r.exts.iter().any(|e| *e == ext))
 }
@@ -111,7 +119,7 @@ pub fn program_label(path: &str) -> String {
 /// Whether a file of this extension does something by itself when it is opened (a program, a script, an installer): a list for it
 /// starts with the double click left to Windows, so that making "Open with" entries for `.exe` does not stop programs from running.
 pub fn runs_by_itself(ext: &str) -> bool {
-    matches!(ext.to_lowercase().as_str(), "exe" | "com" | "bat" | "cmd" | "msi" | "scr" | "lnk" | "ps1" | "vbs" | "appref-ms")
+    ["exe", "com", "bat", "cmd", "msi", "scr", "lnk", "ps1", "vbs", "appref-ms"].iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 /// A new list for these extensions.

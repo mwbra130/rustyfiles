@@ -125,7 +125,7 @@ struct Ui {
     /// Cached result of [`collect`] keyed by `(lang, settings::changes(), addons::CHANGES)` so search/filter renders avoid
     /// rebuilding all settings pages on every hover, scroll, or keystroke.
     /// Kept for [`COLLECTED_FOR`] at most: a few rows come from elsewhere (the terminal's profiles, the key bindings).
-    collected_cache: Option<((Lang, u64, u64), std::time::Instant, Vec<Found>)>,
+    collected_cache: Option<((Lang, u64, u64), std::time::Instant, std::rc::Rc<Vec<Found>>)>,
     /// The title of the row a `--settings=…#id` link named ([`open_link`]), marked at the next draw: the mark needs the window, which
     /// the link, coming from another process or the command line, does not have.
     link: Option<String>,
@@ -145,8 +145,8 @@ impl Global for Ui {}
 /// The settings searched, folded once (`settings_search::Index`), and what they were made from.
 struct Searched {
     lang: Lang,
-    /// Every setting the pages gave, as collected (what says whether the index still holds).
-    collected: Vec<Found>,
+    /// Every setting the pages gave, as collected (the same shared list says whether the index still holds).
+    collected: std::rc::Rc<Vec<Found>>,
     /// The settings searched: each once, and only those of a page this system shows.
     kept: Vec<Found>,
     index: crate::settings_search::Index,
@@ -485,7 +485,7 @@ pub(crate) fn page_words(sub: Sub) -> String {
     let info = nav::info(sub);
     let cat = nav::CATS.iter().find(|c| c.0 == info.cat).map_or("", |c| c.2);
     let mut words: Vec<&str> = Vec::new();
-    for text in [info.name, info.shown_name(), info.blurb, cat] {
+    for text in [info.name, info.shown_name(), info.shown_blurb(), cat] {
         words.push(text);
         words.push(crate::i18n::t(text));
         words.extend(crate::i18n::english_of(text));
@@ -518,13 +518,14 @@ fn ranked_in(kept: &[Found], index: &crate::settings_search::Index, query: &str)
 /// [`ranked_in`] over the settings the pages gave, folded again only when they or the language changed since the last search
 /// (the window is drawn again on every hover while results are shown; folding every setting and its page's words each time was
 /// work for nothing: review of M11).
-fn ranked_kept(all: &[Found], query: &str, cx: &mut App) -> Vec<(Found, crate::settings_search::Hit)> {
+fn ranked_kept(all: &std::rc::Rc<Vec<Found>>, query: &str, cx: &mut App) -> Vec<(Found, crate::settings_search::Hit)> {
     let lang = crate::i18n::active();
     let u = ui(cx);
-    if !u.searched.as_ref().is_some_and(|s| s.lang == lang && s.collected == all) {
+    // The same shared list, not a deep comparison of every row on every frame.
+    if !u.searched.as_ref().is_some_and(|s| s.lang == lang && std::rc::Rc::ptr_eq(&s.collected, all)) {
         let kept = kept(all);
         let index = index_of(&kept);
-        u.searched = Some(Searched { lang, collected: all.to_vec(), kept, index });
+        u.searched = Some(Searched { lang, collected: all.clone(), kept, index });
     }
     u.searched.as_ref().map(|s| ranked_in(&s.kept, &s.index, query)).unwrap_or_default()
 }
@@ -690,7 +691,7 @@ fn no_results(p: &Palette, s: &Settings, all: &[Found], query: &str) -> Vec<AnyE
 }
 
 /// Cached [`collect`]: rebuilds all settings pages only when the language, settings, or installed add-ons changed.
-fn collect_cached(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
+fn collect_cached(p: &Palette, s: &Settings, cx: &mut App) -> std::rc::Rc<Vec<Found>> {
     let key = (crate::i18n::active(), crate::settings::changes(), crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed));
     if let Some((cached_key, at, cached)) = &ui(cx).collected_cache
         && *cached_key == key
@@ -698,7 +699,7 @@ fn collect_cached(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
     {
         return cached.clone();
     }
-    let all = collect(p, s, cx);
+    let all = std::rc::Rc::new(collect(p, s, cx));
     ui(cx).collected_cache = Some((key, std::time::Instant::now(), all.clone()));
     all
 }
@@ -1043,8 +1044,23 @@ pub(crate) fn entered(cx: &mut App) {
     ui(cx).shortcut_box = None;
     // (Back in Settings goes through the pages of this visit, then out of it)
     ui(cx).trail.clear();
+    let how = cx.try_global::<Settings>().map(|s| s.settings_sections).unwrap_or_default();
+    let u = ui(cx);
+    if let Some(open) = sections_on_open(how, u.at.cat) {
+        u.open_cats = open;
+    }
     // (an add-on installed on the last visit stands with the installed ones now)
     crate::addons_page::start_addon_order(cx);
+}
+
+/// The sections of the list that stand open when Settings is opened on a page of `at`; `None`: as they were left (discussion 8375).
+fn sections_on_open(how: crate::settings::SettingsSections, at: Cat) -> Option<HashSet<Cat>> {
+    use crate::settings::SettingsSections::*;
+    match how {
+        Remember => None,
+        Collapsed => Some(HashSet::from([at])),
+        Expanded => Some(nav::CATS.iter().map(|c| c.0).collect()),
+    }
 }
 
 /// The address `--settings=` takes for a sub-page: its page's in the new layout (design 4.13), else its old pair.
@@ -2320,7 +2336,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 }
                 let title = shown_title(sub);
                 // the one line of what is on the page, under its title (design 4.2): the card that showed it went with the card lists
-                blurb = Some(page_blurb(p, info.blurb));
+                blurb = Some(page_blurb(p, info.shown_blurb()));
                 let mut body = Vec::new();
                 // the strip of icons lists no pages: the open category's are pills under the title instead (design 4.2)
                 if strip && nav::subs(at.cat).len() > 1 {
@@ -2363,7 +2379,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
                 let name = nav::CATS.iter().find(|c| c.0 == cat).map(|c| crate::i18n::t(c.2)).unwrap_or_default();
                 path = Some(path_row(p, cat, name));
             }
-            blurb = Some(page_blurb(p, nav::info(sub).blurb));
+            blurb = Some(page_blurb(p, nav::info(sub).shown_blurb()));
             title_chip = crate::settings_changed::page_chip(p, &s, &crate::look::config::get(cx).clone(), sub, true);
         } else if searchable || filter.is_some() {
             rows.push(crate::settings_changed::chips(p, filter, filter_page));
@@ -2878,6 +2894,13 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
         ),
         card(
             p,
+            L::Pin,
+            t!("Sonuç açılınca pencere açık kalsın"),
+            Some(t!("Açılan dosya aradığınız değilse aynı listeden başka birini açarsınız. Pencere, Esc ya da kısayolu ile kapatılana kadar üstte kalır.")),
+            sw("qs-stay-open", p, s.quick_search_stay_open, |s, v| s.quick_search_stay_open = v),
+        ),
+        card(
+            p,
             L::Globe,
             t!("Web araması"),
             None,
@@ -2909,6 +2932,13 @@ fn quick_search_cards(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement
             t!("Boşken son kullanılanları göster"),
             Some(t!("Kapalıyken HyperSearch bir şey yazılana kadar boş açılır")),
             sw("qs-recent", p, s.quick_search_recent, |s, v| s.quick_search_recent = v),
+        ),
+        card(
+            p,
+            L::FolderOpen,
+            t!("Önce açık klasördekileri göster"),
+            Some(t!("Bir rustyfiles penceresinden açılınca HyperSearch, o pencerede açık klasörün ve alt klasörlerinin içindekileri en üstte listeler.")),
+            sw("qs-here", p, s.quick_search_here, |s, v| s.quick_search_here = v),
         ),
         expander(
             "qs-commands",
@@ -3360,6 +3390,23 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Açık klasör yerinde kalır. Giriş sayfasından ya da bu sayfalardan birinden açılınca aynı sekmede açılırlar.")),
         sw("pages-new-tab", p, s.pages_in_new_tab, |s, v| s.pages_in_new_tab = v),
     ));
+    v.push(card(
+        p,
+        L::ListTree,
+        t!("Ayarlar listesindeki bölümler"),
+        Some(t!("Ayarlar her açıldığında soldaki listenin bölümleri. Açık sayfanın bölümü her zaman açıktır.")),
+        dropdown(
+            "settings-sections",
+            p,
+            s.settings_sections,
+            vec![
+                (crate::settings::SettingsSections::Remember, t!("Bırakıldığı gibi").to_string()),
+                (crate::settings::SettingsSections::Collapsed, t!("Hep kapalı").to_string()),
+                (crate::settings::SettingsSections::Expanded, t!("Hep açık").to_string()),
+            ],
+            |s, v| s.settings_sections = v,
+        ),
+    ));
     v.push(key_card(
         p,
         s,
@@ -3546,6 +3593,13 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Sekmeye çift tıklayınca kapat"),
         Some(t!("Kapalıyken çift tık sekmeyi yalnızca öne getirir. Sabitlenmiş sekmeler kapanmaz.")),
         sw("tab-dblclick-close", p, s.double_click_closes_tab, |s, v| s.double_click_closes_tab = v),
+    ));
+    v.push(card(
+        p,
+        L::Plus,
+        t!("Sekme çubuğunda orta tıkla yeni sekme aç"),
+        Some(t!("Sekme çubuğunun boş alanına veya + düğmesine orta tıklamak yeni bir sekme açar.")),
+        sw("tab-midclick-open", p, s.middle_click_opens_tab, |s, v| s.middle_click_opens_tab = v),
     ));
     v.push(key_card(
         p,
@@ -3806,6 +3860,9 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 (t!("Git alt menüsü (depo başlat, klonla)"), m.git_menu, |s, v| s.menu.git_menu = v),
                 (t!("Aç"), m.open, |s, v| s.menu.open = v),
                 (t!("Özellikler"), m.properties, |s, v| s.menu.properties = v),
+                // (Linux has no share sheet and never shows the button)
+                #[cfg(not(target_os = "linux"))]
+                (t!("Paylaş"), m.share, |s, v| s.menu.share = v),
                 (t!("Yenile"), m.refresh, |s, v| s.menu.refresh = v),
                 (t!("Gizli öğeleri göster"), m.show_hidden, |s, v| s.menu.show_hidden = v),
                 (t!("Sayfa düzeni"), m.layout, |s, v| s.menu.layout = v),
@@ -3878,6 +3935,14 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Simge düğmeleri yerine satırlar"),
         Some(t!("Menünün üstündeki simge düğmeleri (kes, kopyala, yapıştır, yeniden adlandır, sil…) gösterilmez; bu komutlar menünün başında adları ve kısayollarıyla satır olarak listelenir.")),
         sw("quick-rows", p, s.menu.quick_as_rows, |s, v| s.menu.quick_as_rows = v),
+    ));
+    // short names under the menu's top icon row (issue 8744)
+    v.push(card(
+        p,
+        L::CaseSensitive,
+        t!("Menü simge düğmelerinin altında adlar"),
+        Some(t!("Menünün üstündeki simge düğmelerinin (kes, kopyala, yapıştır, yeniden adlandır, sil…) altında kısa adlarını gösterir. \"Simge düğmeleri yerine satırlar\" ya da \"Her zaman klasik tarzda menü (rustyfiles)\" açıkken etkisi yoktur.")),
+        sw("quick-labels", p, s.menu.quick_labels, |s, v| s.menu.quick_labels = v),
     ));
     v.push(card(
         p,
@@ -6044,8 +6109,8 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push((ag(AppearanceGroup::Preview), card(
         p,
         L::Images,
-        t!("Sonraki JPEG veya PNG resmini önceden yükle"),
-        Some(t!("Önizleme panelinde fotoğraflara göz atarken ilerlediğiniz yöndeki komşu JPEG'i veya PNG'yi önceden hazırlar")),
+        t!("Sonraki resmi önceden yükle"),
+        Some(t!("Önizleme panelinde resimlere göz atarken ilerlediğiniz yöndeki komşu resmi önceden hazırlar (JPEG, PNG, WebP, HEIC, AVIF, JPEG XL)")),
         sw("preview-prefetch-jpeg", p, s.preview_prefetch_jpeg, |s, v| s.preview_prefetch_jpeg = v),
     )));
     v.push((ag(AppearanceGroup::Preview), card(
@@ -6125,6 +6190,8 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let recycle_place = s.sidebar_recycle_place;
     let follow_pins = s.sidebar_tree_follow_pins;
     let close_others = s.sidebar_tree_close_others;
+    let hide_profile = s.sidebar_tree_hide_profile;
+    let tree_per_tab = s.sidebar_tree_per_tab;
     let (tree_on, tree_follow, pins_tree) = (s.sidebar_tree, s.sidebar_tree_follow, s.sidebar_pins_tree);
     let pp = *p;
     v.push((ag(AppearanceGroup::Sidebar), expander(
@@ -6248,6 +6315,12 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 })),
                 sub(&pp, t!("Sabitlenen klasörleri ağaçta göster"), Some(t!("Açık klasörü izle seçeneği açıkken sabitlenmiş bir klasöre gittiğinizde ağaçta o klasör seçilir ve görünür yere kaydırılır")), switch("sb-tree-follow-pins", &pp, follow_pins, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_tree_follow_pins = !follow_pins)
+                })),
+                sub(&pp, t!("Klasör ağacında kullanıcı klasörünü gizle"), Some(t!("Klasör ağacında yalnızca sürücüleri gösterir; üstteki kullanıcı profili klasörünü kaldırır")), switch("sb-tree-hide-profile", &pp, hide_profile, move |_, cx| {
+                    settings::update(cx, |s| s.sidebar_tree_hide_profile = !hide_profile)
+                })),
+                sub(&pp, t!("Her sekmenin kendi ağacı olsun"), Some(t!("Her sekmede ağacın açık klasörlerini, seçili klasörünü ve kaydırma konumunu ayrı tutar")), switch("sb-tree-per-tab", &pp, tree_per_tab, move |_, cx| {
+                    settings::update(cx, |s| s.sidebar_tree_per_tab = !tree_per_tab)
                 })),
                 sub(&pp, t!("Sabitlenen klasörler yerinde açılsın"), Some(t!("Sabitlenenler başlığı kalkar ve klasörler hep görünür; her birinin yanındaki ok alt klasörlerini yerinde açar")), switch("sb-pins-tree", &pp, pins_tree, move |_, cx| {
                     settings::update(cx, |s| s.sidebar_pins_tree = !pins_tree)
@@ -6702,7 +6775,7 @@ fn sort_font_names(names: Vec<String>) -> Vec<String> {
             !trimmed.is_empty() && !trimmed.starts_with('.') && !trimmed.starts_with('@')
         })
         .collect();
-    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    out.sort_by_cached_key(|a| (a.to_lowercase(), a.clone()));
     out.dedup();
     out
 }
@@ -7577,7 +7650,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         p,
         L::Lock,
         t!("Şifreli arşiv parolalarını oturum boyunca hatırla"),
-        Some(t!("Kapalıyken parola bellekte tutulmaz ve her işlemde yeniden sorulur")),
+        Some(t!("Kapalıyken parola yalnızca arşiv bir sekmede ya da bölmede açıkken bellekte tutulur")),
         sw("archive-remember-pw", p, s.archive_remember_passwords, |s, v| s.archive_remember_passwords = v),
     ));
     {
@@ -8154,12 +8227,12 @@ fn shortcut_group(action: &str) -> Option<usize> {
         a if a.starts_with("Sort") => 3,
         "ToggleDualPane" | "SwitchPane" | "ComparePanes" | "CompareContents" | "CompareSubfolders" | "SelectCompareDifferences"
         | "SplitPaneSideBySide" | "SplitPaneStacked" | "CloseActivePane" | "ShowInOtherPane" | "OpenSelectedInOtherPane" | "CopyToOtherPane" | "MoveToOtherPane" => 4,
-        "SelectAll" | "SelectSameType" | "InvertSelection" | "ToggleSelection" => 5,
+        "SelectAll" | "SelectSameType" | "SelectSameStart" | "InvertSelection" | "ToggleSelection" => 5,
         "NewFolder" | "NewTextFile" | "DownloadFromLink" | "CopyItems" | "CutItems" | "PasteItems" | "PasteIntoSelected" | "PasteShortcut"
         | "DeleteItems" | "DeletePermanently" | "RenameItem" | "DuplicateItems" | "Undo" | "CopyPath" | "CopyName" | "CopyNameWithoutExtension"
         | "OpenWith" | "Properties" | "AddToShelf" | "RotateRight" | "RotateLeft" | "Redo" | "CopyPathQuoted" | "OpenInDirectLook" => 6,
         "OpenTerminal" | "OpenTerminalAdmin" | "OpenInIde" | "EditFiles" | "OrganizeFolder" | "MapNetworkDrive" | "DisconnectNetworkDrive"
-        | "RestartApp" => 7,
+        | "RestartApp" | "CalculateFolderSizes" => 7,
         _ => return None,
     })
 }
@@ -8368,12 +8441,20 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         s.shell_clip_panel,
         |s, v| s.shell_clip_panel = v,
         || {
-            vec![Kid::of(sub(
-                p,
-                t!("Sabitlenenler yeniden başlatınca da kalsın"),
-                Some(t!("Yalnızca sabitledikleriniz, Windows hesabınız için şifrelenerek diske kaydedilir; diğer kopyalar bellekte kalır. Bu ayarı ya da pano geçmişini kapatınca dosya silinir.")),
-                sw("clipboard-keep-pins", p, s.clip_keep_pins, |s, v| s.clip_keep_pins = v),
-            ))]
+            vec![
+                Kid::of(sub(
+                    p,
+                    t!("Sabitlenenler yeniden başlatınca da kalsın"),
+                    Some(t!("Yalnızca sabitledikleriniz, Windows hesabınız için şifrelenerek diske kaydedilir; diğer kopyalar bellekte kalır. Bu ayarı ya da pano geçmişini kapatınca dosya silinir.")),
+                    sw("clipboard-keep-pins", p, s.clip_keep_pins, |s, v| s.clip_keep_pins = v),
+                )),
+                Kid::of(sub(
+                    p,
+                    t!("Tıklayınca sadece kopyala, yapıştırma"),
+                    Some(t!("Pano geçmişindeki bir öğeye tıklamak onu yalnızca kopyalar; otomatik yapıştırmaz ve paneli açık tutar.")),
+                    sw("clipboard-copy-only", p, s.clip_copy_only, |s, v| s.clip_copy_only = v),
+                )),
+            ]
         },
         cx,
     );
@@ -10376,7 +10457,11 @@ fn privacy(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     let wide = crate::look::config::get(cx).look_system_wide;
     // (the page, the title its row is marked by, if it has one there, the title shown, and the state or what it does)
     let rows: Vec<(Sub, Option<&'static str>, &'static str, String)> = vec![
-        (Sub::Updates, Some("Güncellemeleri kendiliğinden denetle ve indir"), t!("Güncellemeleri kendiliğinden denetle ve indir"), format!("{} · GitHub", on(s.auto_update))),
+        if rf_win::portable::is_scoop() {
+            (Sub::Updates, None, t!("Güncellemeler"), t!("Güncellemeleri Scoop yönetir").to_string())
+        } else {
+            (Sub::Updates, Some("Güncellemeleri kendiliğinden denetle ve indir"), t!("Güncellemeleri kendiliğinden denetle ve indir"), format!("{} · GitHub", on(s.auto_update)))
+        },
         (Sub::Addons, None, t!("Eklenti listesi"), t!("Bir eklenti kuruluyken 6 saatte bir, eklenti mağazası açılınca da okunur").to_string()),
         // (addons_page::load_stats: the stars and downloads of each add-on's repository, asked of api.github.com when kept ones are
         // older than 12 hours)
@@ -10468,6 +10553,16 @@ pub(crate) fn update_channels() -> Vec<(crate::settings::UpdateChannel, String)>
 /// Update status and the button that fits it (Settings → About).
 fn update_card(p: &Palette, s: &Settings) -> AnyElement {
     use crate::installer::State;
+    if rf_win::portable::is_scoop() {
+        const COMMAND: &str = "scoop update rustyfiles";
+        return card(
+            p,
+            L::Download,
+            t!("Güncellemeleri Scoop yönetir"),
+            Some(COMMAND),
+            button("copy-scoop-update", p, t!("Kopyala"), |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(COMMAND.to_string()))),
+        );
+    }
     let state = crate::installer::state();
     let text = match &state {
         State::NotInstalled => t!("Bu kopya kurulum programıyla kurulmadı: güncellemeleri GitHub'dan indirin.").to_string(),
@@ -10789,7 +10884,8 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     v.push(update_card(p, &s));
     // the Store edition is updated by the Store: the switches for our own updates have nothing to switch there
     // (nor on Linux, where nothing looks for a new version yet and the card above points to the releases page: issue 9040)
-    let own_updates: Vec<AnyElement> = if rf_win::package::is_packaged() || cfg!(target_os = "linux") {
+    // (nor for a copy that Scoop installed: Scoop updates it, discussion 7662)
+    let own_updates: Vec<AnyElement> = if rf_win::package::is_packaged() || cfg!(target_os = "linux") || rf_win::portable::is_scoop() {
         Vec::new()
     } else {
         vec![
@@ -10814,7 +10910,9 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         ]
     };
     v.extend(own_updates);
-    v.push(skipped_update_card(p, &s));
+    if !rf_win::portable::is_scoop() {
+        v.push(skipped_update_card(p, &s));
+    }
     // The "What's new" tab after an update: its switch (on by default), and a row that opens the page of this version again when it has one
     v.push(card(
         p,
@@ -11751,6 +11849,16 @@ mod search_tests {
         });
     }
 
+    /// Discussion 8375: the list's sections when Settings is opened; by default nothing is folded or unfolded.
+    #[test]
+    fn the_lists_sections_open_as_chosen() {
+        use crate::settings::SettingsSections;
+        assert_eq!(super::sections_on_open(Settings::default().settings_sections, Cat::Files), None);
+        assert_eq!(super::sections_on_open(SettingsSections::Collapsed, Cat::Files), Some([Cat::Files].into()));
+        let all = super::sections_on_open(SettingsSections::Expanded, Cat::Files).unwrap();
+        assert_eq!(all.len(), crate::settings_nav::CATS.len());
+    }
+
     // Linux has no Dock settings entries to search (#5071).
     #[cfg(windows)]
     #[test]
@@ -11768,7 +11876,8 @@ mod search_tests {
                     // (and the card of the right island's own buttons, at the end of the right island's section: one more)
                     // (and the card of what our control centre shows, right under that switch: one more)
                     // (and the card of the rows of the icons' right-click menu, right under that menu's switch: one more)
-                    let extra = crate::dock::weather_card::cards(&p, &s).len() + 3;
+                    // (and the card of the rows of the Dock's own menu, right under the switch about its gaps: one more)
+                    let extra = crate::dock::weather_card::cards(&p, &s).len() + 4;
                     assert_eq!(noted.len(), entries.len() + extra, "one card per entry, none dropped and none twice");
                     assert_eq!(noted.last().map(|f| f.title.as_str()), Some("Ağ, ses, pil ve dil simgeleri"), "the buttons' card closes the page");
                     for e in &entries {

@@ -347,7 +347,7 @@ struct Ctx<'a> {
     qmat: [&'a [u8; 64]; 3],
 }
 
-fn decode_slice(c: &Ctx, j: &Job) -> Result<()> {
+fn decode_slice(c: &Ctx, j: &Job, coef: &mut Vec<i32>) -> Result<()> {
     let s = c.frame.get(j.at..j.at + j.len).ok_or(Error::Invalid("ProRes slice outside the frame"))?;
     if s.len() < 6 {
         return Err(Error::Invalid("ProRes slice too short"));
@@ -366,14 +366,19 @@ fn decode_slice(c: &Ctx, j: &Job) -> Result<()> {
     }
     let parts = [&s[hs..hs + ysz], &s[hs + ysz..hs + ysz + usz], &s[hs + ysz + usz..hs + ysz + usz + vsz]];
     let (bpm_luma, bpm_chroma) = if c.hdr.chroma_444 { (4, 4) } else { (4, 2) };
-    let mut coef = vec![0i32; j.mbs * 4 * 64];
+    coef.clear();
+    coef.resize(j.mbs * 4 * 64, 0);
     for (plane, data) in parts.iter().enumerate() {
         let bpm = if plane == 0 { bpm_luma } else { bpm_chroma };
         let blocks = j.mbs * bpm;
         let coef = &mut coef[..blocks * 64];
-        coef.fill(0);
+        if plane > 0 {
+            coef.fill(0);
+        }
         read_coefficients(data, blocks, c.scan, coef)?;
         let qm = c.qmat[plane];
+        // the quantiser scale folded into the matrix once for the whole plane of the slice
+        let qm: [i32; 64] = std::array::from_fn(|i| (qm[i] as i32).wrapping_mul(qscale));
         let pp = c.planes[plane];
         let (mb_px_w, mb_px_h) = if plane == 0 || c.hdr.chroma_444 { (16, 16) } else { (8, 16) };
         let mid = 1i32 << (c.bits - 1);
@@ -387,7 +392,7 @@ fn decode_slice(c: &Ctx, j: &Job) -> Result<()> {
                 let mut blk = [0i32; 64];
                 let src = &coef[(mb * bpm + k) * 64..][..64];
                 for i in 0..64 {
-                    blk[i] = src[i].wrapping_mul(qm[i] as i32).wrapping_mul(qscale);
+                    blk[i] = src[i].wrapping_mul(qm[i]);
                 }
                 idct(&mut blk, c.bits);
                 for r in 0..8 {
@@ -489,9 +494,12 @@ impl ProResDecoder {
         let result: Result<()> = match &self.pool {
             Some(pool) => {
                 use rayon::prelude::*;
-                pool.install(|| jobs.par_iter().try_for_each(|j| decode_slice(&ctx, j)))
+                pool.install(|| jobs.par_iter().map_init(Vec::new, |coef, j| decode_slice(&ctx, j, coef)).try_for_each(|r| r))
             }
-            None => jobs.iter().try_for_each(|j| decode_slice(&ctx, j)),
+            None => {
+                let mut coef = Vec::new();
+                jobs.iter().try_for_each(|j| decode_slice(&ctx, j, &mut coef))
+            }
         };
         result?;
         Ok(hdr)

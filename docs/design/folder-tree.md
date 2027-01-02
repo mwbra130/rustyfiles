@@ -74,6 +74,23 @@ left as it is for the places of rule 7 and while a pinned folder shows the open 
 themselves (`sidebar_pins_tree`). After a click in the tree the closing waits for the time of a double click, and during a drag for the
 drop, so that no other row comes under the pointer; the clicked row then keeps its place as far as the sidebar can scroll.
 
+## "Her sekmenin kendi ağacı olsun" (each tab has its own tree)
+
+With `sidebar_tree_per_tab` (off by default, discussion 8743) every tab has its own open folders, selected folder and scroll position,
+in the Folders section and in the trees of the pinned folders. There is still one tree per window. When another tab comes to the
+front, `NavTree::open_state` writes down what the old one had open and `NavTree::restore` opens what the new one had; the listings are
+shared, so a folder that is open in both is not listed again.
+
+* A new tab starts with a closed tree, and the follow rule opens the branch to its folder. The sidebar stays where it was scrolled to;
+  for a tab opened by a click in the tree its folder is scrolled into view even with the pointer over the sidebar.
+* A tab that comes back is not followed again unless it has gone to another folder meanwhile: a branch closed by hand in it stays
+  closed.
+* A tab that is not in front holds only the folders' keys: no nodes, no listings and no watchers.
+* A folder about to be deleted, moved or renamed, or on a drive about to be ejected, is closed in the other tabs too, and the
+  follow rule leaves it closed for 30 seconds in the tab that comes to the front meanwhile.
+* The rail shows no tree, so going to another tab does not scroll it.
+* The two panes of a tab share its tree. A tab moved to a window of its own starts with a new one.
+
 ## Expanded nodes follow the disk
 
 Every node that is open **and whose parents are all open** has a directory watcher (`rf_win::watch::watch_dir_changes`, the one

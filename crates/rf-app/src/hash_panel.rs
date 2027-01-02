@@ -98,7 +98,7 @@ impl HashPanel {
         self._subs.clear();
 
         let (tx, mut rx) = mpsc::unbounded::<Ev>();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("rf-hash".into())
             .spawn(move || {
                 let last = std::cell::Cell::new(Instant::now() - Duration::from_secs(1));
@@ -120,8 +120,11 @@ impl HashPanel {
                     Err(e) => (Err(format!("{e:#}")), false),
                 };
                 let _ = tx.unbounded_send(Ev::Done(res, cancelled));
-            })
-            .ok();
+            });
+        if let Err(e) = spawned {
+            // no thread, no result will ever arrive: say so instead of running for ever
+            self.phase = Phase::Failed(format!("{e}"));
+        }
 
         self._task = Some(cx.spawn(async move |this, cx| {
             while let Some(first) = rx.next().await {

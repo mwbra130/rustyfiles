@@ -8,7 +8,7 @@
 //!
 //! With auto arrange on nothing is moved: the arrangement decides where everything goes, new items included.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::grid::{Cell, Grid};
 use super::items::ItemId;
@@ -30,14 +30,16 @@ pub fn place_near(store: &mut Store, monitors: &[MonitorSpec], resolved: &mut Re
     let (w, h) = (grid.metrics.pitch_x as i32, grid.metrics.pitch_y as i32);
     // The arrivals give up the cells `resolve` gave them first, so that they can take each other's (the cell under the pointer may be
     // the first free one, where another arrival stands now). One that cannot be moved gets its old cell back.
-    let old: Vec<(ItemId, Placement)> = ids.iter().filter_map(|i| resolved.placed.remove(i).map(|p| (i.clone(), p))).collect();
+    let old: HashMap<ItemId, Placement> = ids.iter().filter_map(|i| resolved.placed.remove(i).map(|p| (i.clone(), p))).collect();
+    // The cells taken on this monitor, built once and kept up as each arrival lands (or gets its old cell back): rebuilding it from
+    // every placed icon for each arrival after the first is arrivals times icons, on a paste onto a full desktop.
+    let mut taken: HashSet<Cell> = resolved.placed.values().filter(|x| x.monitor == monitor).map(|x| x.cell).collect();
     let mut out: Vec<(ItemId, Placement)> = Vec::with_capacity(ids.len());
     let mut prev: Option<Cell> = None;
     for id in ids {
         let placed = match prev {
             None => store.drop_item(monitors, resolved, id, monitor, at.0 - w / 2, at.1 - h / 2),
             Some(p) => {
-                let taken: HashSet<Cell> = resolved.placed.values().filter(|x| x.monitor == monitor).map(|x| x.cell).collect();
                 // (the corner of a cell snaps to that cell, with no offset, whether or not icons align)
                 grid.next_free_after(p, &taken).and_then(|next| {
                     let r = grid.cell_rect(next);
@@ -47,11 +49,17 @@ pub fn place_near(store: &mut Store, monitors: &[MonitorSpec], resolved: &mut Re
         };
         match placed {
             Some(p) => {
+                if p.monitor == monitor {
+                    taken.insert(p.cell);
+                }
                 prev = Some(p.cell);
                 out.push((id.clone(), p));
             }
             None => {
-                if let Some((_, p)) = old.iter().find(|(k, _)| k == id) {
+                if let Some(p) = old.get(id) {
+                    if p.monitor == monitor {
+                        taken.insert(p.cell);
+                    }
                     resolved.placed.insert(id.clone(), *p);
                 }
             }
@@ -79,14 +87,14 @@ pub fn move_across(store: &mut Store, monitors: &[MonitorSpec], resolved: &mut R
     if store.auto_arrange || from == to {
         return Vec::new();
     }
-    let old: Vec<(ItemId, Placement)> = items.iter().filter_map(|(i, _)| resolved.placed.remove(i).map(|p| (i.clone(), p))).collect();
+    let old: HashMap<ItemId, Placement> = items.iter().filter_map(|(i, _)| resolved.placed.remove(i).map(|p| (i.clone(), p))).collect();
     let mut out = Vec::new();
     for (id, corner) in items {
         let (x, y) = (src.rect.left + corner.0 + delta.0 - dst.rect.left, src.rect.top + corner.1 + delta.1 - dst.rect.top);
         match store.drop_item(monitors, resolved, id, to, x, y) {
             Some(p) => out.push((id.clone(), p)),
             None => {
-                if let Some((_, p)) = old.iter().find(|(k, _)| k == id) {
+                if let Some(p) = old.get(id) {
                     resolved.placed.insert(id.clone(), *p);
                 }
             }
@@ -184,6 +192,27 @@ mod tests {
         assert_eq!(at(&r, "old"), (0, 0, 0, 0));
         let cells: HashSet<(u32, u32)> = ["old", "n1", "n2", "n3", "n4"].iter().map(|n| (at(&r, n).0, at(&r, n).1)).collect();
         assert_eq!(cells.len(), 5, "no two on one cell");
+    }
+
+    #[test]
+    fn an_arrival_that_cannot_be_placed_gets_its_old_cell_back() {
+        // eleven old icons and two arrivals sharing the last cell of the 4 x 3 grid: one arrival takes that cell, the other has
+        // nowhere to go and keeps it too, as it had it
+        let mut s = Store::default();
+        let m = vec![screen()];
+        let mut r = Resolved::default();
+        let put = |r: &mut Resolved, n: &str, col: u32, row: u32| {
+            r.placed.insert(ItemId::user(n), Placement { monitor: 0, cell: Cell { col, row }, dx: 0, dy: 0 });
+        };
+        for i in 0..11u32 {
+            put(&mut r, &format!("old{i}"), i / 3, i % 3);
+        }
+        put(&mut r, "a", 3, 2);
+        put(&mut r, "b", 3, 2);
+        let moved = place_near(&mut s, &m, &mut r, &ids(&["a", "b"]), 0, (112, 112));
+        assert_eq!(moved.len(), 1, "only one of them could be placed");
+        assert_eq!(at(&r, "a"), (3, 2, 0, 0));
+        assert_eq!(at(&r, "b"), (3, 2, 0, 0), "its old cell back");
     }
 
     #[test]

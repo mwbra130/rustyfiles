@@ -221,10 +221,40 @@ pub fn convert_text_file(source: &Path, to: TextFormat) -> anyhow::Result<PathBu
     Ok(crate::write_new(dir, &crate::target_name(source, to.ext()), out.as_bytes())?)
 }
 
-/// Whether a web address that Markdown makes a link by itself begins at `rest`; `before` is the character in front of it.
+/// Whether a web address that Markdown makes a link by itself begins at `rest`; `before` is the character in front of it. `https://`
+/// can follow anything but a Latin letter (Chinese has no space there), `www.` only a space or one of a few signs.
 fn begins_address(rest: &str, before: Option<char>) -> bool {
     let starts = |with: &str| rest.get(..with.len()).is_some_and(|s| s.eq_ignore_ascii_case(with));
-    !before.is_some_and(char::is_alphanumeric) && (starts("http://") || starts("https://") || starts("www."))
+    // (`https://*.example.com` is none)
+    let site = |with: &str| starts(with) && rest[with.len()..].starts_with(char::is_alphanumeric);
+    if site("http://") || site("https://") {
+        return !before.is_some_and(|c| c.is_ascii_alphabetic());
+    }
+    starts("www.") && before.is_none_or(|c| c.is_whitespace() || "(*_~[]".contains(c))
+}
+
+/// The web address at the start of `text`. It ends before a space, a sign that no address has, or a bracket that was opened in front of
+/// the address. Punctuation at its end is no part of it, nor of Markdown's link.
+fn address(text: &str) -> &str {
+    let (mut round, mut square) = (0, 0);
+    let end = text.find(|c: char| {
+        round += i32::from(c == '(') - i32::from(c == ')');
+        square += i32::from(c == '[') - i32::from(c == ']');
+        round < 0 || square < 0 || c.is_whitespace() || "\\`<>|\"".contains(c)
+    });
+    let mut address = &text[..end.unwrap_or(text.len())];
+    loop {
+        let shorter = address.trim_end_matches(|c| "?!.,:*_~'".contains(c));
+        let shorter = match shorter.strip_suffix(';') {
+            // (`&copy;` at the end is the sign, not a part of the link)
+            Some(s) => s.trim_end_matches(|c: char| c.is_ascii_alphabetic()).strip_suffix('&').unwrap_or(s),
+            None => shorter,
+        };
+        if shorter.len() == address.len() {
+            return address;
+        }
+        address = shorter;
+    }
 }
 
 /// Whether the last word of `text` holds a web address.
@@ -234,32 +264,42 @@ pub(crate) fn ends_in_address(text: &str) -> bool {
     word.char_indices().any(|(i, c)| begins_address(&word[i..], before.replace(c)))
 }
 
+/// The signs Markdown acts on, wherever they are in a line.
+const SIGNS: [char; 11] = ['\\', '`', '*', '_', '[', ']', '<', '>', '|', '~', '&'];
+
+/// `text` with each of these signs escaped, in a web address too. For the words of a link: an address in them is no link of its own.
+pub(crate) fn escape_signs(text: &str) -> String {
+    text.chars().flat_map(|c| SIGNS.contains(&c).then_some('\\').into_iter().chain([c])).collect()
+}
+
 /// `text` with the signs Markdown acts on escaped. Not those inside a web address: Markdown makes it a link by itself, and there a
-/// backslash is a part of the address, so the link led nowhere (issue #8591).
+/// backslash is a part of the address, so the link led nowhere (issue #8591). So is a backslash right after it, as for the bracket in
+/// `[https://example.com]`. There the address is written as `<https://example.com>`, which ends the link in the right place.
 pub(crate) fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 8);
-    let mut before = None;
-    let mut address = false;
-    for (i, c) in text.char_indices() {
-        let rest = &text[i..];
-        if !address {
-            address = begins_address(rest, before);
-        } else if c == '>' {
-            // (`<https://…>` in a text: this way it is no part of the address either)
-            out.push_str("&gt;");
-            (address, before) = (false, Some(c));
+    let (mut rest, mut before) = (text, None);
+    while let Some(c) = rest.chars().next() {
+        if !begins_address(rest, before) {
+            if SIGNS.contains(&c) {
+                out.push('\\');
+            }
+            out.push(c);
+            (rest, before) = (&rest[c.len_utf8()..], Some(c));
             continue;
-        } else if c.is_whitespace() || matches!(c, '\\' | '`' | '[' | ']' | '<' | '|') {
-            address = false;
         }
-        // (`&copy;` would be read as its sign in an address too)
-        let reference = || rest[1..].split_once(';').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '#'));
-        let kept = address && (matches!(c, '*' | '_' | '~') || c == '&' && !reference());
-        if !kept && matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&') {
-            out.push('\\');
+        let address = address(rest);
+        (rest, before) = (&rest[address.len()..], address.chars().last());
+        // (Markdown's link goes on to the next space, without the punctuation before that)
+        let ends_there = rest.chars().take_while(|c| !c.is_ascii_whitespace()).all(|c| "?!.,:;'\")".contains(c));
+        let reference = |part: &str| part.split_once(';').is_some_and(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '#'));
+        if ends_there {
+            out.push_str(address);
+        } else if c.eq_ignore_ascii_case(&'h') && !address.split('&').skip(1).any(reference) {
+            let _ = write!(out, "<{address}>");
+        } else {
+            // `www.` can't be written that way, nor can an address with `&amp;` in it. A backslash near its start keeps it a plain text
+            out.push_str(&escape_signs(address).replace("://", "\\://").replacen('.', "\\.", 1));
         }
-        out.push(c);
-        before = Some(c);
     }
     out
 }
@@ -937,6 +977,29 @@ mod tests {
         let sheet = crate::table::Sheet { name: String::new(), rows: vec![vec![crate::table::Cell::Text("site".into())], vec![crate::table::Cell::Text(want[0].into())]] };
         assert_eq!(links(&html(&String::from_utf8(crate::table_out::markdown(&sheet)).unwrap())), want[..1]);
         assert_eq!(links(&html(&crate::doc_write::markdown(&crate::doc_read::plain(text), &mut Vec::new()))), want);
+    }
+
+    /// `[https://example.com/docs]` led to `https://example.com/docs\`, and the backslash was in the text too.
+    #[test]
+    fn a_web_address_in_brackets_works_when_a_text_becomes_markdown() {
+        for (text, want) in [
+            ("[https://example.com/docs]", &["https://example.com/docs"] as &[_]),
+            ("Run `https://example.com/install.sh`, then", &["https://example.com/install.sh"]),
+            ("https://example.com/a_b|www.example.com|ok", &["https://example.com/a_b"]),
+            ("*https://example.com* (https://example.com/a_(b)) https://example.com/?a=1&copy;", &["https://example.com", "https://example.com/a_(b)", "https://example.com/?a=1"]),
+            ("{\"https://example.com/a_b\":[\"https://example.com/c*d*e\"]}", &["https://example.com/a_b", "https://example.com/c*d*e"]),
+            ("https://example.com/?id[]=1&id[]=2 and", &["https://example.com/?id[]=1&id[]=2"]),
+            ("<a href=\"https://example.com/?a=1&amp;b=2\">", &[]),
+            ("https://*.example.com/* and [www.example.com/*a*]", &[]),
+            // (Chinese has no spaces beside an address)
+            ("访问https://example.com/a_b_c 或<https://example.com/docs>查看", &["https://example.com/a_b_c", "https://example.com/docs"]),
+        ] {
+            let md = convert_text(text, TextFormat::Txt, TextFormat::Md, "").unwrap();
+            let page = convert_text(&md, TextFormat::Md, TextFormat::Html, "").unwrap();
+            let links: Vec<String> = page.split("href=\"").skip(1).map(|h| decode_entities(h.split('"').next().unwrap()).replace("%5B", "[").replace("%5D", "]")).collect();
+            assert_eq!(links, want, "{md}");
+            assert_eq!(convert_text(&md, TextFormat::Md, TextFormat::Txt, "").unwrap(), format!("{text}\n"), "the text stays as it was: {md}");
+        }
     }
 
     #[test]

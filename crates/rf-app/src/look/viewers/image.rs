@@ -32,6 +32,9 @@ pub const EXTENSIONS: &[&str] = &[
 /// Tam görüntünün en uzun kenarı (GPU doku sınırının altında).
 pub(super) const MAX_SIDE: u32 = 8192;
 const RAW_PREVIEW_SIDE: u32 = 2560;
+/// How long a picture may take before the window says that it is loading. Most are there sooner, and the words only flashed
+/// while stepping from one to the next (#9359).
+const LOADING_WORDS_AFTER: Duration = Duration::from_millis(250);
 /// How often a playing film asks whether its window can be seen, and so how soon it goes on once it can.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 
@@ -84,6 +87,7 @@ impl Viewer for ImageViewer {
         self.view = Some(cx.new(|cx| ImageView::new(path, dims, raw, active, cx)));
         let (w, h) = dims.map_or((800.0, 600.0), |(w, h)| (w as f32, h as f32));
         let title = match dims {
+            _ if rf_win::design::only_small_picture(&f.head) => format!("{name} ({})", t!("yalnızca dosyadaki küçük resim")),
             // (a design file's picture is its preview, not the design's size)
             _ if rf_win::design::is_design_ext(&f.ext) => name,
             Some((w, h)) => format!("{w}×{h}: {name}"),
@@ -225,6 +229,8 @@ pub struct ImageView {
     has_alpha: bool,
     exif: Vec<(String, String)>,
     state: State,
+    /// The picture has taken `LOADING_WORDS_AFTER` and is still not here: the window says so.
+    loading_words: bool,
     /// None = sığdır.
     zoom: Option<f32>,
     offset: (f32, f32),
@@ -437,6 +443,7 @@ impl ImageView {
             has_alpha: false,
             exif: Vec::new(),
             state: State::Loading,
+            loading_words: false,
             zoom: None,
             offset: (0.0, 0.0),
             drag: None,
@@ -461,6 +468,15 @@ impl ImageView {
             }
         })
         .detach();
+        v._tasks.push(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOADING_WORDS_AFTER).await;
+            let _ = this.update(cx, |v, cx| {
+                if matches!(v.state, State::Loading) {
+                    v.loading_words = true;
+                    cx.notify();
+                }
+            });
+        }));
         if raw {
             let load = cx.background_spawn(async move {
                 let stamp = FileStamp::read(&path);
@@ -994,7 +1010,7 @@ impl Render for ImageView {
                     .children(self.exif.iter().map(|(k, v)| h_flex().gap_2().child(div().opacity(0.7).child(k.clone())).child(v.clone()))),
             );
         }
-        root.when(matches!(self.state, State::Loading) && self.thumb.is_none(), |d| {
+        root.when(self.loading_words && matches!(self.state, State::Loading) && self.thumb.is_none(), |d| {
             d.child(div().absolute().inset_0().flex().items_center().justify_center().text_color(fg).opacity(0.6).child(t!("Yükleniyor…")))
         })
     }

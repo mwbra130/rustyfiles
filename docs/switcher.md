@@ -43,6 +43,8 @@ The z-order walk with the rules of Windows' own switcher (`rules.rs`, tested wit
   default, counted) or a suspended Store app on this one (kept, shown like a minimized window, but only when it IS minimized: a
   titled frame cloaked on this desktop and not minimized is the leftover of a closed app, with nothing to switch to; it is left out
   and counted), told apart by `IVirtualDesktopManager`; when it cannot say the window is left out;
+* with `dock_switcher_this_monitor` on (off by default), Alt+Tab keeps only the windows on the pointer's monitor; a minimized
+  window counts where it would be restored to;
 * minimized windows are listed. The window in front is first; always-on-top windows come after the ordinary ones (the z-order
   puts them first whether or not they were used last, which would send the first Tab to a pinned note instead of back to the
   previous window).

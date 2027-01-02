@@ -30,8 +30,24 @@ $dest = Join-Path $env:LOCALAPPDATA "Programs\rustyfiles"
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\rustyfiles.lnk"
 $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "rustyfiles.lnk"
 
+# the running programs of this installation (another copy, such as the one Setup installed, is not ours to end)
+function Get-Ours([string[]]$names) {
+    @(Get-Process $names -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$dest\", [StringComparison]::OrdinalIgnoreCase) })
+}
+
 if ($Uninstall) {
-    Get-Process rustyfiles, directlook -ErrorAction SilentlyContinue | Stop-Process
+    # "rustyfiles as the Windows shell": Explorer comes back first. The value left naming a file that is deleted below means no
+    # desktop and no taskbar at the next sign-in (issue 1086). If it cannot be taken back, nothing is deleted.
+    $winlogon = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon"
+    $shellValue = [string](Get-ItemProperty $winlogon -ErrorAction SilentlyContinue).Shell
+    if ($shellValue.IndexOf("$dest\rustyfiles-shellguard.exe", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        Remove-ItemProperty $winlogon -Name "Shell" -ErrorAction Stop
+        # (the guard would start rustyfiles again)
+        Get-Ours rustyfiles-shellguard | Stop-Process -Force
+        Get-Ours rustyfiles | Stop-Process -Force
+        if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process (Join-Path $env:SystemRoot "explorer.exe") }
+    }
+    Get-Ours rustyfiles, directlook | Stop-Process
     Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "DirectLook" -ErrorAction SilentlyContinue
     # default file manager: only our own overrides (folders must keep opening after uninstall)
     $open = (Get-ItemProperty "$classes\Folder\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
@@ -91,7 +107,7 @@ if ($zip) {
 foreach ($e in @($exe, $dlExe, $dll)) { if (-not (Test-Path $e)) { throw "Not found: $e (build with: cargo build --release -p rf-app -p rf-dialog -p rf-shellguard -p rf-launcher -p rf-elevate)" } }
 
 New-Item -ItemType Directory $dest -Force | Out-Null
-$running = @(Get-Process rustyfiles, directlook -ErrorAction SilentlyContinue)
+$running = Get-Ours rustyfiles, directlook
 $running | Stop-Process -Force -ErrorAction SilentlyContinue
 # Stop-Process doesn't wait: the exe stays locked until the process is really gone
 $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue

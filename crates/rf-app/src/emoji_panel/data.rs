@@ -135,16 +135,19 @@ fn unpack<'a>(text: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
 fn language(bytes: &[u8], tag: &str, identity: &str, count: usize) -> Option<Vec<Box<str>>> {
     let text = inflate(bytes)?;
     let (id, body) = unpack(&text, tag)?;
-    if id != identity || body.lines().count() != count {
+    if id != identity {
         return None;
     }
-    let mut rows = Vec::with_capacity(count);
+    let mut rows = Vec::with_capacity(count.min(body.len()));
     for row in body.lines() {
         let mut fields = row.split('\t');
         if (fields.next()?.is_empty() && tag == "en") || fields.any(str::is_empty) {
             return None;
         }
         rows.push(row.into());
+    }
+    if rows.len() != count {
+        return None;
     }
     Some(rows)
 }
@@ -158,11 +161,11 @@ impl Shared {
         let count: usize = fields.next()?.parse().ok()?;
         let mut crc = Crc::new();
         crc.update(body.as_bytes());
-        if version.is_empty() || count == 0 || body.lines().count() != count
+        if version.is_empty() || count == 0
             || fields.next()? != format!("{:08x}", crc.sum()) || fields.next().is_some() {
             return None;
         }
-        let mut entries: Vec<Emoji> = Vec::with_capacity(count);
+        let mut entries: Vec<Emoji> = Vec::with_capacity(count.min(body.len()));
         for (id, line) in body.lines().enumerate() {
             let mut fields = line.split('\t');
             let sequence = fields.next()?;
@@ -185,6 +188,9 @@ impl Shared {
                 return None;
             }
             entries.push(Emoji { sequence: sequence.into(), group, subgroup, version, supported: true, family });
+        }
+        if entries.len() != count {
+            return None;
         }
         let english = language(en, "en", identity, count)?;
         let mut tones = HashMap::new();

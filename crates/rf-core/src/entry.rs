@@ -223,8 +223,9 @@ impl Filter {
     /// cache nor compares the query text for every name.
     pub fn prepare(&self) -> PreparedFilter<'_> {
         let query = (!self.query.is_empty()).then(|| Query::new(&self.query));
-        let patterns = folded_patterns(&self.patterns).collect();
-        PreparedFilter { filter: self, query, patterns }
+        let patterns: Vec<_> = folded_patterns(&self.patterns).collect();
+        let patterns_match_all = patterns.iter().any(|p| p == "*" || p == "*.*");
+        PreparedFilter { filter: self, query, patterns, patterns_match_all }
     }
 
     /// The indices of `sorted` whose entries the filter accepts, in the same order as `sorted`.
@@ -247,11 +248,27 @@ impl Filter {
             && (self.query.is_empty() || with_query(&self.query, |q| q.accepts(e)))
     }
 
-    fn keeps(&self, e: &Entry, matches_type: impl FnOnce() -> bool) -> bool {
-        if !self.show_hidden && (e.is_hidden() || (self.dot_hidden && e.name.starts_with('.'))) {
+    /// The hidden and system rules, on a name and its attributes alone.
+    fn shown_by_attrs(&self, name: &str, attrs: u32) -> bool {
+        let hidden = attrs & attrs::HIDDEN != 0;
+        if !self.show_hidden && (hidden || (self.dot_hidden && name.starts_with('.'))) {
             return false;
         }
-        if !self.show_system && e.is_system() && e.is_hidden() {
+        if !self.show_system && attrs & attrs::SYSTEM != 0 && hidden {
+            return false;
+        }
+        true
+    }
+
+    /// The parts of the filter that need only a name, whether it is a folder and its attributes: the hidden and system rules and
+    /// the hide-by-name list. The query, the dialog patterns and the picks are not asked. For a list that is not made of entries
+    /// (the desktop's), so it does not have to build one per file to be filtered.
+    pub(crate) fn accepts_fields(&self, name: &str, is_dir: bool, attrs: u32) -> bool {
+        self.shown_by_attrs(name, attrs) && (is_dir || self.hide_names.is_empty() || !matches_folded(&self.hide_names, name))
+    }
+
+    fn keeps(&self, e: &Entry, matches_type: impl FnOnce() -> bool) -> bool {
+        if !self.shown_by_attrs(&e.name, e.attrs) {
             return false;
         }
         // Keep folders in reach and shortcuts that may lead to them (issue 1298).
@@ -271,11 +288,13 @@ pub struct PreparedFilter<'a> {
     query: Option<Query>,
     /// `filter.patterns`, folded; empty when there is none.
     patterns: Vec<String>,
+    /// One of the patterns matches every name, worked out once here.
+    patterns_match_all: bool,
 }
 
 impl PreparedFilter<'_> {
     pub fn accepts(&self, e: &Entry) -> bool {
-        self.filter.keeps(e, || matches_folded(&self.patterns, &e.name))
+        self.filter.keeps(e, || self.patterns_match_all || matches_folded(&self.patterns, &e.name))
             && self.query.as_ref().is_none_or(|q| q.accepts(e))
     }
 }
@@ -291,7 +310,7 @@ struct Query {
 enum Cond {
     Regex(regex::Regex),
     /// `*` / `?` patterns, folded.
-    Patterns(Vec<String>),
+    Patterns(Vec<String>, bool),
     /// Folded: see [`contains_folded`].
     Text(String),
 }
@@ -305,7 +324,7 @@ impl Query {
         let has_regex = text.split(';').any(|p| p.trim_start().get(..3).is_some_and(|q| q.eq_ignore_ascii_case("re:")));
         let cond = |p: &str| match regex_query(p) {
             Some(re) => Cond::Regex(re),
-            None if p.contains(['*', '?']) => Cond::Patterns(folded_patterns(p).collect()),
+            None if p.contains(['*', '?']) => { let ps: Vec<String> = folded_patterns(p).collect(); let all = ps.iter().any(|x| x == "*" || x == "*.*"); Cond::Patterns(ps, all) }
             // (folded once here, not once per name)
             None => Cond::Text(fold_case(p)),
         };
@@ -328,7 +347,7 @@ impl Query {
     fn finds(&self, name: &str) -> bool {
         self.conds.is_empty() || self.conds.iter().any(|c| match c {
             Cond::Regex(re) => re.is_match(name),
-            Cond::Patterns(p) => matches_folded(p, name),
+            Cond::Patterns(p, all) => *all || matches_folded(p, name),
             Cond::Text(t) => contains_folded(name, t),
         })
     }
@@ -446,7 +465,7 @@ fn with_folded(s: &str, test: impl FnOnce(&str) -> bool) -> bool {
 /// (`ς`) as `σ`: a name in capitals ends in `Σ`, which lowercases to `σ`, while the same word
 /// typed in small letters ends in `ς`, so the two never met.
 pub fn fold_case(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     fold_case_into(s, &mut out);
     out
 }
@@ -506,7 +525,7 @@ pub fn fold_search(s: &str) -> String {
 /// walks past (measured on 200,000 names, plain ASCII: 205 ns a name before the searches shared one folding, 255 ns through a
 /// text first, 28 ns this way; names with Turkish letters: 335, 590 and 470 ns).
 pub fn fold_search_chars(s: &str) -> Vec<char> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(s.len());
     fold_search_chars_into(s, &mut out);
     out
 }
@@ -568,7 +587,17 @@ pub fn typeahead_row(names: &[impl AsRef<str>], typed: &str, from: usize) -> Opt
         return None;
     }
     let start = from % n;
-    (0..n).map(|k| (start + k) % n).find(|&i| with_folded(names[i].as_ref(), |s| s.starts_with(&needle)))
+    (0..n).map(|k| (start + k) % n).find(|&i| {
+        let name = names[i].as_ref();
+        // An ASCII name folds to itself lowercased, so its start can be tested as it stands
+        // instead of folding the whole name to look at its first letters. A name that is not
+        // ASCII keeps the full folding, with its Turkish, sigma and normalization rules.
+        if name.is_ascii() {
+            needle.is_ascii() && name.len() >= needle.len() && name[..needle.len()].eq_ignore_ascii_case(&needle)
+        } else {
+            with_folded(name, |s| s.starts_with(&needle))
+        }
+    })
 }
 
 /// The regular expression of a filter text written as `re:<pattern>` (the prefix in any case),

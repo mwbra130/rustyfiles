@@ -276,10 +276,15 @@ pub(super) fn foreground() -> isize {
 /// drawn (issues 3888, 6511, 8024; the same with OBS, obs-studio issue 10782, whether or not the capture takes the pointer). So a session
 /// that no glass needs must not run on into the start of a game.
 pub(super) fn full_screen_in_front() -> bool {
+    full_screen_monitor().is_some()
+}
+
+/// The monitor that the window in front fills as a game or a film does (see [`full_screen_in_front`]).
+fn full_screen_monitor() -> Option<isize> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, IsZoomed};
     let hwnd = foreground();
-    let Some(window) = window_rect(hwnd) else { return false };
+    let window = window_rect(hwnd)?;
     let h = HWND(hwnd as *mut c_void);
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     // SAFETY: plain reads of the window in front and its monitor; a window that went meanwhile fails.
@@ -287,10 +292,62 @@ pub(super) fn full_screen_in_front() -> bool {
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
         if pid == std::process::id() || h == GetShellWindow() || IsZoomed(h).as_bool() {
-            return false;
+            return None;
         }
-        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONULL), &mut mi).as_bool() && fills(window, rc_of(mi.rcMonitor))
+        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+        (GetMonitorInfoW(monitor, &mut mi).as_bool() && fills(window, rc_of(mi.rcMonitor))).then_some(monitor.0 as isize)
     }
+}
+
+/// The monitor that ANOTHER PROGRAM fills while it is in front: a game, a film. Explorer's desktop windows and every process of our own
+/// (the desktop and the Dock may run in another one than this glass) fill a monitor too and are no reason to rest. `known` is what the
+/// last look found out about a window, so that its process is asked for once and not ten times a second.
+pub(super) fn game_monitor(known: &mut Option<(isize, bool)>) -> Option<isize> {
+    let monitor = full_screen_monitor()?;
+    let hwnd = foreground();
+    let foreign = match *known {
+        Some((h, foreign)) if h == hwnd => foreign,
+        _ => {
+            let foreign = is_foreign_program(hwnd);
+            *known = Some((hwnd, foreign));
+            foreign
+        }
+    };
+    foreign.then_some(monitor)
+}
+
+fn is_foreign_program(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+    let h = HWND(hwnd as *mut c_void);
+    let mut name = [0u16; 64];
+    let mut pid = 0;
+    // SAFETY: plain reads of a window; one that went meanwhile gives an empty name and no process.
+    let n = unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        GetClassNameW(h, &mut name).max(0) as usize
+    };
+    if pid == 0 || matches!(String::from_utf16_lossy(&name[..n]).as_str(), "Progman" | "WorkerW") {
+        return false;
+    }
+    // (a program run as administrator does not tell its file: it is not one of ours)
+    let own = image_of(std::process::id());
+    own.is_none() || image_of(pid) != own
+}
+
+/// The program file of a process, in lower case.
+fn image_of(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: the handle is closed below, the buffer's length is given.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let read = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(process);
+        read.ok()?;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]).to_lowercase())
 }
 
 /// Whether `window` reaches every edge of `monitor`.

@@ -1534,6 +1534,9 @@ dock floats over Explorer's).
 * **Adalar arasındaki boşlukta Dock menüsü** / Dock menu in the gap between islands. Off by default (`dock_gap_menu`). On: a right
   click between two islands, or between the dock and the edge it stands at, opens the Dock's menu instead of the desktop's (see "A
   right click between the islands").
+* **Dock'un kendi menüsünde gösterilenler** / Shown in the Dock's own menu. One chip for each row, or group of rows, of the menu that a
+  right click on empty space on the Dock opens; everything is shown by default (`dock_menu_hidden`: `task_manager`, `show_desktop`,
+  `autohide`, `lock`, `labels`, `magnify`, `symbols`, `desktop_strip`, `tray`, `quit`). "Dock settings" always stays: it is the way back.
 * **Pencere büyütüldüğünde dock'u incelt** / Make the dock thin when a window is maximized. On by default (`dock_thin_when_maximized`).
   Off: the dock of before, and nothing of the feature runs. What it does: "The thin dock" above.
 * **Başlat'ta önerilenler** / Recommended in Start. On by default (`dock_start_recommended`). The Start panel's "Önerilenler" section
@@ -1572,6 +1575,9 @@ The dock process is told to read the settings file again when any of these chang
   writes the settings: it only reads them.
 * It is a single instance of its own group (`rustyfiles-dock`: a named mutex and a named pipe). The pipe carries one-word lines:
   `ping`, `reload` (the settings file changed) and `stop` (undo everything and exit). A second `--dock` greets the first and ends.
+* `rustyfiles.exe --start` sends the running dock `--start`: Start opens on the monitor with the pointer, or closes when it is open
+  (`dock::toggle_start`, what a tap of the Windows key does). The new process ends at once, with exit code 0 when a dock took the
+  message and 1 when none runs. It is for a key of the user's own in a remote desktop or hotkey program (issue 8438).
 * It reads the settings file again when the main rustyfiles tells it a dock setting changed, and every 5 seconds when the file's
   modification time differs (hand edits). A file it cannot read right now is left alone, and the dock keeps the settings it has.
 * Resource use: the middle island repaints only when what it shows changed (about 26 of 28 task-list events in a minute change

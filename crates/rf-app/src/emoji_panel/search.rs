@@ -6,17 +6,40 @@ use super::data::{Index, Words};
 struct Terms {
     name: String,
     keywords: String,
+    /// Where each word of `name` and `keywords` sits, worked out once when the index is built: a search
+    /// runs on every keystroke and must not re-split every name and keyword list to answer.
+    name_words: Vec<std::ops::Range<usize>>,
+    keyword_words: Vec<std::ops::Range<usize>>,
+}
+
+fn word_ranges(s: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        if c == ' ' {
+            out.push(start..i);
+            start = i + 1;
+        }
+    }
+    out.push(start..s.len());
+    out
 }
 
 impl Terms {
     fn new(words: Words<'_>) -> Self {
-        Self { name: fold(words.name), keywords: fold(&words.keywords().collect::<Vec<_>>().join(" ")) }
+        Self::folded(fold(words.name), fold(&words.keywords().collect::<Vec<_>>().join(" ")))
+    }
+
+    fn folded(name: String, keywords: String) -> Self {
+        let name_words = word_ranges(&name);
+        let keyword_words = word_ranges(&keywords);
+        Self { name, keywords, name_words, keyword_words }
     }
 
     fn tier(&self, word: &str) -> u8 {
-        if self.name.split(' ').any(|w| w.starts_with(word)) {
+        if self.name_words.iter().any(|r| self.name[r.clone()].starts_with(word)) {
             1
-        } else if self.keywords.split(' ').any(|w| w.starts_with(word)) {
+        } else if self.keyword_words.iter().any(|r| self.keywords[r.clone()].starts_with(word)) {
             2
         } else if self.name.contains(word) || self.keywords.contains(word) {
             3
@@ -64,15 +87,19 @@ pub(super) fn find(index: &Index, input: &str) -> Vec<usize> {
     }).collect()));
     // Multiple tone spellings can be far from their base in Unicode order.
     let mut best = vec![None; entries.len()];
+    // Whether a family base matches a typed word at tier 2 or better, asked once per family per query
+    // instead of once per tone variant of it.
+    let mut family_matches: Vec<Option<bool>> = vec![None; entries.len()];
     for (id, terms) in search.0.iter().enumerate() {
         if !entries[id].supported { continue; }
         let family = entries[id].family;
         // A short prefix such as "a" would otherwise turn hundreds of people
         // into their light variant ("açık"). The list always puts the base first.
         if id != family && !terms.iter().any(|t| t.name == query) {
-            if best[family].is_some_and(|(_, _, choice)| choice == family)
-                || words.len() < 2
-                || !words.iter().any(|w| search.0[family].iter().any(|t| t.tier(w) <= 2)) {
+            let family_ok = *family_matches[family].get_or_insert_with(|| {
+                words.iter().any(|w| search.0[family].iter().any(|t| t.tier(w) <= 2))
+            });
+            if best[family].is_some_and(|(_, _, choice)| choice == family) || words.len() < 2 || !family_ok {
                 continue;
             }
         }
@@ -122,7 +149,7 @@ mod tests {
 
     #[test]
     fn a_better_english_tier_wins_then_phrase_then_language() {
-        let terms = |name: &str, keywords: &str| Terms { name: name.into(), keywords: keywords.into() };
+        let terms = |name: &str, keywords: &str| Terms::folded(name.into(), keywords.into());
         let score = |local, en, kw| rank(&[terms(local, kw), terms(en, "")], "red", &["red"]).unwrap();
         let ordered = [
             score("red", "", ""), score("red fox", "red", ""), score("red fox", "", ""),

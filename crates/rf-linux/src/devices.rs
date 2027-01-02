@@ -434,7 +434,7 @@ pub fn scan() -> Vec<Volume> {
         }
     }
     // the root first, then fixed, removable, network; stable within each
-    out.sort_by_key(|v| (v.mount.as_deref() != Some(Path::new("/")), v.network, v.removable, v.dev.clone(), v.mount.clone(), v.source.clone()));
+    out.sort_by_cached_key(|v| (v.mount.as_deref() != Some(Path::new("/")), v.network, v.removable, v.dev.clone(), v.mount.clone(), v.source.clone()));
     out
 }
 
@@ -472,7 +472,7 @@ fn network_label(v: &Volume, volumes: &[Volume]) -> String {
     let Some(name) = network_mount_name(v) else {
         return v.source.clone();
     };
-    let shared = volumes.iter().filter(|o| o.network && network_mount_name(o).as_deref() == Some(name.as_str())).count() > 1;
+    let shared = volumes.iter().filter(|o| o.network && o.mount.as_ref().and_then(|m| m.file_name()).is_some_and(|n| n.to_string_lossy() == name)).take(2).count() > 1;
     if shared && !v.source.is_empty() {
         format!("{name} ({})", v.source)
     } else {

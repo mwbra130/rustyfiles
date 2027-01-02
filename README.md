@@ -269,6 +269,13 @@ The copy engine handles name conflicts itself
 speed. `rustyfiles copy <items> --to <folder>` runs it from a terminal. The copy test script is
 `crates/rf-win/examples/copybench.rs`.
 
+On Windows, `rustyfiles copy` lets Windows handle folders with links by default (`--junctions shell`).
+Use `--junctions skip` to leave out directory junctions and list their paths, or `--junctions fail` to stop
+before copying if there is one. `--junctions keep` needs a new or empty destination. It creates junctions
+to the **original targets**, even when they are inside the source folder. Editing files through either
+junction changes the same files. For these three options, choose items with distinct names and a separate
+destination. Use paths without linked parent folders. Other kinds of links stop the copy.
+
 All numbers: one machine (Ryzen 7 9800X3D, 32 GB, NVMe SSD, Windows 11), November and December 2026.
 
 </details>
@@ -531,6 +538,8 @@ brew install --cask gelenmedya/rustyfiles/rustyfiles
 scoop bucket add rustyfiles https://github.com/gelenmedya/scoop-rustyfiles
 scoop install rustyfiles/rustyfiles
 ```
+
+Run `scoop update rustyfiles` to update. This copy leaves updates to Scoop.
 
 **Portable or ARM64:** a portable zip and an ARM64 installer (`rustyfiles-win-arm64-Setup.exe`) are
 on the [Releases](https://github.com/gelenmedya/rustyfiles/releases) page. Windows 11 is recommended; rustyfiles
