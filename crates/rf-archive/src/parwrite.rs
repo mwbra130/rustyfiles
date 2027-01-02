@@ -15,7 +15,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
-use super::{quarantine, timeconv, unique_path};
+use super::{Numbering, quarantine, timeconv};
 
 /// Files up to this size go to the pool (bigger ones are streamed by the caller).
 pub(crate) const SMALL: u64 = 4 << 20;
@@ -51,6 +51,7 @@ struct Shared {
     mark: crate::zone::Mark,
     /// Folders already created.
     made: Mutex<HashSet<PathBuf>>,
+    numbering: Mutex<Numbering>,
     /// Files are written past the file cache.
     direct: bool,
 }
@@ -64,7 +65,7 @@ pub(crate) struct ParWriter {
 /// Creates `wanted` (or a free variant of its name: never overwrites) with `data`.
 /// Returns whether the name had to change.
 /// Past the file cache when `direct` (see [`crate::direct`]).
-pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, mode: Option<u32>, direct: bool, mark: &crate::zone::Mark, made: &Mutex<HashSet<PathBuf>>) -> Result<bool> {
+pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, mode: Option<u32>, direct: bool, mark: &crate::zone::Mark, made: &Mutex<HashSet<PathBuf>>, numbering: &Mutex<Numbering>) -> Result<bool> {
     // each folder once (asking the file system again per file costs two calls through the
     // antivirus filter)
     if let Some(parent) = wanted.parent() {
@@ -79,9 +80,9 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
         match crate::direct::Out::create_new(&target, data.len() as u64, direct, data.len().clamp(1, 1 << 20)) {
             Ok(f) => break f,
             Err(e) if crate::direct::Out::may_be_taken(&e) => {
-                let next = unique_path(wanted, true);
+                let next = numbering.lock().unwrap_or_else(|e| e.into_inner()).free(wanted, true);
                 if next == target {
-                    // unique_path saw nothing there yet create_new did: someone else's race
+                    // the numbering saw nothing there yet create_new did: someone else race
                     return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()));
                 }
                 target = next;
@@ -188,7 +189,7 @@ fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
         };
         let n = job.data.len() as u64;
         if !sh.stop.load(Ordering::Relaxed) && !sh.failed.load(Ordering::Relaxed) {
-            match write_new(&job.wanted, &job.data, job.mtime, job.mode, sh.direct, &sh.mark, &sh.made) {
+            match write_new(&job.wanted, &job.data, job.mtime, job.mode, sh.direct, &sh.mark, &sh.made, &sh.numbering) {
                 Ok(renamed) => {
                     sh.files.fetch_add(1, Ordering::Relaxed);
                     sh.bytes.fetch_add(n, Ordering::Relaxed);

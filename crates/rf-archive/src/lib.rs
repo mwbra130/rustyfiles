@@ -626,6 +626,40 @@ fn numbered_path(p: &Path, keep_ext: bool) -> PathBuf {
     p.to_path_buf()
 }
 
+/// The next number to try for each destination name in one operation. Many files with one name used to renumber from two every
+/// time, asking the disk about every taken number again for every file. The create new call still guards against another program
+/// taking a name between the look and the create.
+#[derive(Default)]
+pub(crate) struct Numbering {
+    next: std::collections::HashMap<(PathBuf, bool), u32>,
+}
+
+impl Numbering {
+    /// [`unique_path`], starting the numbering where the last ask for this name left off.
+    pub(crate) fn free(&mut self, p: &Path, keep_ext: bool) -> PathBuf {
+        if fs::symlink_metadata(p).is_err() {
+            return p.to_path_buf();
+        }
+        self.numbered(p, keep_ext)
+    }
+
+    /// [`numbered_path`], starting where the last ask for this name left off.
+    pub(crate) fn numbered(&mut self, p: &Path, keep_ext: bool) -> PathBuf {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (stem, ext) = if keep_ext { split_name(&name) } else { (name.as_str(), "") };
+        let dir = p.parent().unwrap_or(Path::new(""));
+        let start = self.next.get(&(p.to_path_buf(), keep_ext)).copied().unwrap_or(2);
+        for n in start..100_000u32 {
+            let cand = dir.join(format!("{stem} ({n}){ext}"));
+            if fs::symlink_metadata(&cand).is_err() {
+                self.next.insert((p.to_path_buf(), keep_ext), n + 1);
+                return cand;
+            }
+        }
+        p.to_path_buf()
+    }
+}
+
 /// `rel` with every folder of it that a link already holds in `dest` made under a free name instead (`sub (2)`), the same name for
 /// every member below it (`relinked` remembers them for one extraction). `last` says whether `rel`'s own last part is a folder to look at too (a folder member);
 /// a file's last part is left to `create_new`, which never opens through a link.
@@ -1375,6 +1409,7 @@ struct Extractor<'a> {
     made: HashSet<PathBuf>,
     /// The folder made last. Files usually come folder by folder, so this answers without hashing the path.
     made_last: Option<PathBuf>,
+    numbering: Numbering,
 }
 
 impl<'a> Extractor<'a> {
@@ -1406,6 +1441,7 @@ impl<'a> Extractor<'a> {
             direct: direct::wanted(dest),
             made: HashSet::new(),
             made_last: None,
+            numbering: Numbering::default(),
         }
     }
 
@@ -1555,14 +1591,13 @@ impl<'a> Extractor<'a> {
         };
         // Never overwrite: pick a free name; create_new closes the race window.
         let yields_name = self.collision.file_yields_name(rel);
-        let next_free = |p: &Path| if yields_name { numbered_path(p, true) } else { unique_path(p, true) };
-        let mut target = next_free(&wanted);
+        let mut target = if yields_name { self.numbering.numbered(&wanted, true) } else { self.numbering.free(&wanted, true) };
         let mut out = loop {
             match direct::Out::create_new(&target, size, self.direct, CHUNK) {
                 Ok(f) => break f,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     // (every free name taken: the same one again would loop for ever, a private security report)
-                    let next = next_free(&wanted);
+                    let next = if yields_name { self.numbering.numbered(&wanted, true) } else { self.numbering.free(&wanted, true) };
                     if next == target {
                         return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()));
                     }
@@ -6577,5 +6612,37 @@ mod tests {
         let res = extract_zip(&zip_path, &dest, &Options::default(), &collision::CollisionFilter::default(), &mut |_| {}, &|| false);
         assert!(res.is_err(), "crafted ZIP64 (zip fallback) must fail cleanly without panicking");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod numbering_tests {
+    use super::Numbering;
+
+    #[test]
+    fn many_files_with_one_name_get_numbers_in_order() {
+        let d = std::env::temp_dir().join(format!("rf-numbering-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let wanted = d.join("a.txt");
+        let mut numbering = Numbering::default();
+        // the bare name is free first
+        assert_eq!(numbering.free(&wanted, true), wanted);
+        std::fs::write(&wanted, b"x").unwrap();
+        for n in 2..102u32 {
+            let got = numbering.free(&wanted, true);
+            assert_eq!(got, d.join(format!("a ({n}).txt")));
+            std::fs::write(&got, b"x").unwrap();
+        }
+        // a name taken between asks is skipped
+        std::fs::write(d.join("a (102).txt"), b"x").unwrap();
+        std::fs::write(d.join("a (103).txt"), b"x").unwrap();
+        assert_eq!(numbering.free(&wanted, true), d.join("a (104).txt"));
+        // numbered asks yield the bare name even when it is free, and remember too
+        let other = d.join("b.txt");
+        assert_eq!(numbering.numbered(&other, true), d.join("b (2).txt"));
+        std::fs::write(d.join("b (2).txt"), b"x").unwrap();
+        assert_eq!(numbering.numbered(&other, true), d.join("b (3).txt"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

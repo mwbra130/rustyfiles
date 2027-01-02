@@ -107,6 +107,7 @@ struct Shared<'a> {
     copies: Copies,
     /// Where the files with a copy (`Copies::sources`) were written, by their place in the archive.
     written: Mutex<HashMap<usize, PathBuf>>,
+    numbering: Mutex<super::Numbering>,
 }
 
 /// RAR 5 stores files with the same content once: the others are members without data that name the first ("save identical files as
@@ -352,7 +353,10 @@ impl rarchive::Sink for DiskSink<'_> {
         // the folder has not been created yet (issue 5103, KeepBoth). Other files keep the old
         // rule: the bare name when free, a number when something is already there.
         let yields_name = self.sh.collision.file_yields_name(&rel);
-        let next_free = |p: &Path| if yields_name { super::numbered_path(p, true) } else { super::unique_path(p, true) };
+        let next_free = |p: &Path| {
+            let mut numbering = self.sh.numbering.lock().unwrap_or_else(|e| e.into_inner());
+            if yields_name { numbering.numbered(p, true) } else { numbering.free(p, true) }
+        };
         // the pool only makes new files: one that takes another's place is written below
         // (nor does it say where it wrote them, which a file with copies needs)
         if self.pool.is_some() && source.is_none() && !over && !yields_name && e.size <= parwrite::SMALL {
@@ -375,8 +379,12 @@ impl rarchive::Sink for DiskSink<'_> {
                     }
                 }
                 // (every free name taken: the same one again would loop for ever, a private security report)
-                Err(x) if crate::direct::Out::may_be_taken(&x) && next_free(&wanted) != target => {
-                    target = next_free(&wanted)
+                Err(x) if crate::direct::Out::may_be_taken(&x) => {
+                    let next = next_free(&wanted);
+                    if next == target {
+                        return Err(self.fail(anyhow::Error::new(x).context(crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))));
+                    }
+                    target = next;
                 }
                 Err(x) => {
                     return Err(self.fail(anyhow::Error::new(x).context(crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string()))));
@@ -511,6 +519,7 @@ mod hold_tests {
             entries: &[],
             copies: Default::default(),
             written: Default::default(),
+            numbering: Default::default(),
             direct: false,
             reporting: Default::default(),
             born: Instant::now() - Duration::from_secs(10),
@@ -704,6 +713,7 @@ pub(crate) fn extract(
         entries: a.entries(),
         copies,
         written: Mutex::default(),
+        numbering: Mutex::default(),
         direct: crate::direct::wanted(dest),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
