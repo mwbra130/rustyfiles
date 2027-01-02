@@ -95,18 +95,24 @@ fn packed(code: &str) -> Option<&'static [u8]> {
 // Only workers ever take the lock. Two openings can share a single inflation.
 pub(super) fn cached(code: &'static str) -> Option<Arc<Index>> {
     static SHARED: OnceLock<Option<Shared>> = OnceLock::new();
-    static CURRENT: Mutex<Option<Arc<Index>>> = Mutex::new(None);
+    // (the last two languages: switching away and back does not rebuild 3,963 rows)
+    static CURRENT: Mutex<Vec<Arc<Index>>> = Mutex::new(Vec::new());
     let shared = SHARED.get_or_init(|| {
         let mut shared = Shared::read(packed("list")?, packed("en")?)?;
         super::coverage::detect(&mut shared.entries);
         Some(shared)
     }).as_ref()?;
     let mut current = CURRENT.lock();
-    if let Some(index) = &*current && index.code == code {
-        return Some(index.clone());
+    if let Some(at) = current.iter().position(|index| index.code == code) {
+        let index = current.remove(at);
+        current.push(index.clone());
+        return Some(index);
     }
     let index = Arc::new(shared.translated(code, packed(code)));
-    *current = Some(index.clone());
+    current.push(index.clone());
+    if current.len() > 2 {
+        current.remove(0);
+    }
     Some(index)
 }
 
