@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -5,6 +6,9 @@ use std::time::{Duration, Instant};
 use super::model::IconSource;
 
 const REFRESH_AFTER: Duration = Duration::from_secs(20);
+/// However unchanged the shortcuts look, they are read in full this often: a custom icon file can appear or go
+/// without its shortcut changing, and only a full read sees that.
+const FULL_AFTER: Duration = Duration::from_secs(600);
 const SEARCH_DEPTH: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,12 +45,15 @@ enum OwnAppIcon {
 
 #[derive(Default)]
 struct Index {
-    shortcuts: Vec<StartMenuShortcut>,
+    /// The icon each program's own shortcut decides, by program key, settled when the index is built.
+    icons: HashMap<String, Option<LinkIcon>>,
     /// The shortcuts whose AppUserModelID is a plain UUID (a site of a Firefox-based browser), each with that id in lower case and
     /// its own path.
     by_id: Vec<(String, PathBuf, StartMenuShortcut)>,
     /// The ids looked for and not found: each was worth one rebuild.
     missed: Vec<String>,
+    /// The shortcut files as they were at the last full read: path, length and modified time of each `.lnk`.
+    fingerprint: Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
     built_at: Option<Instant>,
     building: bool,
     own_app_icon: OwnAppIcon,
@@ -124,7 +131,7 @@ pub fn own_app_icon_override() -> Option<Option<IconSource>> {
 
 /// Rebuilds the Start menu shortcut icon index immediately on the caller's thread (call off the UI thread).
 pub fn refresh_now() {
-    rebuild();
+    rebuild(true);
 }
 
 pub fn start_menu_icon(program: &Path) -> Option<IconSource> {
@@ -143,12 +150,12 @@ pub fn start_menu_icon(program: &Path) -> Option<IconSource> {
     let stale = ix.built_at.is_none_or(|t| t.elapsed() >= REFRESH_AFTER);
     if stale && !ix.building {
         ix.building = true;
-        let spawned = std::thread::Builder::new().name("dock-link-icons".into()).spawn(rebuild);
+        let spawned = std::thread::Builder::new().name("dock-link-icons".into()).spawn(|| rebuild(false));
         if spawned.is_err() {
             ix.building = false;
         }
     }
-    own_icon(&ix.shortcuts, program).map(|icon| icon_source(&icon))
+    ix.icons.get(&key).cloned().flatten().map(|icon| icon_source(&icon))
 }
 
 /// The Start menu shortcut that carries the AppUserModelID `id` (a plain UUID, lower case) and its path, out of the index: nothing
@@ -158,7 +165,7 @@ pub fn shortcut_by_id(id: &str) -> Option<(PathBuf, StartMenuShortcut)> {
     let ix = &mut *ix;
     let found = ix.by_id.iter().find(|(known, _, _)| known == id).map(|(_, link, shortcut)| (link.clone(), shortcut.clone()));
     if found.is_none() && looks_again(&mut ix.missed, ix.building, id) {
-        ix.building = std::thread::Builder::new().name("dock-link-icons".into()).spawn(rebuild).is_ok();
+        ix.building = std::thread::Builder::new().name("dock-link-icons".into()).spawn(|| rebuild(false)).is_ok();
     }
     found
 }
@@ -175,9 +182,12 @@ fn looks_again(missed: &mut Vec<String>, building: bool, id: &str) -> bool {
 
 /// The program's file name without `.exe`, lower case: what its own shortcut is called.
 fn program_stem(program: &Path) -> String {
-    let key = program_key(program);
-    let file = key.rsplit('\\').next().unwrap_or(&key);
-    file.strip_suffix(".exe").unwrap_or(file).to_string()
+    stem_of_key(&program_key(program)).to_string()
+}
+
+fn stem_of_key(key: &str) -> &str {
+    let file = key.rsplit('\\').next().unwrap_or(key);
+    file.strip_suffix(".exe").unwrap_or(file)
 }
 
 /// The icon the shortcut that stands for `program` was given, out of `shortcuts`.
@@ -199,16 +209,79 @@ pub fn own_icon(shortcuts: &[StartMenuShortcut], program: &Path) -> Option<LinkI
     }
 }
 
-fn rebuild() {
+/// What [`own_icon`] decides for every program the shortcuts start, by program key: the deciding-shortcut rule depends
+/// only on the key, so it is settled once when the index is built instead of filtering every shortcut per dock refresh. Pure.
+fn resolved_icons(shortcuts: &[StartMenuShortcut]) -> HashMap<String, Option<LinkIcon>> {
+    let mut by_key: HashMap<String, Vec<&StartMenuShortcut>> = HashMap::new();
+    for shortcut in shortcuts.iter().filter(|s| !s.has_arguments) {
+        by_key.entry(program_key(&shortcut.target)).or_default().push(shortcut);
+    }
+    by_key
+        .into_iter()
+        .map(|(key, mut own)| {
+            if own.len() > 1 {
+                let stem = stem_of_key(&key);
+                own.retain(|s| s.name.to_lowercase() == stem);
+            }
+            let icon = match own.as_slice() {
+                [one] => one.icon.clone(),
+                _ => None,
+            };
+            (key, icon)
+        })
+        .collect()
+}
+
+fn rebuild(force: bool) {
+    let roots = crate::apps_direct::start_menu_roots();
+    // The 20 s check is a walk and a fingerprint compare; the COM read of every shortcut happens only when a
+    // shortcut was added, removed or edited (its length or modified time changed), when forced, or every
+    // `FULL_AFTER`. A missed site id still finds a shortcut made a moment ago: the new `.lnk` changes the print.
+    let mut fingerprint = Vec::new();
+    for root in &roots {
+        fingerprint_links(root, SEARCH_DEPTH, &mut fingerprint);
+    }
+    fingerprint.sort();
+    if !force {
+        if let Ok(mut ix) = index().lock() {
+            let fresh_enough = ix.built_at.is_some_and(|t| t.elapsed() < FULL_AFTER);
+            if fresh_enough && ix.fingerprint == fingerprint {
+                ix.built_at = Some(Instant::now());
+                ix.building = false;
+                return;
+            }
+        }
+    }
     let (mut found, mut by_id) = (Vec::new(), Vec::new());
-    for root in crate::apps_direct::start_menu_roots() {
-        collect(&root, SEARCH_DEPTH, &mut found, &mut by_id);
+    for root in &roots {
+        collect(root, SEARCH_DEPTH, &mut found, &mut by_id);
     }
     if let Ok(mut ix) = index().lock() {
-        ix.shortcuts = found;
+        ix.icons = resolved_icons(&found);
         ix.by_id = by_id;
+        ix.fingerprint = fingerprint;
         ix.built_at = Some(Instant::now());
         ix.building = false;
+    }
+}
+
+/// Every `.lnk` under `dir`, as path, length and modified time: what a rebuild compares before reading any of them.
+fn fingerprint_links(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64, Option<std::time::SystemTime>)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            if depth > 0 {
+                fingerprint_links(&path, depth - 1, out);
+            }
+            continue;
+        }
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        out.push((path, meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok())));
     }
 }
 
@@ -315,6 +388,66 @@ mod tests {
             StartMenuShortcut { target: program.into(), name: "D2L".into(), icon: Some(d2l), has_arguments: false },
         ];
         assert_eq!(own_icon(&shortcuts, program), Some(firefox), "Firefox.lnk stands for firefox.exe, D2L.lnk does not");
+    }
+
+    #[test]
+    fn the_fingerprint_sees_a_shortcut_added_edited_or_removed() {
+        let dir = std::env::temp_dir().join(format!("rf-linkicon-fingerprint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.lnk"), b"one").unwrap();
+        std::fs::write(dir.join("sub").join("b.LNK"), b"two").unwrap();
+        std::fs::write(dir.join("c.txt"), b"not a shortcut").unwrap();
+        let print = |dir: &Path| {
+            let mut out = Vec::new();
+            fingerprint_links(dir, SEARCH_DEPTH, &mut out);
+            out.sort();
+            out
+        };
+        let before = print(&dir);
+        assert_eq!(before.len(), 2, "only the shortcuts, at any depth");
+        assert_eq!(print(&dir), before, "unchanged: the same print");
+        std::fs::write(dir.join("a.lnk"), b"one, edited longer").unwrap();
+        assert_ne!(print(&dir), before, "an edit changes the length");
+        std::fs::write(dir.join("d.lnk"), b"new").unwrap();
+        assert_eq!(print(&dir).len(), 3, "an added shortcut is seen");
+        std::fs::remove_file(dir.join("d.lnk")).unwrap();
+        std::fs::remove_file(dir.join("sub").join("b.LNK")).unwrap();
+        assert_eq!(print(&dir).len(), 1, "a removed shortcut is seen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_resolved_map_decides_what_the_scan_decided() {
+        let icon = |n: &str| Some(LinkIcon { file: PathBuf::from(format!(r"C:\icons\{n}.ico")), index: 0 });
+        let shortcut = |target: &str, name: &str, icon: Option<LinkIcon>, has_arguments: bool| StartMenuShortcut {
+            target: PathBuf::from(target),
+            name: name.into(),
+            icon,
+            has_arguments,
+        };
+        let shortcuts = [
+            shortcut(r"C:\Apps\Player\player.exe", "Player", icon("player"), false),
+            shortcut(r"C:\Program Files\Mozilla Firefox\firefox.exe", "Firefox", icon("firefox"), false),
+            shortcut(r"C:\Program Files\Mozilla Firefox\firefox.exe", "D2L", icon("d2l"), false),
+            shortcut(r"C:\Apps\Site\site.exe", "Site", icon("site"), true),
+            shortcut(r"C:\Apps\Twin\twin.exe", "One", icon("one"), false),
+            shortcut(r"c:/apps/twin/TWIN.EXE", "Two", icon("two"), false),
+            shortcut(r"C:\Apps\Plain\plain.exe", "Plain", None, false),
+        ];
+        let resolved = resolved_icons(&shortcuts);
+        for program in [
+            r"C:\Apps\Player\player.exe",
+            r"c:/apps/player/PLAYER.EXE\",
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            r"C:\Apps\Site\site.exe",
+            r"C:\Apps\Twin\twin.exe",
+            r"C:\Apps\Plain\plain.exe",
+            r"C:\Apps\Missing\missing.exe",
+        ] {
+            let program = Path::new(program);
+            assert_eq!(resolved.get(&program_key(program)).cloned().flatten(), own_icon(&shortcuts, program), "{program:?}");
+        }
     }
 
     #[test]

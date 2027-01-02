@@ -658,9 +658,8 @@ pub fn clean_path(p: &Path) -> PathBuf {
     if cfg!(windows) && is_cloud(p) {
         return CloudPath::parse(p).map_or_else(|| p.to_path_buf(), |c| c.address());
     }
-    let lower = s.to_ascii_lowercase();
     let verbatim = s.starts_with("\\\\?\\") || s.starts_with("\\\\.\\");
-    if s.contains("://") || lower.starts_with("shell:") || s.starts_with("::") || verbatim {
+    if s.contains("://") || s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:")) || s.starts_with("::") || verbatim {
         return p.to_path_buf();
     }
     // On Linux and macOS `/` is the separator and `\` may be part of a name: turning `/home/me`
@@ -670,6 +669,9 @@ pub fn clean_path(p: &Path) -> PathBuf {
         return clean_unix_path(s);
     } else if !s.starts_with("\\\\") && !(s.len() >= 2 && s.as_bytes()[1] == b':') {
         return p.to_path_buf(); // relative: nothing to anchor `..` to
+    }
+    if is_clean_windows_path(s) {
+        return p.to_path_buf();
     }
     let s = s.replace('/', "\\");
     // the prefix: `C:` or a UNC `\\server\share`
@@ -713,10 +715,39 @@ pub fn clean_path(p: &Path) -> PathBuf {
     PathBuf::from(out)
 }
 
+/// Whether a Windows path is already in the tidied form `clean_path` would return.
+fn is_clean_windows_path(s: &str) -> bool {
+    if s.contains('/') {
+        return false;
+    }
+    let rest = if let Some(body) = s.strip_prefix("\\\\") {
+        if body.is_empty() {
+            return false;
+        }
+        body
+    } else if s.len() >= 3 && s.as_bytes()[0].is_ascii_uppercase() && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'\\' {
+        &s[3..]
+    } else {
+        return false;
+    };
+    // No empty, "." or ".." component, and no trailing separator unless it is the root.
+    rest.is_empty() || rest.split('\\').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
 /// [`clean_path`] for an absolute Unix path: doubled `/` collapse, `.` and `..` resolve
 /// lexically (`..` stops at `/`), and there's no trailing `/` except on the root.
 #[cfg(unix)]
 fn clean_unix_path(s: &str) -> PathBuf {
+    if s == "/"
+        || (!s.ends_with('/')
+            && !s.contains("//")
+            && !s.contains("/./")
+            && !s.contains("/../")
+            && !s.ends_with("/.")
+            && !s.ends_with("/.."))
+    {
+        return PathBuf::from(s);
+    }
     let mut parts: Vec<&str> = Vec::new();
     for c in s.split('/') {
         match c {

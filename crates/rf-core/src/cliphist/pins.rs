@@ -13,7 +13,21 @@ const MAGIC: &[u8] = b"rfpins\x01";
 
 /// The store's pinned entries, newest first, or `None` when nothing is pinned.
 pub fn encode(store: &Store) -> Option<Vec<u8>> {
-    let mut out = MAGIC.to_vec();
+    // size the buffer once: a pinned picture can be megabytes, and growing to it copies it again and again
+    let capacity = MAGIC.len()
+        + store
+            .entries()
+            .filter(|e| e.pinned)
+            .map(|e| {
+                13 + match &e.kept {
+                    Kept::Text(s) => 4 + s.len(),
+                    Kept::Files { paths, .. } => paths.iter().map(|p| 4 + p.as_os_str().len()).sum(),
+                    Kept::Image { png_or_dib, .. } => 4 + png_or_dib.len(),
+                }
+            })
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(MAGIC);
     for e in store.entries().filter(|e| e.pinned) {
         let (kind, parts): (u8, Vec<&[u8]>) = match &e.kept {
             Kept::Text(s) => (0, vec![s.as_bytes()]),

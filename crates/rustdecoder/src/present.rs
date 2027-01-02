@@ -332,7 +332,15 @@ pub struct Converter {
     raster: ID3D11RasterizerState,
     cbuf: ID3D11Buffer,
     views: HashMap<(usize, u32), (ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+    /// The texture `views` holds views of. Only that one's: each entry keeps the whole decoder
+    /// texture array alive, and a converter kept for thumbnails used to hold several closed
+    /// decoders' arrays until a miss happened to find more than 64 entries.
+    views_tex: usize,
     timers: Vec<TimerSet>,
+    /// Whether conversions are timed with timestamp queries (see `set_gpu_timing`): off unless
+    /// someone asks, since nothing in the app reads the number and every preview frame and
+    /// thumbnail paid the query commands and the polling for it.
+    timing: bool,
     next_timer: usize,
     gpu_ns: f64,
     gpu_samples: u64,
@@ -401,7 +409,9 @@ impl Converter {
                 raster: raster.ok_or_else(none)?,
                 cbuf: cbuf.ok_or_else(none)?,
                 views: HashMap::new(),
+                views_tex: 0,
                 timers: Vec::new(),
+                timing: false,
                 next_timer: 0,
                 gpu_ns: 0.0,
                 gpu_samples: 0,
@@ -447,11 +457,14 @@ impl Converter {
             _ => return Err(Error::Unsupported("surface format other than NV12, P010 and planar R16")),
         };
         let key = (tex.as_raw() as usize, slice);
+        if key.0 != self.views_tex {
+            // (a returning texture just makes its views again; the clone in each entry is what
+            // keeps a cached address from being reused by a different texture meanwhile)
+            self.views.clear();
+            self.views_tex = key.0;
+        }
         if let Some((_, y, c)) = self.views.get(&key) {
             return Ok((y.clone(), c.clone(), desc.Width, desc.Height, desc.Format));
-        }
-        if self.views.len() > 64 {
-            self.views.clear();
         }
         let make = |f: DXGI_FORMAT| -> Result<ID3D11ShaderResourceView> {
             let mut vd = D3D11_SHADER_RESOURCE_VIEW_DESC { Format: f, ViewDimension: D3D_SRV_DIMENSION_TEXTURE2DARRAY, ..Default::default() };
@@ -582,6 +595,9 @@ impl Converter {
     }
 
     fn timer_begin(&mut self) -> Option<usize> {
+        if !self.timing {
+            return None;
+        }
         self.collect_timers();
         unsafe {
             if self.timers.len() < 4 {
@@ -635,8 +651,14 @@ impl Converter {
         }
     }
 
+    /// Times conversions with timestamp queries, for [`Converter::gpu_time`]. Off by default:
+    /// turn it on to measure, and the numbers are the ones conversions always produced.
+    pub fn set_gpu_timing(&mut self, on: bool) {
+        self.timing = on;
+    }
+
     /// Average GPU time of one conversion in milliseconds, and how many were measured (from
-    /// timestamp queries read back a few frames late).
+    /// timestamp queries read back a few frames late; none while timing is off).
     pub fn gpu_time(&mut self) -> (f64, u64) {
         self.collect_timers();
         if self.gpu_samples == 0 { (0.0, 0) } else { (self.gpu_ns / self.gpu_samples as f64 / 1e6, self.gpu_samples) }

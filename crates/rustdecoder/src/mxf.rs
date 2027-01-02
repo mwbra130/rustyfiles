@@ -254,8 +254,9 @@ impl<R: Read + Seek> Src<R> {
         if !(pos >= self.start && end <= self.start + self.buf.len() as u64) {
             let chunk = want.max(CHUNK).min((self.len - pos) as usize);
             self.r.seek(SeekFrom::Start(pos))?;
-            self.buf.resize(chunk, 0);
-            self.r.read_exact(&mut self.buf)?;
+            self.buf.clear();
+            self.r.by_ref().take(chunk as u64).read_to_end(&mut self.buf)?;
+            if self.buf.len() != chunk { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
             self.start = pos;
         }
         let o = (pos - self.start) as usize;

@@ -8,6 +8,9 @@
 //! leaks into its neighbours when the sampler blends the two: black there makes a dark fringe around every icon, so the transparent
 //! pixels next to the picture are given the colour of the picture ([`bleed`]).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::thumbs::Bgra;
 
 /// The Lanczos window: 3 lobes each side.
@@ -75,6 +78,45 @@ fn footprints(src_len: usize, dst_len: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// The taps and footprints of one axis resize: the same for every icon at the same sizes, so they are kept by size
+/// pair instead of recomputed (two `sin` calls per weight) per level per icon. Bounded: the dock uses a handful of
+/// size pairs, and the table is emptied rather than grown past that.
+struct Axis {
+    taps: Vec<Taps>,
+    footprints: Vec<(usize, usize)>,
+}
+
+fn axis(src_len: usize, dst_len: usize) -> Arc<Axis> {
+    static TABLES: OnceLock<Mutex<HashMap<(usize, usize), Arc<Axis>>>> = OnceLock::new();
+    let tables = TABLES.get_or_init(Mutex::default);
+    if let Ok(mut tables) = tables.lock() {
+        if let Some(axis) = tables.get(&(src_len, dst_len)) {
+            return axis.clone();
+        }
+        if tables.len() >= 64 {
+            tables.clear();
+        }
+        let axis = Arc::new(Axis { taps: taps(src_len, dst_len), footprints: footprints(src_len, dst_len) });
+        tables.insert((src_len, dst_len), axis.clone());
+        return axis;
+    }
+    Arc::new(Axis { taps: taps(src_len, dst_len), footprints: footprints(src_len, dst_len) })
+}
+
+/// The source premultiplied: b, g, r in 0..=255 times alpha, a in 0..=1.
+fn premultiply(src: &Bgra) -> Vec<f32> {
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    let mut pre = vec![0f32; sw * sh * 4];
+    for (o, p) in pre.as_chunks_mut::<4>().0.iter_mut().zip(src.data.as_chunks::<4>().0) {
+        let a = p[3] as f32 / 255.0;
+        o[0] = p[0] as f32 * a;
+        o[1] = p[1] as f32 * a;
+        o[2] = p[2] as f32 * a;
+        o[3] = a;
+    }
+    pre
+}
+
 /// Scales `src` to `dw` x `dh`. The filter runs on colour multiplied by alpha, so a pixel's colour counts as much as its alpha says
 /// and a transparent pixel counts for nothing (no dark fringe from transparent black); the result is straight alpha again, with the
 /// colour of the transparent pixels left to [`bleed`]. Lanczos rings: past a hard edge its response dips below zero and comes back up a
@@ -87,19 +129,16 @@ pub fn resize(src: &Bgra, dw: u32, dh: u32) -> Bgra {
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.data.len() < sw * sh * 4 {
         return out;
     }
+    resize_pre(&premultiply(src), sw, sh, dw, dh)
+}
+
+/// [`resize`] from a premultiplied source, so [`levels`] premultiplies once for every size.
+fn resize_pre(pre: &[f32], sw: usize, sh: usize, dw: u32, dh: u32) -> Bgra {
+    let mut out = Bgra { width: dw, height: dh, data: vec![0; dw as usize * dh as usize * 4] };
     let (dw, dh) = (dw as usize, dh as usize);
-    // premultiplied floats: b, g, r in 0..=255 times alpha, a in 0..=1
-    let mut pre = vec![0f32; sw * sh * 4];
-    for (o, p) in pre.as_chunks_mut::<4>().0.iter_mut().zip(src.data.as_chunks::<4>().0) {
-        let a = p[3] as f32 / 255.0;
-        o[0] = p[0] as f32 * a;
-        o[1] = p[1] as f32 * a;
-        o[2] = p[2] as f32 * a;
-        o[3] = a;
-    }
     // along x: sh rows of dw pixels
-    let tx = taps(sw, dw);
-    let fx = footprints(sw, dw);
+    let axis_x = axis(sw, dw);
+    let (tx, fx) = (&axis_x.taps, &axis_x.footprints);
     let mut mid = vec![0f32; dw * sh * 4];
     // the least and the most alpha of the source under each output pixel's footprint along x
     let mut a_min = vec![0f32; dw * sh];
@@ -123,8 +162,8 @@ pub fn resize(src: &Bgra, dw: u32, dh: u32) -> Bgra {
         }
     }
     // along y
-    let ty = taps(sh, dh);
-    let fy = footprints(sh, dh);
+    let axis_y = axis(sh, dh);
+    let (ty, fy) = (&axis_y.taps, &axis_y.footprints);
     for (y, t) in ty.iter().enumerate() {
         let (ylo, yhi) = fy[y];
         for x in 0..dw {
@@ -200,6 +239,10 @@ pub fn bleed(img: &mut Bgra) {
 /// `src` fitted into a `px` x `px` square (scaled with [`resize`], kept in proportion, centred on transparent pixels), bled. A picture
 /// that is already that size is only bled.
 pub fn square(src: &Bgra, px: u32) -> Bgra {
+    square_pre(src, px, None)
+}
+
+fn square_pre(src: &Bgra, px: u32, pre: Option<&[f32]>) -> Bgra {
     let usable = src.width > 0 && src.height > 0 && src.data.len() >= src.width as usize * src.height as usize * 4;
     let mut out = if !usable {
         Bgra { width: px, height: px, data: vec![0; px as usize * px as usize * 4] }
@@ -209,7 +252,10 @@ pub fn square(src: &Bgra, px: u32) -> Bgra {
         let k = px as f32 / src.width.max(src.height) as f32;
         let dw = ((src.width as f32 * k).round() as u32).clamp(1, px);
         let dh = ((src.height as f32 * k).round() as u32).clamp(1, px);
-        let scaled = resize(src, dw, dh);
+        let scaled = match pre {
+            Some(pre) => resize_pre(pre, src.width as usize, src.height as usize, dw, dh),
+            None => resize(src, dw, dh),
+        };
         let mut sq = Bgra { width: px, height: px, data: vec![0; px as usize * px as usize * 4] };
         let (ox, oy) = ((px - dw) / 2, (px - dh) / 2);
         for y in 0..dh {
@@ -226,7 +272,9 @@ pub fn square(src: &Bgra, px: u32) -> Bgra {
 /// One picture per size in `sizes` (ascending, see `iconpick::level_sizes`), every one made from `src` itself - not from the next
 /// larger one, which would blur the small ones twice.
 pub fn levels(src: &Bgra, sizes: &[u32]) -> Vec<Bgra> {
-    sizes.iter().map(|&s| square(src, s)).collect()
+    let usable = src.width > 0 && src.height > 0 && src.data.len() >= src.width as usize * src.height as usize * 4;
+    let pre = usable.then(|| premultiply(src));
+    sizes.iter().map(|&s| square_pre(src, s, pre.as_deref())).collect()
 }
 
 #[cfg(test)]

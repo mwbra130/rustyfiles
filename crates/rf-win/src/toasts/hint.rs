@@ -147,7 +147,9 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
         }
         log_notice("dot", timer.read_done(initial.is_some(), finished, wrote_self));
         loop {
-            let msg = match timer.due(last_read) {
+            let (due, late) = (timer.due(last_read), timer.late_look());
+            let look_only = late.is_some_and(|l| due.is_none_or(|d| l < d));
+            let msg = match if look_only { late } else { due } {
                 None => match rx.recv() {
                     Ok(m) => Some(m),
                     Err(_) => break,
@@ -169,6 +171,15 @@ pub fn start(callback: impl Fn(DotCount) + Send + 'static) -> Dot {
                 Some(Msg::Banner(at)) => timer.banner(at),
                 Some(Msg::Hint(at)) => timer.hint(at),
                 Some(Msg::Pause(p)) => timer.set_paused(p, Instant::now()),
+                None if look_only => {
+                    timer.late_look_done();
+                    // (Windows' own store, opened for reading only: it makes no change in the folder, so no echo)
+                    if let Some(now) = last.filter(|c| c.access.may_read())
+                        && let Some(count) = super::store::count()
+                    {
+                        tell(DotCount { count, ..now }, &mut last);
+                    }
+                }
                 None => {
                     let before = last;
                     let (got, finished, wrote_self) = read(&mut last_read);

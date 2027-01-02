@@ -674,7 +674,8 @@ pub fn plain_text(text: &SharedString, window: &Window, cx: &App) -> AnyElement 
                 let at = line.as_ptr() as usize - text.as_ptr() as usize;
                 // (a tab as four spaces, as in DirectLook's text viewer: inside a right-to-left row a tab's width came out wrong and
                 // the row ran past the right edge)
-                let line = line.trim_end().replace('\t', "    ");
+                let trimmed = line.trim_end();
+                let line = if trimmed.contains('\t') { trimmed.replace('\t', "    ") } else { trimmed.to_string() };
                 let rich = Rich { spans: vec![(0..line.len(), Marks::default())], text: line, direction: Some(true), at, ..Rich::default() };
                 RichText::new(Arc::new(rich), colors).into_any_element()
             } else {

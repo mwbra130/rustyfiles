@@ -1264,8 +1264,13 @@ fn paste_virtual_as(
 /// The folders copies and moves are writing into right now, with when each began (see [`still_arriving`]) and the names of the
 /// items they bring (see [`arriving_names_in`]).
 #[allow(clippy::type_complexity)]
-static ARRIVING: std::sync::Mutex<Vec<(u64, std::path::PathBuf, std::time::SystemTime, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+static ARRIVING: std::sync::Mutex<Vec<(u64, std::path::PathBuf, std::time::SystemTime, Arc<TransferNames>)>> = std::sync::Mutex::new(Vec::new());
 static ARRIVING_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+enum TransferNames {
+    Few(Vec<String>),
+    Many(HashSet<String>),
+}
 
 /// Holds a destination in [`ARRIVING`] for as long as its transfer runs.
 struct Arriving(u64);
@@ -1273,22 +1278,45 @@ impl Arriving {
     /// Holds `dest` for a transfer of `sources`: the items named as they are arrive in `dest`.
     fn bringing(dest: &std::path::Path, sources: &[std::path::PathBuf]) -> Self {
         let id = ARRIVING_NEXT.fetch_add(1, Ordering::Relaxed);
-        let names = sources.iter().filter_map(|s| s.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
-        ARRIVING.lock().unwrap().push((id, dest.to_path_buf(), std::time::SystemTime::now(), names));
+        // For a handful of files, comparing names directly is cheaper than lowercasing every visible row.
+        let names = sources.iter().filter_map(|s| s.file_name());
+        let names = if sources.len() <= 16 {
+            TransferNames::Few(names.map(|n| n.to_string_lossy().into_owned()).collect())
+        } else {
+            TransferNames::Many(names.map(|n| n.to_string_lossy().to_ascii_lowercase()).collect())
+        };
+        ARRIVING.lock().unwrap().push((id, dest.to_path_buf(), std::time::SystemTime::now(), Arc::new(names)));
         Arriving(id)
     }
 }
 impl Drop for Arriving {
     fn drop(&mut self) {
-        ARRIVING.lock().unwrap().retain(|(id, _, _, _)| *id != self.0);
+        // Release a large set of names outside the lock the list needs to draw.
+        let _finished = {
+            let mut jobs = ARRIVING.lock().unwrap();
+            jobs.iter().position(|j| j.0 == self.0).map(|i| jobs.swap_remove(i))
+        };
+    }
+}
+
+/// Share the names between redraws, so copying thousands of files doesn't copy the whole list again on every frame.
+pub struct ArrivingNames(Vec<Arc<TransferNames>>);
+
+impl ArrivingNames {
+    pub fn contains(&self, name: &str) -> bool {
+        let mut key = None;
+        self.0.iter().any(|names| match names.as_ref() {
+            TransferNames::Few(list) => list.iter().any(|n| n.eq_ignore_ascii_case(name)),
+            TransferNames::Many(set) => set.contains(key.get_or_insert_with(|| name.to_ascii_lowercase()).as_str()),
+        })
     }
 }
 
 /// The names of the items copies and moves are writing into `dir` right now (a folder copied in is listed while its files still
-/// arrive): the list marks them (Discord, 2026-12-01: "mark a folder that's still being copied into"). Empty, without a lock held
-/// long, when nothing is being written there.
-pub fn arriving_names_in(dir: &std::path::Path) -> Vec<String> {
-    ARRIVING.lock().unwrap().iter().filter(|(_, d, _, _)| d.as_path() == dir).flat_map(|(_, _, _, n)| n.iter().cloned()).collect()
+/// arrive): the list marks them (Discord, 2026-12-01: "mark a folder that's still being copied into").
+pub fn arriving_names_in(dir: &std::path::Path) -> Option<ArrivingNames> {
+    let jobs: Vec<_> = ARRIVING.lock().unwrap().iter().filter(|(_, d, _, _)| d.as_path() == dir).map(|(_, _, _, n)| n.clone()).collect();
+    (!jobs.is_empty()).then_some(ArrivingNames(jobs))
 }
 
 /// Whether `item` is still being written by a copy or move that runs now: it sits directly in that transfer's destination and was
@@ -1338,10 +1366,15 @@ fn transfer_inner(
 /// Entries of an archive into the folder `dest`: extracted (only those entries) with progress, then copied into place. WHY
 /// (issue 3235): Shift+F5 in the twin pane returned at once when the active pane was inside an archive, though dragging the same
 /// entries or Ctrl+C / Ctrl+V already extracted them.
+///
+/// The copy into place is the one every other copy gets: it always went to Windows' engine, which asked about names already in the
+/// folder in its own dialog, one file after the other, while a copy from a folder asks in ours (issue 8088).
 fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
     let title = format!("{} {} → {}", t!("Arşivden kopyalanıyor:"), named(&sources), short(&dest));
     let route = route_of(&sources, &dest);
     let ask = crate::archive_view::password_asker(cx);
+    let open = crate::archive_view::OpenPlace::of_items(&sources);
+    let (fast, verify, limit) = copy_settings(cx);
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         reread(cx);
@@ -1351,6 +1384,7 @@ fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std
         cx,
         title,
         move |t| {
+            let _open = open;
             let cancel = t.cancel.clone();
             let mut prog = archive_progress(&t);
             // Unpack onto the destination's own drive when possible so the free-space check measures it, not %TEMP% (issue 6749).
@@ -1362,7 +1396,14 @@ fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std
                     Err(e) => return Err(e),
                 };
                 noted.note(Transfer::Copy, &real, &dest);
-                fileops::transfer_tracked(Transfer::Copy, &real, &dest, t.clone())
+                t.set_verify(verify);
+                t.limit.store(limit, Ordering::Relaxed);
+                // (no `copy_hook_stand_ins` here: an empty folder in the temp folder is one of the archive's)
+                if fast && !is_shell_name(&dest) {
+                    rf_win::fastcopy::transfer(Transfer::Copy, &real, &dest, t.clone()).map_err(|e| not_kept(e, &dest))
+                } else {
+                    fileops::transfer_tracked(Transfer::Copy, &real, &dest, t.clone())
+                }
             })();
             if let Some(dir) = staging {
                 let _ = std::fs::remove_dir_all(dir);
@@ -1372,6 +1413,33 @@ fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std
         Some(on_done),
     );
     set_route(cx, id, route);
+}
+
+/// The error of a copy whose sources do not last (what was unpacked for it is removed when it ends): a job kept because a drive was
+/// pulled out could never be carried on, so it is dropped and "Try again" is not promised. The files may have been unpacked on the
+/// drive of `dest`: that is the drive the copy goes to, whichever end was missed first.
+fn not_kept(e: anyhow::Error, dest: &Path) -> anyhow::Error {
+    match e.downcast::<rf_win::fastcopy::Disconnected>() {
+        Ok(mut gone) => {
+            if let Some(job) = gone.job.take() {
+                rf_win::fastcopy::discard(&job.journal);
+            }
+            if dest.starts_with(&gone.at) {
+                gone.side = rf_win::fastcopy::Side::Destination;
+            }
+            gone.into()
+        }
+        Err(e) => e,
+    }
+}
+
+/// What Settings say about a copy: whether our engine makes it, the check afterwards and the speed limit in bytes. The engine is
+/// told about the drop zone of WSL and the kinds of the disks on the way.
+fn copy_settings(cx: &App) -> (bool, rf_win::fastcopy::Verify, u64) {
+    let s = cx.global::<crate::settings::Settings>();
+    rf_win::fastcopy::DROP_WSL_ZONE.store(s.wsl_drop_zone, std::sync::atomic::Ordering::Relaxed);
+    rf_win::fastcopy::set_disk_overrides(s.copy_disk_kinds.iter().map(|(drive, kind)| (drive.clone(), *kind)).collect());
+    (s.fast_file_ops, s.copy_verify.engine(), u64::from(s.copy_speed_limit) << 20)
 }
 
 /// A moved child can suggest a new place for its folder even when a skipped file kept the
@@ -1452,10 +1520,8 @@ fn transfer_now(
         Transfer::Move => t!("Taşınıyor"),
     };
     let title = format!("{verb}: {} → {}", named(&sources), short(&dest));
-    let s = cx.global::<crate::settings::Settings>();
-    let (fast, verify, limit, queue_one) = (s.fast_file_ops, s.copy_verify.engine(), u64::from(s.copy_speed_limit) << 20, s.copy_queue_one);
-    rf_win::fastcopy::DROP_WSL_ZONE.store(s.wsl_drop_zone, std::sync::atomic::Ordering::Relaxed);
-    rf_win::fastcopy::set_disk_overrides(s.copy_disk_kinds.iter().map(|(drive, kind)| (drive.clone(), *kind)).collect());
+    let (fast, verify, limit) = copy_settings(cx);
+    let queue_one = cx.global::<crate::settings::Settings>().copy_queue_one;
     let arrived = Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
     let landed = arrived.clone();
     let top = dest.clone();
@@ -1520,9 +1586,9 @@ fn transfer_now(
         if let Some(said) = others.clone().filter(|_| sources.is_empty()) {
             return Err(anyhow::anyhow!(said));
         }
-        let _arriving = Arriving::bringing(&dest, &rf_win::wide::long_names(&sources));
         // (a drop names items past 260 characters by their short names: the pane they leave is found by the real ones, issue 4924)
         let mut touched = rf_win::wide::long_names(&sources);
+        let _arriving = Arriving::bringing(&dest, &touched);
         touched.extend(sources.iter().filter(|s| s.to_string_lossy().contains('~')).cloned());
         noted.note(kind, &touched, &dest);
         t.set_verify(verify);
@@ -2051,6 +2117,8 @@ fn one_per_set(archives: Vec<std::path::PathBuf>, set_of: &dyn Fn(&std::path::Pa
 /// Extracts each archive as its own job. Protected ones ask for their password one after the
 /// other (probed off the UI thread); the others start at once.
 pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo) {
+    // (until each has its operation: a password that is known now is not asked for)
+    let open: Vec<_> = archives.iter().cloned().map(crate::archive_view::OpenPlace::new).collect();
     let probe = cx.background_spawn(async move {
         // (the parts of one split set are one archive: `one_per_set`; the disk is asked for the set's parts here, off the interface)
         let list = one_per_set(archives, &|p| rf_archive::volume_set(p));
@@ -2058,6 +2126,7 @@ pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo
         (list, need)
     });
     cx.spawn(async move |cx| {
+        let _open = open;
         let (archives, need) = probe.await;
         cx.update(|cx| {
             let mut ask = Vec::new();
@@ -2127,10 +2196,7 @@ pub fn move_pick(cx: &mut App, sources: Vec<std::path::PathBuf>) {
 /// Asks for `archive`'s password in a main window; `then` runs once one was entered. False when there is no window to ask in.
 pub(crate) fn ask_password_in_front(cx: &mut App, archive: std::path::PathBuf, wrong: bool, then: impl Fn(&mut App) + 'static) -> bool {
     let kept = archive.clone();
-    ask_secret_in_front(cx, archive, wrong, move |pw, cx| {
-        crate::archive_view::set_password(&kept, Some(pw));
-        then(cx);
-    })
+    ask_secret_in_front(cx, archive, wrong, move |pw, cx| crate::archive_view::go_on_with(&kept, pw, || then(cx)))
 }
 
 /// The main window a question goes to. The window in front can be the right-click menu's own, which is closing: the prompt was
@@ -2225,7 +2291,9 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     let spent2 = spent.clone();
     let (reread, noted) = reread_after();
     let ask_password = crate::archive_view::password_asker(cx);
+    let open = crate::archive_view::OpenPlace::new(archive.clone());
     let work = move |t: Arc<Tracker>| {
+        let _open = open;
         let mut prog = archive_progress(&t);
         // an archive inside another archive (issue 2973) is extracted from its copy and what
         // comes out lands beside the outer archive: its own place is inside that file
@@ -2254,7 +2322,6 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
                 None => return Ok(false),
             }
         };
-        crate::archive_view::forget_if_not_remembered(&archive);
         let (into, place) = match &to {
             ExtractTo::Here => (parent.clone(), Place::Folder),
             ExtractTo::Named => (parent.clone(), Place::Named),
@@ -3254,6 +3321,8 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
         OpPhase::Cancelled => (t!("İptal edildi").to_string(), p.text_secondary, L::CircleSlash),
         OpPhase::Failed(e) => (format!("{} {}", t!("Hata:"), crate::i18n::td(e)), p.danger, L::CircleAlert),
     };
+    let bar = running.then(|| crate::downloads_view::card_bar(op.id, p)).flatten();
+    let no_bar = running && bar.is_none();
     let icon_color = match &op.phase {
         OpPhase::Running => p.accent,
         OpPhase::Done if !op.nothing_done() => gpui::rgb(0x30D158).into(),
@@ -3304,8 +3373,8 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                     d.child(render_names(op, p))
                 })
                 .children(render_route(op, p))
-                .when_some(running.then(|| crate::downloads_view::card_bar(op.id, &p)).flatten(), |d, bar| d.child(bar))
-                .when(running && crate::downloads_view::card_bar(op.id, &p).is_none(), |d| {
+                .when_some(bar, |d, bar| d.child(bar))
+                .when(no_bar, |d| {
                     d.child(
                         div()
                             .h(px(3.))
@@ -3472,6 +3541,22 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_copy_out_of_an_archive_keeps_no_job_for_a_pulled_out_drive() {
+        use super::{Path, Transfer, not_kept};
+        use rf_win::fastcopy::{Disconnected, Interrupted, Side, Verify};
+        let journal = std::env::temp_dir().join(format!("rf-not-kept-{}.jrn", std::process::id()));
+        std::fs::write(&journal, "x").unwrap();
+        let job = Interrupted { journal: journal.clone(), kind: Transfer::Copy, verify: Verify::Off, sources: Vec::new(), dest: "E:\\".into(), files: 3, done: 1 };
+        let gone = Disconnected { side: Side::Source, at: "E:\\".into(), done: 1, left: 2, job: Some(job) };
+        let e = not_kept(gone.into(), Path::new("E:\\Backup"));
+        let gone = e.downcast_ref::<Disconnected>().expect("still says which drive went away");
+        assert!(gone.job.is_none() && gone.left == 2);
+        assert_eq!(gone.side, Side::Destination, "what was unpacked on the drive it goes to");
+        assert!(!journal.exists(), "the next start must not offer to carry it on");
+        assert_eq!(not_kept(anyhow::anyhow!("full"), Path::new("E:\\")).to_string(), "full");
+    }
+
     /// Issue 7499: in Arabic the button is at the left end of the bar.
     #[test]
     fn the_popup_opens_on_the_side_of_its_button() {
@@ -3650,6 +3735,45 @@ mod tests {
         assert_eq!(long.chars().count(), 44);
         assert!(long.starts_with("a-very-long-name") && long.ends_with(".tar.gz") && long.contains('…'), "{long}");
         assert_eq!(super::short_name("kısa.txt", 44), "kısa.txt");
+    }
+
+    #[test]
+    fn transfer_marks_follow_each_copy_in_the_same_folder() {
+        use super::{Arriving, arriving_names_in};
+        let dir = std::path::Path::new(r"Z:\sample\incoming");
+        let other = dir.join("other");
+        let first = Arriving::bringing(dir, &[dir.join("First.txt"), dir.join("Shared.txt")]);
+        let mut batch: Vec<_> = (0..32).map(|i| dir.join(format!("file-{i}"))).collect();
+        batch.extend([dir.join("SHARED.TXT"), dir.join("second.txt"), dir.join("Été.txt")]);
+        let second = Arriving::bringing(dir, &batch);
+        let _elsewhere = Arriving::bringing(&other, &[other.join("elsewhere.txt")]);
+        let both = arriving_names_in(dir).unwrap();
+        assert!(both.contains("FIRST.TXT") && both.contains("shared.txt") && both.contains("Second.txt"));
+        assert!(both.contains("ÉTé.TXT") && !both.contains("été.txt"), "only ASCII case is ignored");
+        assert!(!both.contains("elsewhere.txt"));
+        drop(first);
+        let left = arriving_names_in(dir).unwrap();
+        assert!(!left.contains("first.txt") && left.contains("shared.txt"));
+        drop(second);
+        assert!(arriving_names_in(dir).is_none());
+        assert!(arriving_names_in(&other).unwrap().contains("elsewhere.txt"));
+    }
+
+    #[test]
+    fn a_large_copy_shares_its_names_between_redraws_and_releases_them_afterwards() {
+        use super::{Arriving, arriving_names_in};
+        let dir = std::path::Path::new(r"Z:\sample\large");
+        let files: Vec<_> = (0..4096).map(|i| dir.join(format!("part-{i}"))).collect();
+        let job = Arriving::bringing(dir, &files);
+        let before = arriving_names_in(dir).unwrap();
+        let after = arriving_names_in(dir).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&before.0[0], &after.0[0]));
+        let names = std::sync::Arc::downgrade(&before.0[0]);
+        drop(job);
+        assert!(arriving_names_in(dir).is_none());
+        assert!(after.contains("PART-4095"));
+        drop((before, after));
+        assert!(names.upgrade().is_none());
     }
 
     #[test]

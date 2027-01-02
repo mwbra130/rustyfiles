@@ -700,6 +700,11 @@ fn thumbnail_buttons(msg: u32, wp: WPARAM, lp: LPARAM) {
     toolbar::receive(wp.0 as isize, msg == toolbar::ADD, &bytes, read_icon);
 }
 
+/// How long a taskband call waits for Explorer's answer: not at all inside another wait of this thread.
+fn band_timeout(nested: bool) -> u32 {
+    if nested { 0 } else { FORWARD_TIMEOUT_MS }
+}
+
 /// The taskband window's procedure. Programs that found our `Shell_TrayWnd` while it named this window send it their
 /// `ITaskbarList` calls (`crate::dock::badges` has the numbers). Every one of them goes on to Explorer's taskbar buttons, the
 /// way it came (sent or posted), whatever the setting says now: a program that found this window keeps using it. Then a badge is
@@ -715,7 +720,11 @@ unsafe extern "system" fn band_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if explorer != 0 {
         unsafe {
             if InSendMessage().as_bool() || msg == WM_COPYDATA {
-                let _ = SendMessageTimeoutW(hwnd_of(explorer), msg, wp, lp, SMTO_ABORTIFHUNG, FORWARD_TIMEOUT_MS, Some(&mut answer));
+                // (a call that came in while this thread waits for Explorer is passed on without waiting, as the relay does: each wait
+                // inside a wait took more of this thread's stack, and a program that keeps calling while Explorer is slow, or that
+                // Explorer calls back for, could use all of it up. Found while looking at issue 9419, a stack overflow of the Dock)
+                let wait = super::relay::WaitScope::enter();
+                let _ = SendMessageTimeoutW(hwnd_of(explorer), msg, wp, lp, SMTO_ABORTIFHUNG, band_timeout(wait.nested), Some(&mut answer));
             } else {
                 let _ = PostMessageW(Some(hwnd_of(explorer)), msg, wp, lp);
             }
@@ -1136,6 +1145,24 @@ fn ready_explorer_tray(core: &Core) -> Option<isize> {
     prop.push(0);
     let has_taskband = unsafe { !GetPropW(hwnd_of(hwnd), PCWSTR(prop.as_ptr())).0.is_null() };
     has_taskband.then_some(hwnd)
+}
+
+#[cfg(test)]
+mod band_tests {
+    use super::*;
+    use crate::trayhost::relay::WaitScope;
+
+    #[test]
+    fn a_taskband_call_inside_another_wait_does_not_wait() {
+        let outer = WaitScope::enter();
+        assert_eq!(band_timeout(outer.nested), FORWARD_TIMEOUT_MS);
+        {
+            let inner = WaitScope::enter();
+            assert_eq!(band_timeout(inner.nested), 0);
+        }
+        drop(outer);
+        assert_eq!(band_timeout(WaitScope::enter().nested), FORWARD_TIMEOUT_MS);
+    }
 }
 
 #[cfg(test)]

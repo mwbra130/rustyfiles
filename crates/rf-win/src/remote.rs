@@ -13,6 +13,11 @@ pub fn delete(url: &str, is_dir: bool) -> std::io::Result<()> {
     if is_sftp(url) { sftp::delete(url, is_dir) } else { ftp::delete(url, is_dir) }
 }
 
+/// [`delete`] for an item a cut has moved away: only what was downloaded (`Fetched::seen`) goes. Returns what stayed, by server path.
+pub fn delete_seen(url: &str, is_dir: bool, seen: &sftp::Seen) -> std::io::Result<Vec<String>> {
+    if is_sftp(url) { sftp::delete_seen(url, is_dir, seen) } else { ftp::delete_seen(url, is_dir, seen) }
+}
+
 /// Renames `url` to `new_name` in the same folder.
 pub fn rename(url: &str, new_name: &str) -> std::io::Result<()> {
     if is_sftp(url) { sftp::rename(url, new_name) } else { ftp::rename(url, new_name) }

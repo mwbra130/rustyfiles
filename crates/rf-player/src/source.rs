@@ -142,8 +142,8 @@ impl<R: filmcraft_media::ByteReader> filmcraft_media::ByteReader for Abortable<R
 
 /// Uzantısına göre bu oynatıcının deneyeceği bir dosya mı.
 pub fn can_open(path: &Path) -> bool {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    filmcraft_media::VIDEO_EXTENSIONS.contains(&ext.as_str()) || filmcraft_media::AUDIO_EXTENSIONS.contains(&ext.as_str())
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    filmcraft_media::VIDEO_EXTENSIONS.iter().chain(filmcraft_media::AUDIO_EXTENSIONS.iter()).any(|x| ext.eq_ignore_ascii_case(x))
 }
 
 impl Media {

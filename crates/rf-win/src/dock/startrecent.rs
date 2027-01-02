@@ -95,16 +95,28 @@ pub fn choose(mut candidates: Vec<Candidate>, now_ms: i64, limit: usize, day_of:
 /// The newest `.lnk` files of `dir` with their modification times (Unix ms), newest first, at most `scan`. Disk: a worker thread.
 pub fn list_links(dir: &Path, scan: usize) -> Vec<(i64, PathBuf)> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut links: Vec<(i64, PathBuf)> = rd
-        .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
-        .filter_map(|e| {
-            let t = e.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-            Some((t.as_millis() as i64, e.path()))
-        })
-        .collect();
+    // only the newest `scan` are kept, however many shortcuts the folder holds: a bounded
+    // heap, ties broken by path as the old sort broke them
+    let mut newest: std::collections::BinaryHeap<std::cmp::Reverse<(i64, std::cmp::Reverse<PathBuf>)>> = std::collections::BinaryHeap::new();
+    for e in rd.filter_map(Result::ok) {
+        if scan == 0 || !Path::new(&e.file_name()).extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        let Some(t) = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) else {
+            continue;
+        };
+        let at_ms = t.as_millis() as i64;
+        let wanted = newest.len() < scan
+            || newest.peek().is_some_and(|worst| at_ms > worst.0.0 || (at_ms == worst.0.0 && e.path() < worst.0.1.0));
+        if wanted {
+            if newest.len() >= scan {
+                newest.pop();
+            }
+            newest.push(std::cmp::Reverse((at_ms, std::cmp::Reverse(e.path()))));
+        }
+    }
+    let mut links: Vec<(i64, PathBuf)> = newest.into_iter().map(|r| (r.0.0, r.0.1.0)).collect();
     links.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    links.truncate(scan);
     links
 }
 

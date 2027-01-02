@@ -140,6 +140,17 @@ pub struct Listing {
     pub took: Timings,
 }
 
+impl Listing {
+    /// Keeps only the windows on `monitor` (`dock_switcher_this_monitor`). A window whose monitor cannot be told is kept, as in
+    /// the Dock: better a card too many than a window nobody can switch to. When the window in front goes, the first card is
+    /// no longer it, so the first Tab must not skip that card.
+    pub fn keep_monitor(&mut self, monitor: isize, monitor_of: impl Fn(isize) -> Option<isize>) {
+        let first = self.items.first().map(|i| i.hwnd);
+        self.items.retain(|i| monitor_of(i.hwnd).is_none_or(|m| m == monitor));
+        self.front_listed &= self.items.first().map(|i| i.hwnd) == first;
+    }
+}
+
 /// The switchable windows now. Blocks for a few milliseconds (and up to [`source::DESKTOP_LIMIT`] when a shell-cloaked
 /// window exists and Windows does not answer about its desktop): call it from the thread that opens the switcher, never in a loop.
 pub fn list(route: ComRoute, opts: Options) -> Listing {
@@ -226,6 +237,49 @@ mod tests {
             suspended: false,
             other_desktop: false,
         }
+    }
+
+    fn listing(hwnds: &[isize]) -> Listing {
+        let items = hwnds.iter().map(|&hwnd| SwitchItem { hwnd, ..item(None, None) }).collect();
+        Listing { items, front_listed: true, counts: Counts::default(), took: Timings::default() }
+    }
+
+    fn hwnds(l: &Listing) -> Vec<isize> {
+        l.items.iter().map(|i| i.hwnd).collect()
+    }
+
+    /// Windows 1 and 3 are on monitor 10, window 2 on monitor 20, window 4 on a monitor nobody can tell.
+    fn monitor_of(hwnd: isize) -> Option<isize> {
+        match hwnd {
+            1 | 3 => Some(10),
+            2 => Some(20),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn only_the_windows_of_one_monitor_are_kept_in_their_order() {
+        let mut l = listing(&[1, 2, 3, 4]);
+        l.keep_monitor(10, monitor_of);
+        assert_eq!(hwnds(&l), [1, 3, 4]);
+        assert!(l.front_listed, "the window in front is still the first card");
+    }
+
+    #[test]
+    fn a_window_in_front_on_another_monitor_is_not_skipped_past() {
+        let mut l = listing(&[2, 1, 3]);
+        l.keep_monitor(10, monitor_of);
+        assert_eq!(hwnds(&l), [1, 3]);
+        assert!(!l.front_listed);
+        let s = session::Session::open_from(l.items, chord::Scope::AllWindows, false, l.front_listed);
+        assert_eq!(s.selected(), Some(0), "the first Tab goes to the window used last on this monitor");
+    }
+
+    #[test]
+    fn a_monitor_without_windows_has_an_empty_list() {
+        let mut l = listing(&[1, 3]);
+        l.keep_monitor(20, monitor_of);
+        assert!(l.items.is_empty() && !l.front_listed);
     }
 
     #[test]
