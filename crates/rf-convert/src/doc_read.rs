@@ -210,36 +210,39 @@ fn tidy_spans(spans: Vec<Span>) -> Vec<Span> {
     for mut s in spans {
         if s.text == "\n" {
             if let Some(l) = out.last_mut() {
-                let t = l.text.trim_end().to_string();
-                l.text = t;
+                l.text.truncate(l.text.trim_end().len());
             }
             out.push(s);
             continue;
         }
         let prev_space = out.last().is_none_or(|l| l.text.ends_with(' ') || l.text == "\n");
         if prev_space {
-            s.text = s.text.trim_start().to_string();
+            let start = s.text.len() - s.text.trim_start().len();
+            s.text.drain(..start);
         }
         out.push(s);
     }
     if let Some(l) = out.last_mut() {
-        l.text = l.text.trim_end().to_string();
+        l.text.truncate(l.text.trim_end().len());
     }
     let mut out = merge_spans(out);
     // (a break at the very end or start says nothing)
     while out.last().is_some_and(|s| s.text == "\n") {
         out.pop();
     }
-    while out.first().is_some_and(|s| s.text == "\n") {
-        out.remove(0);
-    }
+    let lead = out.iter().take_while(|s| s.text == "\n").count();
+    out.drain(..lead);
     out
 }
 
 /// A paragraph of code as its text: white space at the start of a line means something there.
 fn spans_code(spans: &[Span]) -> String {
-    let text: String = spans.iter().map(|s| s.text.as_str()).collect();
-    text.trim_end().to_string()
+    let mut text = String::with_capacity(spans.iter().map(|s| s.text.len()).sum());
+    for s in spans {
+        text.push_str(&s.text);
+    }
+    text.truncate(text.trim_end().len());
+    text
 }
 
 /// The empty lines at the end of a block of code say nothing.
@@ -284,9 +287,20 @@ type Zip = zip::ZipArchive<Cursor<Vec<u8>>>;
 
 fn zip_read(zip: &mut Zip, name: &str) -> Option<Vec<u8>> {
     let f = zip.by_name(name).ok()?;
-    let mut v = Vec::new();
+    let mut v = Vec::with_capacity(f.size().min(MAX_ENTRY) as usize);
     f.take(MAX_ENTRY).read_to_end(&mut v).ok()?;
     Some(v)
+}
+
+/// Whether `text` begins with `with`, letter case aside, without copying either.
+fn starts_ci(text: &str, with: &str) -> bool {
+    text.get(..with.len()).is_some_and(|head| head.eq_ignore_ascii_case(with))
+}
+
+/// Where `needle` first stands in `text`, letter case aside. The needle is plain ASCII, so this finds the
+/// same place a lowercased copy would, without making one.
+fn find_ci(text: &str, needle: &str) -> Option<usize> {
+    text.as_bytes().windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 fn zip_text(zip: &mut Zip, name: &str) -> Option<String> {
@@ -358,17 +372,35 @@ fn percent_decode(s: &str) -> String {
 
 /// Plain text: paragraphs between empty lines, the line breaks inside one kept, tabs as four spaces.
 pub fn plain(text: &str) -> Document {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
+    // (a file with no carriage return and no tab is read as it stands; one with either is fixed in one pass)
+    let fixed;
+    let text = if text.contains(['\r', '\t']) {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    out.push('\n');
+                }
+                '\t' => out.push_str("    "),
+                c => out.push(c),
+            }
+        }
+        fixed = out;
+        fixed.as_str()
+    } else {
+        text
+    };
     let mut blocks = Vec::new();
     for para in text.split("\n\n") {
-        let mut lines: Vec<&str> = para.split('\n').collect();
+        let lines: Vec<&str> = para.split('\n').collect();
         // (empty lines at the ends of a paragraph, from three in a row, say nothing)
-        while lines.first().is_some_and(|x| x.trim().is_empty()) {
-            lines.remove(0);
-        }
-        while lines.last().is_some_and(|x| x.trim().is_empty()) {
-            lines.pop();
-        }
+        let start = lines.iter().position(|x| !x.trim().is_empty()).unwrap_or(lines.len());
+        let end = lines.iter().rposition(|x| !x.trim().is_empty()).map_or(start, |i| i + 1);
+        let lines = &lines[start..end];
         if lines.is_empty() {
             continue;
         }
@@ -403,7 +435,7 @@ const MAX_DEPTH: usize = 64;
 /// Markdown as GitHub writes it. `base` is the folder relative picture paths are read from.
 pub fn markdown(text: &str, base: Option<&Path>) -> Document {
     use markdown::mdast::Node;
-    let text = text.replace("\r\n", "\n");
+    let text: std::borrow::Cow<'_, str> = if text.contains("\r\n") { text.replace("\r\n", "\n").into() } else { text.into() };
     let mut options = markdown::ParseOptions::gfm();
     options.constructs.frontmatter = true;
     let tree = markdown::to_mdast(&crate::text::heading_signs(&text), &options).unwrap_or_else(|_| Node::Root(markdown::mdast::Root { children: Vec::new(), position: None }));
@@ -630,7 +662,7 @@ fn md_inline(nodes: &[markdown::mdast::Node], style: &mut Style, cx: &mut MdCx) 
                     // (a README writes a link as `<a href="…">` too: issue #8637)
                     "a" => {
                         let attrs = h.value.trim().trim_end_matches('>').get(2..).map(parse_attrs).filter(|_| !closing).unwrap_or_default();
-                        style.link = attrs.into_iter().find(|(key, _)| key == "href").map(|(_, href)| href).filter(|href| !href.is_empty() && !href.starts_with('#') && !href.to_ascii_lowercase().starts_with("javascript:"));
+                        style.link = attrs.into_iter().find(|(key, _)| key == "href").map(|(_, href)| href).filter(|href| !href.is_empty() && !href.starts_with('#') && !starts_ci(href, "javascript:"));
                     }
                     // (in a heading or a table cell a picture is its description, as one written `![…](…)` is)
                     "img" => out.extend(img_tag(&h.value).filter(|(_, alt)| !alt.is_empty()).map(|(_, alt)| style.span(&format!("[{alt}]")))),
@@ -650,19 +682,18 @@ fn md_inline(nodes: &[markdown::mdast::Node], style: &mut Style, cx: &mut MdCx) 
 /// A picture named by `src` (a file next to the document, or a `data:` address), or `None` with the loss counted.
 fn load_picture(src: &str, alt: &str, base: Option<&Path>, lost: &mut Lost) -> Option<Image> {
     let src = src.trim();
-    let lower = src.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("data:") {
+    if starts_ci(src, "data:") {
+        let rest = &src[5..];
         let comma = rest.find(',')?;
-        // (the original's case matters for base64: cut the same offsets)
         let payload = &src[5 + comma + 1..];
-        let bytes = if rest[..comma].contains("base64") { base64_decode(payload) } else { None };
+        let bytes = if find_ci(&rest[..comma], "base64").is_some() { base64_decode(payload) } else { None };
         let img = bytes.and_then(|b| page_image_from_bytes(b, alt));
         if img.is_none() {
             lost.pictures += 1;
         }
         return img;
     }
-    if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("//") {
+    if starts_ci(src, "http:") || starts_ci(src, "https:") || src.starts_with("//") {
         lost.remote_pictures += 1;
         return None;
     }
@@ -841,8 +872,7 @@ fn parse_html(html: &str) -> Vec<Node> {
         }
         // raw text: the content up to the end tag is not markup
         if matches!(name.as_str(), "script" | "style") {
-            let lower = rest.to_ascii_lowercase();
-            let end = lower.find(&format!("</{name}")).unwrap_or(rest.len());
+            let end = find_ci(rest, if name == "script" { "</script" } else { "</style" }).unwrap_or(rest.len());
             rest = rest[end..].find('>').map_or("", |e| &rest[end + e + 1..]);
             push(&mut stack, &mut root, Node::El(el));
             continue;
@@ -930,11 +960,11 @@ impl HtmlCx<'_> {
         match &mut self.pictures {
             Pictures::Folder(base) => load_picture(src, alt, *base, &mut self.lost),
             Pictures::Zip { zip, file } => {
-                let low = src.trim().to_ascii_lowercase();
-                if low.starts_with("data:") {
+                let trimmed = src.trim();
+                if starts_ci(trimmed, "data:") {
                     return load_picture(src, alt, None, &mut self.lost);
                 }
-                if low.starts_with("http:") || low.starts_with("https:") {
+                if starts_ci(trimmed, "http:") || starts_ci(trimmed, "https:") {
                     self.lost.remote_pictures += 1;
                     return None;
                 }
@@ -1118,7 +1148,7 @@ fn html_run(nodes: &[Node], out: &mut Vec<Block>, cur: &mut Vec<Span>, style: &S
                 "a" => {
                     // (a link to another chapter names a file inside the book, which the new file is not beside)
                     let inside = |h: &str| matches!(cx.pictures, Pictures::Zip { .. }) && !h.split(['/', '?', '#']).next().unwrap_or("").contains(':');
-                    if let Some(h) = e.attr("href").filter(|h| !h.is_empty() && !h.starts_with('#') && !h.to_ascii_lowercase().starts_with("javascript:") && !inside(h)) {
+                    if let Some(h) = e.attr("href").filter(|h| !h.is_empty() && !h.starts_with('#') && !starts_ci(h, "javascript:") && !inside(h)) {
                         s.link = Some(h.to_string());
                     }
                 }
@@ -1600,10 +1630,11 @@ fn docx_children(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, lists: &
 fn docx_paragraph(p: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, lists: &mut Vec<ListBuild>, cx: &mut DocxCx) {
     let ppr = p.children().find(|c| is_el(*c, "pPr"));
     let style_id = ppr.and_then(|x| x.children().find(|c| is_el(*c, "pStyle"))).and_then(|c| attr(c, "val")).unwrap_or("");
-    let style_name = cx.styles.get(style_id).cloned().unwrap_or_default();
-    let sid = style_id.to_ascii_lowercase();
+    let style_name = cx.styles.get(style_id).map_or("", String::as_str);
+    let sid: std::borrow::Cow<'_, str> = if style_id.bytes().any(|b| b.is_ascii_uppercase()) { style_id.to_ascii_lowercase().into() } else { style_id.into() };
+    let sid: &str = &sid;
     let outline = ppr.and_then(|x| x.children().find(|c| is_el(*c, "outlineLvl"))).and_then(|c| attr(c, "val")).and_then(|v| v.parse::<u8>().ok());
-    let heading = heading_level(&sid, &style_name).or(outline.filter(|l| *l < 9).map(|l| l + 1));
+    let heading = heading_level(sid, style_name).or(outline.filter(|l| *l < 9).map(|l| l + 1));
     let code_style = ["code", "source", "preformatted", "html preformatted", "macro", "plain text"].iter().any(|k| style_name.contains(k)) && !style_name.contains("heading");
     let quote_style = style_name == "quote" || style_name == "intense quote" || sid == "quote" || sid == "blocktext";
     let num = ppr.and_then(|x| x.children().find(|c| is_el(*c, "numPr")));
@@ -1615,8 +1646,9 @@ fn docx_paragraph(p: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, lists: &mut 
     let mut spans = Vec::new();
     let mut images = Vec::new();
     docx_runs(p, &Style::default(), &mut spans, &mut images, cx);
-    // (a line of code keeps its indent, and an empty one between two others its place)
-    let code_line = spans_code(&spans);
+    // (a line of code keeps its indent, and an empty one between two others its place; only a code
+    // paragraph pays for its text joined up)
+    let code_line = if code_style { spans_code(&spans) } else { String::new() };
     let spans = tidy_spans(merge_spans(spans));
     // the paragraph's text, then its pictures
     let list_info = num_id.filter(|id| id != "0").map(|id| {
@@ -2097,7 +2129,7 @@ struct OdtCx {
     /// The paragraph styles that stand for what was set by hand on a whole paragraph
     own_styles: std::collections::HashSet<String>,
     /// paragraph style names that are code
-    code_styles: Vec<String>,
+    code_styles: std::collections::HashSet<String>,
     /// paragraph style name → the style it is based on
     bases: HashMap<String, String>,
     /// (list style name, level from 1) → ordered
@@ -2110,17 +2142,16 @@ struct OdtCx {
 
 pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
     let zip = open_zip(bytes)?;
-    let mut cx = OdtCx { zip, text_styles: HashMap::new(), own_styles: Default::default(), code_styles: Vec::new(), bases: HashMap::new(), list_styles: HashMap::new(), list_starts: HashMap::new(), list_next: HashMap::new(), lost: Lost::default() };
+    let mut cx = OdtCx { zip, text_styles: HashMap::new(), own_styles: Default::default(), code_styles: std::collections::HashSet::new(), bases: HashMap::new(), list_styles: HashMap::new(), list_starts: HashMap::new(), list_next: HashMap::new(), lost: Lost::default() };
     let content = zip_text(&mut cx.zip, "content.xml").context("this is not an OpenDocument text (content.xml is missing)")?;
     if zip_text(&mut cx.zip, "META-INF/manifest.xml").is_some_and(|m| m.contains("manifest:encryption-data")) {
         bail!("the document is protected with a password");
     }
     let doc = xml(&content)?;
     // styles of both files: the document's own, then the styles part
-    let mut style_docs = vec![content.clone()];
-    if let Some(s) = zip_text(&mut cx.zip, "styles.xml") {
-        style_docs.push(s);
-    }
+    let styles = zip_text(&mut cx.zip, "styles.xml");
+    let style_docs: Vec<&str> = std::iter::once(content.as_str()).chain(styles.as_deref()).collect();
+    let mut landscape = false;
     for (part, text) in style_docs.iter().enumerate() {
         let Ok(d) = xml(text) else { continue };
         for st in d.descendants().filter(|n| is_el(*n, "style")) {
@@ -2137,7 +2168,7 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
             // "Preformatted Text". It keeps the font of that one when it names none itself: issue #8639)
             let parent = attr(st, "parent-style-name").filter(|_| font.is_empty()).unwrap_or("").to_ascii_lowercase();
             if attr(st, "family") == Some("paragraph") && (code || [lname, parent].iter().any(|n| n.contains("preformatted") || n.contains("source"))) {
-                cx.code_styles.push(name.clone());
+                cx.code_styles.insert(name.clone());
             }
             if let (Some("paragraph"), Some(base)) = (attr(st, "family"), attr(st, "parent-style-name")) {
                 cx.bases.insert(name.clone(), base.to_string());
@@ -2158,16 +2189,12 @@ pub fn odt(bytes: &[u8]) -> anyhow::Result<Document> {
                 }
             }
         }
+        // the page layout says whether the page is landscape, in words or in its width and height (issue 4060)
+        landscape |= d.descendants().filter(|n| is_el(*n, "page-layout-properties")).any(|p| {
+            let side = |name: &str| attr(p, name).and_then(|v| v.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<f64>().ok());
+            attr(p, "print-orientation") == Some("landscape") || matches!((side("page-width"), side("page-height")), (Some(w), Some(h)) if w > h)
+        });
     }
-    // the page layout says whether the page is landscape, in words or in its width and height (issue 4060)
-    let landscape = style_docs.iter().any(|text| {
-        xml(text).is_ok_and(|d| {
-            d.descendants().filter(|n| is_el(*n, "page-layout-properties")).any(|p| {
-                let side = |name: &str| attr(p, name).and_then(|v| v.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<f64>().ok());
-                attr(p, "print-orientation") == Some("landscape") || matches!((side("page-width"), side("page-height")), (Some(w), Some(h)) if w > h)
-            })
-        })
-    });
     let body = doc.descendants().find(|n| is_el(*n, "text")).context("the document has no text")?;
     let mut blocks = Vec::new();
     odt_blocks(body, &mut blocks, None, &mut cx);
@@ -2199,9 +2226,9 @@ fn odt_blocks(parent: roxmltree::Node<'_, '_>, out: &mut Vec<Block>, list_style:
                 // (LibreOffice writes a paragraph that is bold from end to end as a bold paragraph, with no span in it: issue #8592)
                 let own = attr(n, "style-name").filter(|s| cx.own_styles.contains(*s));
                 odt_inline(n, &odt_style(&Style::default(), own, cx), &mut spans, &mut images, cx);
-                let code_line = spans_code(&spans);
+                let code = attr(n, "style-name").is_some_and(|s| cx.code_styles.contains(s));
+                let code_line = if code { spans_code(&spans) } else { String::new() };
                 let spans = tidy_spans(spans);
-                let code = attr(n, "style-name").is_some_and(|s| cx.code_styles.iter().any(|c| c == s));
                 // (the title, a quotation and a horizontal line are paragraphs that only their style tells apart: issue #8663)
                 let kind = odt_kind(attr(n, "style-name").unwrap_or(""), cx);
                 if kind == Some("Title") && !spans_blank(&spans) {

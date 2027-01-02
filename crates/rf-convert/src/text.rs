@@ -94,8 +94,12 @@ pub fn decode_text(bytes: &[u8]) -> String {
         return String::from_utf8_lossy(rest).into_owned();
     }
     let utf16 = |rest: &[u8], le: bool| {
-        let units: Vec<u16> = rest.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
-        String::from_utf16_lossy(&units)
+        let units = rest.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
+        let mut out = String::with_capacity(rest.len() / 2);
+        for part in char::decode_utf16(units) {
+            out.push(part.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        out
     };
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         return utf16(rest, true);
@@ -130,7 +134,7 @@ pub fn decode_text(bytes: &[u8]) -> String {
 
 /// `text` (of format `from`) as format `to`. `title` names an HTML page. An error for a pair that is not offered.
 pub fn convert_text(text: &str, from: TextFormat, to: TextFormat, title: &str) -> anyhow::Result<String> {
-    let text = text.replace("\r\n", "\n");
+    let text: std::borrow::Cow<'_, str> = if text.contains("\r\n") { text.replace("\r\n", "\n").into() } else { text.into() };
     Ok(match (from, to) {
         (TextFormat::Txt, TextFormat::Md) => plain_to_markdown(&text),
         (TextFormat::Txt, TextFormat::Html) => page(title, &plain_to_html_body(&text)),
@@ -253,7 +257,13 @@ pub(crate) fn escape_markdown(text: &str) -> String {
             address = false;
         }
         // (`&copy;` would be read as its sign in an address too)
-        let reference = || rest[1..].split_once(';').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '#'));
+        // (a reference name is letters, digits and # up to its semicolon; the scan stops at the first
+        // other sign, so a page of ampersands with no semicolon is read once, not once an ampersand)
+        let reference = || {
+            let name = &rest[1..];
+            let end = name.find(|c: char| !c.is_ascii_alphanumeric() && c != '#').unwrap_or(name.len());
+            end > 0 && name[end..].starts_with(';')
+        };
         let kept = address && (matches!(c, '*' | '_' | '~') || c == '&' && !reference());
         if !kept && matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&') {
             out.push('\\');
@@ -268,36 +278,42 @@ pub(crate) fn escape_markdown(text: &str) -> String {
 /// quote or a list is escaped at its start, and every line break inside a paragraph is kept (a backslash at its end, or two spaces
 /// after a web address, which would take the backslash in).
 fn plain_to_markdown(text: &str) -> String {
-    let lines: Vec<&str> = text.split('\n').collect();
     let mut out = String::with_capacity(text.len() + text.len() / 8);
-    for (i, line) in lines.iter().enumerate() {
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
         let esc = escape_markdown(line);
         // a line's start that would make it a heading, a list item or a rule
         let lead = esc.len() - esc.trim_start().len();
         let (pad, rest) = esc.split_at(lead);
         let digits = rest.chars().take_while(char::is_ascii_digit).count();
-        let rest = if rest.starts_with(['#', '-', '+', '=']) {
-            format!("\\{rest}")
-        } else if digits > 0 && rest[digits..].starts_with(['.', ')']) {
-            format!("{}\\{}", &rest[..digits], &rest[digits..])
-        } else {
-            rest.to_string()
-        };
         // (four columns of indent, or a tab, would make a code block: written as references they keep the indent as it was; a line of
         // spaces alone stays an empty line, which is what parts two paragraphs)
-        let pad = if rest.is_empty() {
-            String::new()
-        } else if lead >= 4 || pad.contains('\t') {
-            pad.replace(' ', "&#32;").replace('\t', "&#9;")
+        if !rest.is_empty() {
+            if lead >= 4 || pad.contains('\t') {
+                for c in pad.chars() {
+                    match c {
+                        ' ' => out.push_str("&#32;"),
+                        '\t' => out.push_str("&#9;"),
+                        c => out.push(c),
+                    }
+                }
+            } else {
+                out.push_str(pad);
+            }
+        }
+        if rest.starts_with(['#', '-', '+', '=']) {
+            out.push('\\');
+            out.push_str(rest);
+        } else if digits > 0 && rest[digits..].starts_with(['.', ')']) {
+            out.push_str(&rest[..digits]);
+            out.push('\\');
+            out.push_str(&rest[digits..]);
         } else {
-            pad.to_string()
-        };
-        out.push_str(&pad);
-        out.push_str(&rest);
-        let next_blank = lines.get(i + 1).is_none_or(|l| l.trim().is_empty());
-        if i + 1 < lines.len() {
+            out.push_str(rest);
+        }
+        if let Some(next) = lines.peek() {
             // a line inside a paragraph: a hard break keeps it a line of its own
-            if !line.trim().is_empty() && !next_blank {
+            if !line.trim().is_empty() && !next.trim().is_empty() {
                 out.push_str(if ends_in_address(line) { "  " } else { "\\" });
             }
             out.push('\n');
@@ -311,7 +327,7 @@ fn plain_to_html_body(text: &str) -> String {
     let mut out = String::new();
     for para in text.split("\n\n").map(|p| p.trim_matches('\n')).filter(|p| !p.trim().is_empty()) {
         out.push_str("<p>");
-        out.push_str(&escape_html(para).replace('\n', "<br>\n"));
+        escape_html_into(&mut out, para, true);
         out.push_str("</p>\n");
     }
     out
@@ -319,16 +335,26 @@ fn plain_to_html_body(text: &str) -> String {
 
 pub(crate) fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            c => out.push(c),
-        }
-    }
+    escape_html_into(&mut out, s, false);
     out
+}
+
+/// [`escape_html`] written into `out`; with `breaks`, a line break becomes `<br>` and its break.
+pub(crate) fn escape_html_into(out: &mut String, s: &str, breaks: bool) {
+    let mut rest = s;
+    while let Some(at) = rest.find(['&', '<', '>', '"', '\n']) {
+        out.push_str(&rest[..at]);
+        match rest.as_bytes()[at] {
+            b'&' => out.push_str("&amp;"),
+            b'<' => out.push_str("&lt;"),
+            b'>' => out.push_str("&gt;"),
+            b'"' => out.push_str("&quot;"),
+            _ if breaks => out.push_str("<br>\n"),
+            _ => out.push('\n'),
+        }
+        rest = &rest[at + 1..];
+    }
+    out.push_str(rest);
 }
 
 /// A whole HTML page around `body`, readable on its own (a narrow column, the system's font). No script, plug-in or frame runs in
@@ -607,8 +633,8 @@ fn html_to_plain(html: &str) -> String {
     let mut own_brackets = false;
     // (`depth` is the number of lists around the text: a line it begins stands under the words of its item, not under the dash)
     let push_text = |out: &mut String, text: &str, pre: bool, depth: usize| {
-        let text = decode_entities(text);
-        let indent = "  ".repeat(depth.min(MAX_INDENT));
+        let text = decode_entities_borrowed(text);
+        let indent = if depth == 0 { String::new() } else { "  ".repeat(depth.min(MAX_INDENT)) };
         if pre {
             for (i, line) in text.split('\n').enumerate() {
                 if i > 0 {
@@ -663,16 +689,19 @@ fn html_to_plain(html: &str) -> String {
         let tag = &rest[1..gt];
         rest = &rest[gt + 1..];
         let closing = tag.starts_with('/');
-        let name: String = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+        let raw_name = tag.trim_start_matches('/');
+        let raw_name = &raw_name[..raw_name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(raw_name.len())];
+        let name: std::borrow::Cow<'_, str> = if raw_name.bytes().any(|b| b.is_ascii_uppercase()) { raw_name.to_ascii_lowercase().into() } else { raw_name.into() };
+        let name: &str = &name;
         // (what a script or a style holds is no HTML: the "<" of "i<n" is no tag, and only its own end tag ends it)
-        if !closing && !tag.ends_with('/') && matches!(name.as_str(), "script" | "style") {
+        if !closing && !tag.ends_with('/') && matches!(name, "script" | "style") {
             let end = format!("</{name}");
             rest = rest.as_bytes().windows(end.len()).position(|w| w.eq_ignore_ascii_case(end.as_bytes())).map_or("", |at| &rest[at..]);
             continue;
         }
         if let Some(s) = &skip {
             // (a page may leave "</head>" out: the first tag that has no place in a head ends it)
-            let past_head = s == "head" && !closing && !name.is_empty() && !HEAD.contains(&name.as_str());
+            let past_head = s == "head" && !closing && !name.is_empty() && !HEAD.contains(&name);
             if past_head || (closing && name == *s) {
                 skip = None;
             }
@@ -680,8 +709,8 @@ fn html_to_plain(html: &str) -> String {
                 continue;
             }
         }
-        if !closing && SKIP.contains(&name.as_str()) && !tag.ends_with('/') {
-            skip = Some(name);
+        if !closing && SKIP.contains(&name) && !tag.ends_with('/') {
+            skip = Some(name.to_string());
             continue;
         }
         // (a browser puts the marks around a short quote: they are not in the page's text)
@@ -690,7 +719,7 @@ fn html_to_plain(html: &str) -> String {
             continue;
         }
         // (the reading above a Japanese or Chinese word stands in brackets after it: issue #8634)
-        if matches!(name.as_str(), "ruby" | "rt" | "rp") {
+        if matches!(name, "ruby" | "rt" | "rp") {
             // (its end tag may be left out: whatever comes next in the word ends it)
             if let Some((start, words)) = reading.take().and_then(|start| Some((start, crate::doc_read::reading(out.get(start..)?)))) {
                 out.truncate(start);
@@ -748,7 +777,7 @@ fn html_to_plain(html: &str) -> String {
         }
         if name == "tr" || name == "table" {
             cell = None;
-        } else if cell == Some(out.len()) && BLOCKS.contains(&name.as_str()) && !matches!(name.as_str(), "ul" | "ol" | "li") {
+        } else if cell == Some(out.len()) && BLOCKS.contains(&name) && !matches!(name, "ul" | "ol" | "li") {
             continue;
         }
         if name == "li" && !closing {
@@ -786,7 +815,7 @@ fn html_to_plain(html: &str) -> String {
         if !closing && mark_end > 0 && out.len() == mark_end {
             continue;
         }
-        if BLOCKS.contains(&name.as_str()) {
+        if BLOCKS.contains(&name) {
             while out.ends_with([' ', '\t']) {
                 out.pop();
             }
@@ -795,8 +824,8 @@ fn html_to_plain(html: &str) -> String {
                 out.push('\n');
             }
             // (a paragraph, heading or table ends with an empty line after it; a list inside another one does not)
-            let inner_list = matches!(name.as_str(), "ul" | "ol") && !lists.is_empty();
-            if closing && !inner_list && matches!(name.as_str(), "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "blockquote" | "pre" | "ul" | "ol") {
+            let inner_list = matches!(name, "ul" | "ol") && !lists.is_empty();
+            if closing && !inner_list && matches!(name, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "table" | "blockquote" | "pre" | "ul" | "ol") {
                 out.push('\n');
             }
         }
@@ -852,8 +881,13 @@ fn numbered(code: u32) -> Option<char> {
 /// The character references of HTML that pages use: the five of XML, the ones HTML 4 has a name for, the other Turkish letters, and
 /// every one by number. An unknown one stays as written.
 pub fn decode_entities(s: &str) -> String {
+    decode_entities_borrowed(s).into_owned()
+}
+
+/// [`decode_entities`] without a copy when there is no ampersand to read.
+fn decode_entities_borrowed(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('&') {
-        return s.to_string();
+        return s.into();
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -915,7 +949,7 @@ pub fn decode_entities(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    out.into()
 }
 
 #[cfg(test)]
