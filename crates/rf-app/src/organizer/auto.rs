@@ -8,7 +8,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -16,7 +17,7 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::*;
 use rf_core::organize::safety::norm;
 use rf_core::organize::store::RulesFile;
-use rf_core::organize::{Dest, ProtectedPaths, Rule};
+use rf_core::organize::{Dest, Plan, ProtectedPaths};
 use rf_win::tree_watch::TreeWatch;
 use rf_win::watch::DirWatch;
 
@@ -28,6 +29,8 @@ const SETTLE: Duration = Duration::from_secs(3);
 /// A file that was in use or too new is looked at again after this, up to [`ATTEMPTS`] times.
 const RETRY_AFTER: Duration = Duration::from_secs(12);
 const ATTEMPTS: u8 = 20;
+/// How long a folder that could not be watched waits for the next try.
+const WATCH_AGAIN: Duration = Duration::from_secs(60);
 /// What a capped run left is looked at again after this.
 const CONTINUE_AFTER: Duration = Duration::from_secs(2);
 /// Files a run made are left alone by the watcher for this long (a chain of rules cannot go
@@ -58,8 +61,9 @@ pub fn wanted_and_missing(file: &RulesFile, protected: &ProtectedPaths, folder_e
     let mut out: Vec<Want> = Vec::new();
     let mut missing: Vec<(u32, String)> = Vec::new();
     // (a rule that looks back in time cannot run by itself: see `Rule::needs_manual_run`)
+    let real_protected = super::real_places(protected);
     for r in file.rules.iter().filter(|r| r.enabled && r.auto && !r.needs_manual_run()) {
-        if r.validate().is_err() || super::refusal(protected, &r.folder, r.subfolders).is_some() {
+        if r.validate().is_err() || super::refusal_with_real(protected, &real_protected, &r.folder, r.subfolders).is_some() {
             continue;
         }
         if !folder_exists(&r.folder) {
@@ -103,14 +107,18 @@ impl Pending {
 }
 
 struct Watch {
+    key: String,
     _dir: Option<DirWatch>,
     _tree: Option<TreeWatch>,
 }
 
 #[derive(Default)]
 struct Auto {
+    rules_revision: Arc<AtomicU64>,
     wants: Vec<Want>,
     watches: Vec<Watch>,
+    /// A look at the folders that could not be watched is on its way.
+    retrying: bool,
     pending: HashMap<String, Pending>,
     running: HashSet<String>,
     produced: VecDeque<(Instant, String)>,
@@ -120,9 +128,88 @@ struct Auto {
 }
 impl Global for Auto {}
 
+#[derive(Debug, PartialEq, Eq)]
+struct Delayed {
+    key: String,
+    paths: Vec<PathBuf>,
+    rescan: bool,
+    after: Duration,
+    attempt: u8,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AfterRun {
+    delayed: Vec<Delayed>,
+    kick_now: bool,
+}
+
+impl Auto {
+    fn missing(&self) -> Vec<Want> {
+        unwatched(&self.wants, &self.watches.iter().map(|w| w.key.as_str()).collect::<Vec<_>>())
+    }
+
+    fn rules_changed(&self) {
+        self.rules_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn finish_run(&mut self, key: &str, rep: &rf_win::organize::Report, outcome: rf_win::organize::RunOutcome, attempt: u8) -> AfterRun {
+        self.running.remove(key);
+        if outcome.cancelled {
+            // A cancelled batch stops here: drop transient queued work for this folder and
+            // schedule no retries or cap continuations, while leaving the folder free for new events.
+            self.pending.remove(key);
+            return AfterRun::default();
+        }
+        let mut out = AfterRun::default();
+        let later = rep.retry_later();
+        if !later.is_empty() && attempt < ATTEMPTS {
+            out.delayed.push(Delayed {
+                key: key.to_string(),
+                paths: later,
+                rescan: false,
+                after: RETRY_AFTER,
+                attempt: attempt + 1,
+            });
+        }
+        // more steps than one run does: the folder is looked at again for the rest (only while
+        // runs get somewhere, so files that cannot move do not make it go round for ever)
+        if outcome.deferred_by_cap > 0 && outcome.completed_count > 0 {
+            out.delayed.push(Delayed {
+                key: key.to_string(),
+                paths: Vec::new(),
+                rescan: true,
+                after: CONTINUE_AFTER,
+                attempt: 0,
+            });
+        }
+        out.kick_now = self.pending.get(key).is_some_and(|p| !p.is_empty());
+        out
+    }
+
+    fn accept_plan(&mut self, file: &RulesFile, want: &Want, revision: u64, mut plan: Plan) -> Option<Plan> {
+        // The rules can change after the worker's last check, before the app gets its plan.
+        if revision != self.rules_revision.load(Ordering::Relaxed) || !file.auto_enabled || !self.wants.contains(want) {
+            self.running.remove(&want.key);
+            return None;
+        }
+        // Manual rules help decide which rule wins, but only automatic rules may run here.
+        let automatic: HashMap<_, _> = file.rules.iter()
+            .filter(|r| r.enabled && r.auto && !r.needs_manual_run() && norm(&r.folder) == want.key)
+            .map(|r| (r.id, r.validate().is_ok())).collect();
+        plan.steps.retain(|s| automatic.get(&s.rule_id) == Some(&true));
+        plan.loops.retain(|(id, _)| automatic.contains_key(id));
+        plan.unusable.retain(|(id, _, _)| automatic.contains_key(id));
+        Some(plan)
+    }
+}
+
 /// Brings the watchers in line with the rules. Cheap to call after every change of the rules:
 /// nothing is restarted unless the set of watched folders changed.
 pub fn sync(cx: &mut App) {
+    // Changing a destination can leave every watcher exactly as it was.
+    if let Some(a) = cx.try_global::<Auto>() {
+        a.rules_changed();
+    }
     // helpers (dock, file dialogs) never watch; neither does a second copy running beside the real one
     // on the real rules (a test copy has a settings folder of its own: its rules are its own)
     if crate::background::side_process() || (std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some() && std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none()) {
@@ -160,31 +247,72 @@ pub fn sync(cx: &mut App) {
         .detach();
     }
     let tx = cx.global::<Auto>().tx.clone();
-    let mut watches = Vec::new();
-    for w in &wants {
-        let Some(tx) = tx.clone() else { break };
-        let tx = Mutex::new(tx);
-        let (key, folder) = (w.key.clone(), w.folder.clone());
-        let send = move |paths: Vec<PathBuf>, rescan: bool| {
-            let _ = tx.lock().unwrap().unbounded_send(Msg { key: key.clone(), paths, rescan, attempt: 0 });
-        };
-        if w.tree {
-            match rf_win::tree_watch::watch_tree(&w.folder, SETTLE, move |c| send(c.paths, c.rescan)) {
-                Ok(t) => watches.push(Watch { _dir: None, _tree: Some(t) }),
-                Err(e) => log::warn!("organizer: cannot watch {}: {e:#}", w.folder.display()),
-            }
-        } else {
-            match rf_win::watch::watch_dir_changes(&w.folder, SETTLE, move |c| send(c.names.iter().map(|n| folder.join(n)).collect(), c.rescan)) {
-                Ok(d) => watches.push(Watch { _dir: Some(d), _tree: None }),
-                Err(e) => log::warn!("organizer: cannot watch {}: {e:#}", w.folder.display()),
-            }
-        }
-    }
+    let watches = tx.map(|tx| wants.iter().filter_map(|w| watch(w, tx.clone())).collect()).unwrap_or_default();
     cx.update_global::<Auto, _>(|a, _| {
         a.wants = wants;
         a.watches = watches;
         a.pending.retain(|k, _| a.wants.iter().any(|w| &w.key == k));
     });
+    watch_the_rest(cx);
+}
+
+fn watch(w: &Want, tx: UnboundedSender<Msg>) -> Option<Watch> {
+    let tx = Mutex::new(tx);
+    let (key, folder) = (w.key.clone(), w.folder.clone());
+    let send = move |paths: Vec<PathBuf>, rescan: bool| {
+        let _ = tx.lock().unwrap().unbounded_send(Msg { key: key.clone(), paths, rescan, attempt: 0 });
+    };
+    let made = if w.tree {
+        rf_win::tree_watch::watch_tree(&w.folder, SETTLE, move |c| send(c.paths, c.rescan)).map(|t| (None, Some(t)))
+    } else {
+        rf_win::watch::watch_dir_changes(&w.folder, SETTLE, move |c| send(c.names.iter().map(|n| folder.join(n)).collect(), c.rescan)).map(|d| (Some(d), None))
+    };
+    match made {
+        Ok((dir, tree)) => Some(Watch { key: w.key.clone(), _dir: dir, _tree: tree }),
+        Err(e) => {
+            log::warn!("organizer: cannot watch {}: {e:#}", w.folder.display());
+            None
+        }
+    }
+}
+
+/// The wanted folders nothing watches.
+fn unwatched(wants: &[Want], watched: &[&str]) -> Vec<Want> {
+    wants.iter().filter(|w| !watched.contains(&w.key.as_str())).cloned().collect()
+}
+
+/// Tries the folders that could not be watched again, once a minute, until each is watched or no longer wanted: the rules stay the
+/// same, so nothing else would, and such a rule did nothing for the rest of the session (issue 9431). Off the UI thread: the folder
+/// may be on a drive that answers slowly.
+fn watch_the_rest(cx: &mut App) {
+    let a = cx.global_mut::<Auto>();
+    if a.retrying || a.missing().is_empty() {
+        return;
+    }
+    a.retrying = true;
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(WATCH_AGAIN).await;
+            let (missing, tx) = cx.update(|cx| {
+                let a = cx.global_mut::<Auto>();
+                let missing = a.missing();
+                a.retrying = !missing.is_empty();
+                (missing, a.tx.clone())
+            });
+            let Some(tx) = tx.filter(|_| !missing.is_empty()) else { return };
+            let made = cx.background_executor().spawn(async move { missing.into_iter().filter_map(|w| Some((watch(&w, tx.clone())?, w))).collect::<Vec<_>>() }).await;
+            cx.update(|cx| {
+                let a = cx.global_mut::<Auto>();
+                for (watch, want) in made {
+                    // (the rules may have changed meanwhile)
+                    if a.missing().contains(&want) {
+                        a.watches.push(watch);
+                    }
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 fn on_msg(msg: Msg, cx: &mut App) {
@@ -210,42 +338,43 @@ fn kick(key: &str, cx: &mut App) {
     a.running.insert(key.to_string());
     a.produced.retain(|(at, _)| at.elapsed() < PRODUCED_FOR);
     let skip: HashSet<String> = a.produced.iter().map(|(_, n)| n.clone()).collect();
-    let rules: Vec<Rule> = super::rules_of_folder(&super::state(cx).file, &want.folder);
+    let rules_revision = a.rules_revision.clone();
+    let revision = rules_revision.load(Ordering::Relaxed);
+    let rules = super::rules_of_folder(&super::state(cx).file, &want.folder);
     let source = if p.rescan { Source::Scan { root: want.folder.clone(), subfolders: want.tree } } else { Source::Paths(p.paths.iter().cloned().collect()) };
     let attempt = p.attempt;
+    let looked_at = Msg { key: key.to_string(), paths: p.paths.into_iter().collect(), rescan: p.rescan, attempt };
     let protected = super::protected();
-    let task = cx.background_spawn({
-        let rules = rules.clone();
-        async move { super::make_plan(&rules, &source, &skip, &protected, &|| false) }
+    let task = cx.background_spawn(async move {
+        super::make_plan(&rules, &source, &skip, &protected, &|| rules_revision.load(Ordering::Relaxed) != revision)
     });
-    let key = key.to_string();
     cx.spawn(async move |cx| {
         let plan = task.await;
-        cx.update(|cx| after_plan(key, want, rules, plan, attempt, cx));
+        cx.update(|cx| after_plan(want, looked_at, revision, plan, attempt, cx));
     })
     .detach();
 }
 
-fn after_plan(key: String, want: Want, rules: Vec<Rule>, plan: rf_core::organize::Plan, attempt: u8, cx: &mut App) {
-    // a rule the user did not set to run by itself only takes part in deciding who wins
-    let auto_ids: HashSet<u32> = rules.iter().filter(|r| r.auto && !r.needs_manual_run()).map(|r| r.id).collect();
-    let mut steps = plan.steps;
-    steps.retain(|s| auto_ids.contains(&s.rule_id));
+fn after_plan(want: Want, looked_at: Msg, revision: u64, plan: Plan, attempt: u8, cx: &mut App) {
+    let plan = cx.update_global::<Auto, _>(|a, cx| a.accept_plan(&cx.global::<super::Organizer>().file, &want, revision, plan));
+    let Some(plan) = plan else {
+        // The files it was made for are looked at again under the rules as they are now, with any that arrived meanwhile; nothing
+        // else would look at them before the folder's next change. (A folder no longer watched is left out there.)
+        on_msg(looked_at, cx);
+        return;
+    };
+    let steps = plan.steps;
     // a rule that cannot work is said once per session, in the Status Center
     let mut complaints: Vec<(u32, String)> = Vec::new();
     for (id, name) in &plan.loops {
-        if auto_ids.contains(id) {
-            complaints.push((*id, format!("«{name}»: {}", t!("kural kendi sonucunu yeniden yakalıyor; çalıştırılmadı. Koşulu daraltın ya da dosyaları başka bir klasöre gönderin."))));
-        }
+        complaints.push((*id, format!("«{name}»: {}", t!("kural kendi sonucunu yeniden yakalıyor; çalıştırılmadı. Koşulu daraltın ya da dosyaları başka bir klasöre gönderin."))));
     }
     for (id, name, why) in &plan.unusable {
-        if auto_ids.contains(id) {
-            let why = match why {
-                rf_core::organize::Unusable::Problem(p) => crate::i18n::td(p.text()),
-                rf_core::organize::Unusable::Refused(r) => crate::i18n::td(r.text()),
-            };
-            complaints.push((*id, format!("«{name}»: {why}")));
-        }
+        let why = match why {
+            rf_core::organize::Unusable::Problem(p) => crate::i18n::td(p.text()),
+            rf_core::organize::Unusable::Refused(r) => crate::i18n::td(r.text()),
+        };
+        complaints.push((*id, format!("«{name}»: {why}")));
     }
     {
         let a = cx.global_mut::<Auto>();
@@ -262,31 +391,35 @@ fn after_plan(key: String, want: Want, rules: Vec<Rule>, plan: rf_core::organize
         crate::status_center::start(cx, t!("Dosya düzenleyici").to_string(), move |_| anyhow::bail!("{msg}"));
     }
     if steps.is_empty() {
-        done(&key, cx);
+        done(&want.key, cx);
         return;
     }
     let label = rf_core::history::display_name(&want.folder);
-    let key2 = key.clone();
+    let key2 = want.key;
     super::start_run(
         RunSpec {
             steps,
             automatic: true,
             label,
-            on_finished: Some(Box::new(move |rep, cx| {
-                let later = rep.retry_later();
-                if !later.is_empty() && attempt < ATTEMPTS {
-                    retry_later(key2.clone(), later, false, RETRY_AFTER, attempt + 1, cx);
-                }
-                // more steps than one run does: the folder is looked at again for the rest (only while
-                // runs get somewhere, so files that cannot move do not make it go round for ever)
-                if rep.deferred_by_cap > 0 && rep.record.count() > 0 {
-                    retry_later(key2.clone(), Vec::new(), true, CONTINUE_AFTER, 0, cx);
-                }
-                done(&key2, cx);
+            on_finished: Some(Box::new(move |rep, outcome, cx| {
+                finish_auto_run(&key2, rep, outcome, attempt, cx);
             })),
         },
         cx,
     );
+}
+
+fn finish_auto_run(key: &str, rep: &rf_win::organize::Report, outcome: rf_win::organize::RunOutcome, attempt: u8, cx: &mut App) {
+    if !cx.has_global::<Auto>() {
+        return;
+    }
+    let after = cx.global_mut::<Auto>().finish_run(key, rep, outcome, attempt);
+    for d in after.delayed {
+        retry_later(d.key, d.paths, d.rescan, d.after, d.attempt, cx);
+    }
+    if after.kick_now {
+        kick(key, cx);
+    }
 }
 
 /// The run is over: whatever arrived meanwhile is looked at next.
@@ -314,9 +447,9 @@ fn retry_later(key: String, paths: Vec<PathBuf>, rescan: bool, after: Duration, 
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: gpui's own `test` attribute would come with it)
-    use super::{Msg, Pending, wanted, wanted_and_missing};
+    use super::{Auto, Msg, Ordering, Pending, Want, unwatched, wanted, wanted_and_missing};
     use rf_core::organize::store::RulesFile;
-    use rf_core::organize::{Action, Condition, ProtectedPaths, Rule};
+    use rf_core::organize::{Action, Condition, FileFact, FileKind, Plan, PlanContext, ProtectedPaths, Rule};
     use std::path::PathBuf;
 
     fn rule(id: u32, folder: &str, auto: bool, sub: bool) -> Rule {
@@ -342,6 +475,60 @@ mod tests {
 
     fn prot() -> ProtectedPaths {
         ProtectedPaths { user_profile: Some(PathBuf::from(r"C:\Users\Ali")), windows: Some(PathBuf::from(r"C:\Windows")), ..ProtectedPaths::default() }
+    }
+
+    fn pending_move() -> (Auto, RulesFile, Want, u64, Plan) {
+        let file = file(true, vec![rule(1, r"C:\Users\Ali\Downloads", true, false)]);
+        let protected = prot();
+        let want = wanted(&file, &protected, &|_| true).remove(0);
+        let mut a = Auto::default();
+        a.wants.push(want.clone());
+        a.running.insert(want.key.clone());
+        let revision = a.rules_revision.load(Ordering::Relaxed);
+        let fact = FileFact::new(want.folder.join("a.jpg"), 1, 0, 0, FileKind::Image);
+        let ctx = PlanContext::new(0, super::super::classify, &|_| false, &protected);
+        let plan = rf_core::organize::plan(&file.rules, &[fact], &ctx);
+        assert_eq!(plan.steps.len(), 1);
+        (a, file, want, revision, plan)
+    }
+
+    #[test]
+    fn turning_off_automatic_rules_discards_a_move_planned_before_the_switch() {
+        let (mut a, mut file, want, revision, plan) = pending_move();
+        file.auto_enabled = false;
+        a.rules_changed();
+        a.wants.clear();
+        assert!(a.accept_plan(&file, &want, revision, plan).is_none());
+        assert!(!a.running.contains(&want.key));
+    }
+
+    #[test]
+    fn changing_the_destination_discards_the_old_move_even_with_the_same_watcher() {
+        let (mut a, mut file, want, revision, plan) = pending_move();
+        file.rules[0].action = Action::MoveTo { folder: PathBuf::from(r"D:\Other") };
+        a.rules_changed();
+        assert_eq!(a.wants, wanted(&file, &prot(), &|_| true));
+        assert!(a.accept_plan(&file, &want, revision, plan).is_none());
+        assert!(!a.running.contains(&want.key));
+    }
+
+    #[test]
+    fn a_folder_can_run_again_after_its_old_plan_is_discarded() {
+        let (mut a, file, want, revision, plan) = pending_move();
+        a.wants.clear();
+        assert!(a.accept_plan(&file, &want, revision, plan.clone()).is_none());
+        a.wants.push(want.clone());
+        assert!(a.running.insert(want.key.clone()));
+        assert_eq!(a.accept_plan(&file, &want, revision, plan.clone()), Some(plan));
+        assert!(a.running.contains(&want.key));
+    }
+
+    #[test]
+    fn a_wanted_folder_without_a_watcher_is_tried_again() {
+        let want = |key: &str| Want { key: key.into(), folder: PathBuf::from(key), tree: false };
+        let wants = [want("a"), want("b")];
+        assert_eq!(unwatched(&wants, &["a"]), [want("b")]);
+        assert!(unwatched(&wants, &["b", "a"]).is_empty());
     }
 
     #[test]
@@ -430,5 +617,125 @@ mod tests {
         assert!(!p.rescan);
         p.merge(Msg { key: "k".into(), paths: vec![], rescan: true, attempt: 0 });
         assert!(p.rescan && !p.is_empty());
+    }
+
+    #[test]
+    fn cancelled_capped_automatic_run_schedules_no_follow_up_and_releases_folder() {
+        use rf_core::organize::{Dest, Step};
+        use rf_win::organize::{AUTO_CAP, Recycler, RunOptions, RunOutcome, run};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        struct NoBin;
+        impl Recycler for NoBin {
+            fn can_recycle(&self, _: &std::path::Path) -> bool { false }
+            fn recycle(&self, _: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> { Ok(Vec::new()) }
+        }
+
+        let base = std::env::temp_dir().join(format!("rf-auto-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dest = base.join("hedef");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let moved = base.join("f000.jpg");
+        std::fs::write(&moved, "x").unwrap();
+        let old_ms = std::fs::metadata(&moved).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+
+        let fresh = base.join("f001.jpg");
+        std::fs::write(&fresh, "x").unwrap();
+        let future_time = SystemTime::now() + Duration::from_secs(65);
+        std::fs::OpenOptions::new().write(true).open(&fresh).unwrap().set_modified(future_time).unwrap();
+        let fresh_ms = std::fs::metadata(&fresh).unwrap().modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+
+        let mut steps = Vec::with_capacity(AUTO_CAP + 1);
+        steps.push(Step {
+            source: moved.clone(),
+            dest: Dest::Move(dest.join("f000.jpg")),
+            rule_id: 1,
+            rule_name: "r1".into(),
+            root: base.clone(),
+            subfolders: false,
+            size: 1,
+            modified_ms: old_ms,
+        });
+        steps.push(Step {
+            source: fresh.clone(),
+            dest: Dest::Move(dest.join("f001.jpg")),
+            rule_id: 1,
+            rule_name: "r1".into(),
+            root: base.clone(),
+            subfolders: false,
+            size: 1,
+            modified_ms: fresh_ms,
+        });
+        for i in 2..=AUTO_CAP {
+            let name = format!("f{i:03}.jpg");
+            steps.push(Step {
+                source: base.join(&name),
+                dest: Dest::Move(dest.join(&name)),
+                rule_id: 1,
+                rule_name: "r1".into(),
+                root: base.clone(),
+                subfolders: false,
+                size: 1,
+                modified_ms: old_ms,
+            });
+        }
+        assert_eq!(steps.len(), AUTO_CAP + 1);
+
+        let now_ms = fresh_ms;
+        let cancel = AtomicBool::new(false);
+        let rep = run(&steps, &RunOptions::automatic(now_ms), &NoBin, &|done, _, _| {
+            if done == 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }, &cancel);
+
+        assert!(rep.cancelled, "run should stop as cancelled after the cancel flag is set");
+        assert_eq!(rep.record.count(), 1, "first step should have succeeded before cancellation");
+        assert_eq!(rep.deferred_by_cap, 1, "one step should remain deferred beyond AUTO_CAP");
+        assert_eq!(rep.retry_later(), [fresh.clone()], "fresh file should be recorded as retryable");
+
+        let outcome = super::super::run_outcome(&rep, !rep.cancelled);
+        assert_eq!(outcome, RunOutcome { cancelled: true, completed_count: 1, deferred_by_cap: 1 });
+
+        let key = rf_core::organize::safety::norm(&base);
+        let mut a = Auto::default();
+        a.running.insert(key.clone());
+        a.pending.entry(key.clone()).or_default().merge(Msg {
+            key: key.clone(),
+            paths: vec![base.join("in_flight.jpg")],
+            rescan: false,
+            attempt: 0,
+        });
+
+        let after = a.finish_run(&key, &rep, outcome, 0);
+        assert!(after.delayed.is_empty(), "cancelled run must queue zero deferred rescans and zero delayed retries");
+        assert!(!after.kick_now, "cancelled run must not immediately kick another batch");
+        assert!(!a.running.contains(&key), "running marker must be released so future events can run");
+        assert!(!a.pending.contains_key(&key), "transient pending batch state must be cleared");
+
+        // A genuinely new event later can queue and run normally.
+        a.pending.entry(key.clone()).or_default().merge(Msg {
+            key: key.clone(),
+            paths: vec![base.join("later.jpg")],
+            rescan: false,
+            attempt: 0,
+        });
+        assert!(a.pending.get(&key).is_some_and(|p| !p.is_empty()));
+
+        // Contrast: an uncancelled capped run still schedules both retry and continuation rescan.
+        let mut uncancelled = rep.clone();
+        uncancelled.cancelled = false;
+        let ok_outcome = super::super::run_outcome(&uncancelled, true);
+        a.running.insert(key.clone());
+        let after_ok = a.finish_run(&key, &uncancelled, ok_outcome, 0);
+        assert_eq!(after_ok.delayed.len(), 2, "uncancelled run should schedule delayed retry and cap continuation");
+        assert!(after_ok.delayed.iter().any(|d| d.rescan && d.after == super::CONTINUE_AFTER));
+        assert!(after_ok.delayed.iter().any(|d| !d.rescan && d.after == super::RETRY_AFTER && d.paths == [fresh.clone()]));
+        assert!(after_ok.kick_now, "uncancelled run should kick pending work");
+        assert!(!a.running.contains(&key));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

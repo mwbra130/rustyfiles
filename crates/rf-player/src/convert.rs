@@ -78,6 +78,23 @@ fn yuv<P: Plane>(frame: &Frame, y: &P, u: &P, v: &P, shifts: (u32, u32), c: &Coe
     if fw == 0 || fh == 0 || y.len() < fw * fh || u.len() < cw * ch || v.len() < cw * ch {
         return out;
     }
+    if w as usize == fw && h as usize == fh {
+        // native size: the bilinear maths lands on the source pixel, so read it directly
+        out.par_chunks_mut((w * 4) as usize).enumerate().for_each(|(oy, row)| {
+            let crow = (oy >> sy).min(ch - 1) * cw;
+            for (ox, px) in row.chunks_exact_mut(4).enumerate() {
+                let cx = (ox >> sx).min(cw - 1);
+                let luma = (y.at(oy * fw + ox) - c.y_off) * c.y_scale;
+                let cb = (u.at(crow + cx) - c.c_off) * c.c_scale;
+                let cr = (v.at(crow + cx) - c.c_off) * c.c_scale;
+                px[0] = u8c(luma + c.bu * cb);
+                px[1] = u8c(luma + c.gu * cb + c.gv * cr);
+                px[2] = u8c(luma + c.rv * cr);
+                px[3] = 255;
+            }
+        });
+        return out;
+    }
     let (kx, ky) = (fw as f32 / w as f32, fh as f32 / h as f32);
     // sütun başına: (x0, x1, ağırlık, renk sütunu)
     let cols: Vec<(usize, usize, f32, usize)> = (0..w as usize)
@@ -147,17 +164,21 @@ fn convert(frame: &Frame, w: u32, h: u32) -> Vec<u8> {
             let k = 1.0 / ((1u32 << (*bits).clamp(8, 16)) - 1) as f32;
             yuv(frame, &P16(&planes[0], k), &P16(&planes[1], k), &P16(&planes[2], k), chroma.shifts(), &c, w, h)
         }
-        Planes::Rgba8(d) => rgba(frame, w, h, |i| [d[i] as f32 / 255.0, d[i + 1] as f32 / 255.0, d[i + 2] as f32 / 255.0]),
-        Planes::RgbaF32(d) => rgba(frame, w, h, |i| {
+        Planes::Rgba8(d) => rgba(frame, w, h, d.len(), |i| [d[i] as f32 / 255.0, d[i + 1] as f32 / 255.0, d[i + 2] as f32 / 255.0]),
+        Planes::RgbaF32(d) => rgba(frame, w, h, d.len(), |i| {
             let a = d[i + 3].max(1e-5);
             [(d[i] / a).max(0.0).powf(1.0 / 2.2), (d[i + 1] / a).max(0.0).powf(1.0 / 2.2), (d[i + 2] / a).max(0.0).powf(1.0 / 2.2)]
         }),
     }
 }
 
-fn rgba(frame: &Frame, w: u32, h: u32, at: impl Fn(usize) -> [f32; 3] + Sync) -> Vec<u8> {
+fn rgba(frame: &Frame, w: u32, h: u32, len: usize, at: impl Fn(usize) -> [f32; 3] + Sync) -> Vec<u8> {
     let (fw, fh) = (frame.width as usize, frame.height as usize);
     let mut out = vec![0u8; (w * h * 4) as usize];
+    // (a frame that says one size and holds fewer pixels than that: blank, the way the YUV path answers, not a panic)
+    if fw == 0 || fh == 0 || len < fw * fh * 4 {
+        return out;
+    }
     out.par_chunks_mut((w * 4) as usize).enumerate().for_each(|(oy, row)| {
         let sy = (((oy as f32 + 0.5) * fh as f32 / h as f32) as usize).min(fh - 1);
         for ox in 0..w as usize {
@@ -197,6 +218,18 @@ mod tests {
         let (lo, hi) = row.chunks_exact(4).skip(2).take(146).fold((255u8, 0u8), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
         assert!(hi - lo < 24, "uneven grey: {lo}..{hi}");
         assert!((100..156).contains(&lo), "not mid grey: {lo}");
+    }
+
+    #[test]
+    fn an_rgba_frame_shorter_than_it_says_is_blank_not_a_panic() {
+        let mut f = Frame::yuv420_solid(4, 4, 16, 128, 128);
+        f.planes = Planes::Rgba8(Arc::new(vec![255; 8]));
+        assert_eq!(to_bgra(&f, 4, 4), vec![0; 64]);
+        f.planes = Planes::RgbaF32(Arc::new(vec![1.0; 8]));
+        assert_eq!(to_bgra(&f, 4, 4), vec![0; 64]);
+        f.height = 0;
+        f.planes = Planes::Rgba8(Arc::new(Vec::new()));
+        assert_eq!(to_bgra(&f, 4, 4), vec![0; 64]);
     }
 
     #[test]

@@ -30,7 +30,7 @@ const ENTRY_MAX: u64 = 48 << 20;
 const PIXELS_MAX: u64 = 64 << 20;
 /// How far into an AI / EPS file the XMP thumbnail is looked for (found within 11 KB in every
 /// Illustrator file checked; plain EPS keep it near the start too).
-const XMP_SCAN: usize = 1 << 20;
+pub const XMP_SCAN: usize = 1 << 20;
 /// Most bytes read of a G-code file, which can be hundreds of MB: its pictures come before the first moves (a 313 x 173 one takes
 /// 14 KB; OrcaSlicer and Bambu Studio may put their whole configuration in front).
 const GCODE_SCAN: u64 = 4 << 20;
@@ -60,12 +60,13 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 
 /// Whether a file with extension `ext` whose first bytes are `head` carries a picture we can
 /// show, so a viewer can decide without reading more. Illustrator files that are PDFs are left
-/// to the PDF viewer (it draws the artboard itself, sharper than any thumbnail); a macOS
+/// to the PDF viewer (it draws the artboard itself, sharper than any thumbnail), unless there is
+/// no artwork in that PDF (`only_small_picture`); a macOS
 /// `._name` sidecar (00 05 16 07) is never taken for the design it is named after. A `.gcode` file is text people read, so
 /// its viewer stays the text one and only its thumbnail is the picture.
 pub fn sniff(ext: &str, head: &[u8]) -> bool {
     match ext {
-        "ai" => head.starts_with(b"%!PS") && contains(head, b"xmpGImg:image"),
+        "ai" => (head.starts_with(b"%!PS") && contains(head, b"xmpGImg:image")) || only_small_picture(head),
         "eps" | "epsf" => head.starts_with(&DOS_EPS) || (head.starts_with(b"%!PS") && contains(head, b"xmpGImg:image")),
         "pdn" => head.starts_with(b"PDN"),
         "gcode" | "gco" => false,
@@ -76,6 +77,38 @@ pub fn sniff(ext: &str, head: &[u8]) -> bool {
         e if is_design_ext(e) => head.starts_with(b"PK\x03\x04"),
         _ => false,
     }
+}
+
+/// Whether `head` (the first [`XMP_SCAN`] bytes) is of an Illustrator file saved without "Create PDF Compatible File" that has a
+/// thumbnail. It is still a PDF, but its one page is a note from Illustrator saying so, and the artwork is only in Illustrator's own
+/// private data: the thumbnail, 256 px at most, is the only picture of it that can be read.
+///
+/// Told by the page's shape and not by the note's words, which follow Illustrator's language: the page has nothing but one form
+/// (the note, drawn eight times), and that form nothing but text. Artwork brings its layers and colours along.
+pub fn only_small_picture(head: &[u8]) -> bool {
+    let note = || {
+        let mark = find(head, b"/PieceInfo<</Illustrator ", 0)?;
+        let page = &head[head[..mark].windows(4).rposition(|w| w == b" obj")?..find(head, b"endobj", mark)?];
+        let one = b"/Resources<</XObject<</Fm0 ";
+        let rest = &page[find(page, one, 0)? + one.len()..];
+        let number = &rest[..rest.iter().position(|b| !b.is_ascii_digit())?];
+        if number.is_empty() || !rest[number.len()..].starts_with(b" 0 R>>>>") {
+            return None;
+        }
+        // (in a big file the form may come after the private data: then the page alone decides)
+        let form = [&b"\r"[..], b"\n"].iter().find_map(|end| find(head, &[end, number, b" 0 obj"].concat(), 0));
+        Some(form.is_none_or(|at| {
+            let form = &head[at..find(head, b"stream", at).unwrap_or(head.len())];
+            contains(form, b"/ProcSet[/PDF/Text]")
+        }))
+    };
+    head.starts_with(b"%PDF-") && contains(head, b"<xmpGImg:image>") && note() == Some(true)
+}
+
+/// [`only_small_picture`] of the file at `path`.
+pub fn has_only_small_picture(path: &Path) -> bool {
+    let mut head = Vec::new();
+    ext_of(path) == "ai" && File::open(path).and_then(|f| f.take(XMP_SCAN as u64).read_to_end(&mut head)).is_ok() && only_small_picture(&head)
 }
 
 /// The ZIP entries that hold a picture, best first: an exact name (any letter case), or a name
@@ -579,6 +612,36 @@ mod tests {
         let q = temp("a.procreate");
         zip_file(&q, &[("Art/QuickLook/Thumbnail.png", png(12, 16, [9, 9, 9]))]);
         assert_eq!(preview(&q).map(|i| i.dimensions()), Some((12, 16)));
+    }
+
+    /// The objects Illustrator CS5 to 2025 write for the page of a file saved without PDF content, and for one with artwork.
+    #[test]
+    fn an_illustrator_file_without_its_artwork_is_told_from_one_with_it() {
+        let file = |xmp: &str, resources: &str, form: &str| {
+            format!("%PDF-1.5\r%\r\n1 0 obj\r<</Pages 3 0 R>>\rendobj\r{xmp}6 0 obj\r<</Contents 7 0 R/PieceInfo<</Illustrator 8 0 R>>/Resources{resources}/Type/Page>>\rendobj\r9 0 obj\r<</BBox[0 0 9 9]/Resources<</Font<</T1_0 5 0 R>>/ProcSet{form}>>/Subtype/Form>>stream\r\nBT ET\rendstream\rendobj\r")
+        };
+        let xmp = "<xmpGImg:image>AAAA</xmpGImg:image>";
+        let (one, text) = ("<</XObject<</Fm0 9 0 R>>>>", "[/PDF/Text]");
+        let note = file(xmp, one, text);
+        assert!(only_small_picture(note.as_bytes()) && sniff("ai", note.as_bytes()));
+        // the resources come first in newer files
+        let newer = note.replace("/PieceInfo<</Illustrator 8 0 R>>", "").replace("/Type/Page>>", "/Type/Page/PieceInfo<</Illustrator 8 0 R>>>>");
+        assert!(only_small_picture(newer.as_bytes()));
+        // the form is too far into the file to be seen
+        assert!(only_small_picture(&note.as_bytes()[..note.find("9 0 obj").unwrap()]));
+        for other in [
+            file("", one, text), // no thumbnail: the note is all there is to show
+            file(xmp, one, "[/PDF/ImageC]"),
+            file(xmp, "<</Properties<</MC0 4 0 R>>/XObject<</Fm0 9 0 R>>>>", text),
+            file(xmp, "<</XObject<</Fm0 9 0 R/Fm1 10 0 R>>>>", text),
+            file(xmp, "<</XObject<</Fm0 R>>>>", text),
+            note.replace("%PDF", "%PS"),
+        ] {
+            assert!(!only_small_picture(other.as_bytes()), "{other}");
+        }
+        for end in 0..note.len() {
+            only_small_picture(&note.as_bytes()[..end]);
+        }
     }
 
     fn base64_of(bytes: &[u8]) -> String {

@@ -10,6 +10,8 @@ pub struct Shelf {
     /// Each item's [`key`], in the same order, made once when the item is added: comparing
     /// against the shelf never remakes the key of everything already on it.
     keys: Vec<String>,
+    /// The same keys as a set, so asking whether a path is on the shelf is a lookup, not a scan.
+    key_set: HashSet<String>,
     /// The marked rows (as [`key`]s), and the one a Shift+click counts from.
     selected: HashSet<String>,
     anchor: Option<String>,
@@ -41,8 +43,7 @@ impl Shelf {
         self.items.len()
     }
     pub fn contains(&self, p: &Path) -> bool {
-        let k = key(p);
-        self.keys.iter().any(|i| *i == k)
+        self.key_set.contains(&key(p))
     }
     /// Adds paths not already on the shelf; returns how many were added.
     pub fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
@@ -52,19 +53,17 @@ impl Shelf {
             let before = self.items.len();
             for p in paths {
                 let k = key(&p);
-                if !self.keys.contains(&k) {
+                if self.key_set.insert(k.clone()) {
                     self.items.push(p);
                     self.keys.push(k);
                 }
             }
             return self.items.len() - before;
         }
-        let on_shelf: HashSet<&str> = self.keys.iter().map(String::as_str).collect();
-        let mut added: HashSet<String> = HashSet::new();
         let mut fresh: Vec<(PathBuf, String)> = Vec::new();
         for p in paths {
             let k = key(&p);
-            if !on_shelf.contains(k.as_str()) && added.insert(k.clone()) {
+            if self.key_set.insert(k.clone()) {
                 fresh.push((p, k));
             }
         }
@@ -85,11 +84,13 @@ impl Shelf {
                 self.keys.push(ik);
             }
         }
+        self.key_set.remove(&k);
         self.selected.remove(&k);
     }
     pub fn clear(&mut self) {
         self.items.clear();
         self.keys.clear();
+        self.key_set.clear();
         self.deselect();
     }
     pub fn is_selected(&self, p: &Path) -> bool {
@@ -148,6 +149,10 @@ impl Shelf {
                 *i = to.to_path_buf();
                 *ik = to_key.get_or_insert_with(|| key(to)).clone();
             }
+        }
+        if let Some(tk) = to_key {
+            self.key_set.remove(&k);
+            self.key_set.insert(tk);
         }
     }
 }

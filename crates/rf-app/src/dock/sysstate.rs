@@ -102,7 +102,8 @@ pub fn network(cx: &App) -> Option<NetworkSnapshot> {
 
 /// The right island's network symbol: what the machine is connected through (before the first reading, the full Wi-Fi symbol).
 pub fn network_icon(cx: &App) -> L {
-    network(cx).map_or(L::Wifi, |n| cc_model::network_icon(network::glyph(&n)))
+    // Borrow the snapshot: picking a symbol must not clone its addresses and name servers on every frame.
+    cx.try_global::<SysState>().and_then(|s| s.network.as_ref()).map_or(L::Wifi, |n| cc_model::network_icon(network::glyph(n)))
 }
 
 /// Whether the machine has a battery (the right island shows the battery button only then).
@@ -127,5 +128,5 @@ pub fn battery_tip(cx: &App) -> String {
 
 /// The right island's volume symbol: the level in steps, muted, or no sound device (before the first reading, two waves).
 pub fn volume_icon(cx: &App) -> L {
-    audio(cx).map_or(L::Volume2, |a| cc_model::volume_icon(audio::glyph(&a)))
+    cx.try_global::<SysState>().and_then(|s| s.audio.as_ref()).map_or(L::Volume2, |a| cc_model::volume_icon(audio::glyph(a)))
 }

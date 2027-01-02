@@ -29,6 +29,14 @@ const SPEED_FROM_TRANSFER_MIN: u64 = 4 << 20;
 
 // ------------------------------------------------------------------------------------------------------------------------- sending
 
+/// Extracts a UTF-8 wire-protocol name component from a native OS name. Non-UTF-8 names cannot be
+/// represented faithfully in UTF-8 JSON and fail rather than silently coercing to U+FFFD.
+fn wire_name(os: &std::ffi::OsStr, path: &Path) -> anyhow::Result<String> {
+    os.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("{} has a name that is not valid UTF-8 and cannot be sent over Ferry", path.display()))
+}
+
 /// The offer's items for `paths`: files as they are, folders walked (an empty folder is an item of its own). Blocking.
 pub fn collect(paths: &[PathBuf]) -> anyhow::Result<(Vec<Item>, Vec<Option<PathBuf>>)> {
     let mut items = Vec::new();
@@ -36,37 +44,48 @@ pub fn collect(paths: &[PathBuf]) -> anyhow::Result<(Vec<Item>, Vec<Option<PathB
     // (two folders of one name from different places would become one on the other side)
     let mut used = std::collections::HashSet::new();
     for p in paths {
-        let own = p.file_name().ok_or_else(|| anyhow!("{} has no name", p.display()))?.to_string_lossy().to_string();
+        let own_os = p.file_name().ok_or_else(|| anyhow!("{} has no name", p.display()))?;
+        let own = wire_name(own_os, p)?;
         let name = std::iter::once(own.clone()).chain((2..).map(|n| numbered(&own, n))).find(|n| used.insert(folded(n))).unwrap_or(own);
-        walk(p, &name, &mut items, &mut sources)?;
+        // (names go on the wire in NFC: macOS hands out NFD, the others expect NFC; each name is put in NFC once, here and in `walk`)
+        use unicode_normalization::UnicodeNormalization as _;
+        walk(p, name.nfc().collect(), &mut items, &mut sources)?;
     }
     anyhow::ensure!(!items.is_empty() || paths.is_empty(), "there is no file to send");
     Ok((items, sources))
 }
 
-fn walk(path: &Path, rel: &str, items: &mut Vec<Item>, sources: &mut Vec<Option<PathBuf>>) -> anyhow::Result<()> {
+/// `rel` is already in NFC (see `collect`); a child's own name is put in NFC once and added after a slash, which no
+/// composition crosses, so the whole path is the NFC of what the old code built and normalised again at every level.
+fn walk(path: &Path, rel: String, items: &mut Vec<Item>, sources: &mut Vec<Option<PathBuf>>) -> anyhow::Result<()> {
     use unicode_normalization::UnicodeNormalization as _;
-    // (names go on the wire in NFC: macOS hands out NFD, the others expect NFC)
-    let rel: String = rel.nfc().collect();
     // (a link is sent as a link, never followed: a bundle's links must arrive as links, and following one could send half the disk)
     let meta = std::fs::symlink_metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
     let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
     if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(path)?.to_string_lossy().replace('\\', "/");
+        let target = std::fs::read_link(path)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow!("{} points to a target that is not valid UTF-8 and cannot be sent over Ferry", path.display()))?
+            .replace('\\', "/");
         items.push(Item { path: rel, link: Some(target), mtime, ..Default::default() });
         sources.push(None);
     } else if meta.is_dir() {
         // (the Mac keeps a folder's own icon in a file named "Icon" and a carriage return, which the other side refuses with everything
         // else in the offer. The picture is in the file's resource fork, which is not sent, so nothing is lost: issue #8544)
-        let mut children: Vec<_> = std::fs::read_dir(path)?.flatten().filter(|e| e.file_name() != "Icon\r").collect();
+        // (an entry that cannot be read is an error: left out, the folder arrived without it and both sides called it complete)
+        let mut children: Vec<_> = std::fs::read_dir(path).and_then(|d| d.collect::<std::io::Result<_>>()).with_context(|| format!("cannot read {}", path.display()))?;
+        children.retain(|e: &std::fs::DirEntry| e.file_name() != "Icon\r");
         children.sort_by_key(|e| e.file_name());
         if children.is_empty() {
             items.push(Item { path: rel.clone(), dir: true, mtime, ..Default::default() });
             sources.push(None);
         }
         for c in children {
-            let child_rel = format!("{rel}/{}", c.file_name().to_string_lossy());
-            walk(&c.path(), &child_rel, items, sources)?;
+            let child_path = c.path();
+            let child_name = wire_name(&c.file_name(), &child_path)?;
+            let child_rel = format!("{rel}/{}", child_name.nfc().collect::<String>());
+            walk(&child_path, child_rel, items, sources)?;
         }
     } else if meta.is_file() {
         items.push(Item { path: rel, size: meta.len(), mode: mode_of(&meta), mtime, ..Default::default() });
@@ -168,7 +187,7 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
             hashes[i] = h;
         }
     }
-    ticker.store(true, Ordering::Relaxed);
+    drop(ticker);
     proto::write_frame(&mut ctl_send, &Done { hashes }).await?;
     // (the other side checks every file before it answers: give it time for a big transfer)
     let outcome: Outcome = tokio::time::timeout(Duration::from_secs(600), proto::read_frame(&mut ctl_recv)).await.map_err(|_| anyhow!("the device did not confirm"))??;
@@ -190,6 +209,7 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
     let mut stream = conn.open_uni().await?;
     proto::write_frame(&mut stream, &FileHeader { index, offset }).await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let (back_tx, back_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let path = path.to_path_buf();
     let reader = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
         use std::io::Read as _;
@@ -209,7 +229,10 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
         }
         let mut file = file.take(size - offset);
         loop {
-            let mut buf = vec![0u8; BLOCK];
+            // buffers the sender has finished with come back, already at full length, so they are
+            // neither allocated nor zeroed again
+            let mut buf = back_rx.try_recv().unwrap_or_default();
+            buf.resize(BLOCK, 0);
             let n = read_full(&mut file, &mut buf)?;
             if n == 0 {
                 break;
@@ -226,6 +249,7 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
     while let Some(buf) = rx.recv().await {
         stream.write_all(&buf).await?;
         done.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        let _ = back_tx.send(buf);
     }
     let hash = reader.await??;
     stream.finish()?;
@@ -244,8 +268,18 @@ fn read_full(file: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<u
     Ok(n)
 }
 
-/// Reports `done / total` to the listener at most ten times a second while the transfer runs; stops once the flag it returns is set.
-fn progress_ticker(inner: Arc<Inner>, tid: u64, done: Arc<AtomicU64>, total: u64) -> Arc<AtomicBool> {
+/// Ends the progress reports when it is dropped: also when the transfer fails or is cancelled half way, where a flag set at its end was
+/// never reached and the task went on for as long as the program ran (issue 9433).
+struct Ticker(Arc<AtomicBool>);
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Reports `done / total` to the listener at most ten times a second, until the [`Ticker`] it returns is dropped.
+fn progress_ticker(inner: Arc<Inner>, tid: u64, done: Arc<AtomicU64>, total: u64) -> Ticker {
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     tokio::spawn(async move {
@@ -259,7 +293,7 @@ fn progress_ticker(inner: Arc<Inner>, tid: u64, done: Arc<AtomicU64>, total: u64
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
-    stop
+    Ticker(stop)
 }
 
 fn result_of(inner: &Inner, tid: u64, r: anyhow::Result<Vec<String>>) -> TransferResult {
@@ -385,8 +419,10 @@ async fn receive(
             proto::write_frame(ctl_send, &decline("the device is busy with other offers")).await?;
             return Err(Declined.into());
         }
+        let offer_id = offer.id;
         let rx = inner.ask(offer);
         let answer = tokio::time::timeout(DECISION, rx).await.ok().and_then(|r| r.ok()).flatten();
+        inner.forget_offer(offer_id);
         inner.end_asking(&hello.id);
         answer
     };
@@ -395,31 +431,42 @@ async fn receive(
         return Err(Declined.into());
     };
     tokio::fs::create_dir_all(&dest).await.with_context(|| format!("cannot make {}", dest.display()))?;
-    let targets = targets(&dest, &items);
-    // everything is written at its staging path and takes its real name only once the whole transfer checks out
-    let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
-    // (the top-level staging folders, worked out once from the staging paths: a folder of 100,000 files has one of them,
-    // and each used to be rebuilt and checked on disk again for every file in it)
-    let mut top_stages: Vec<PathBuf> = Vec::new();
-    let mut seen_tops: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    for stage in &stages {
-        let top = match stage.strip_prefix(&dest).ok().and_then(|r| r.components().next()) {
-            Some(first) => dest.join(first.as_os_str()),
-            None => stage.clone(),
-        };
-        if seen_tops.insert(top.clone()) {
-            top_stages.push(top);
+    // planning asks the disk about every item (taken names, staging links, resume sizes): on a
+    // blocking thread, so a large offer does not stall the runtime's two workers and the other
+    // transfers and discovery on them
+    let planning_dest = dest.clone();
+    let sender = fp.to_string();
+    let (items, targets, stages, resume, own, top_stages) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let dest = &planning_dest;
+        let targets = targets(dest, &items);
+        let own = OwnStages::take(dest, &targets, &sender);
+        // everything is written at its staging path and takes its real name only once the whole transfer checks out
+        let stages: Vec<PathBuf> = targets.iter().map(|t| staging(dest, t, &own.tag)).collect();
+        // (the top-level staging folders, worked out once from the staging paths: a folder of 100,000 files has one of them,
+        // and each used to be rebuilt and checked on disk again for every file in it)
+        let mut top_stages: Vec<PathBuf> = Vec::new();
+        let mut seen_tops: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for stage in &stages {
+            let top = match stage.strip_prefix(dest).ok().and_then(|r| r.components().next()) {
+                Some(first) => dest.join(first.as_os_str()),
+                None => stage.clone(),
+            };
+            if seen_tops.insert(top.clone()) {
+                top_stages.push(top);
+            }
         }
-    }
-    // (what an earlier attempt left there is a file or a folder of ours; a link in its place would be written through)
-    for top in &top_stages {
-        anyhow::ensure!(!std::fs::symlink_metadata(top).is_ok_and(|m| m.is_symlink()), "{} is a link", top.display());
-    }
-    let resume: Vec<u64> = items
-        .iter()
-        .zip(&stages)
-        .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
-        .collect();
+        // (what an earlier attempt left there is a file or a folder of ours; a link in its place would be written through)
+        for top in &top_stages {
+            anyhow::ensure!(!std::fs::symlink_metadata(top).is_ok_and(|m| m.is_symlink()), "{} is a link", top.display());
+        }
+        let resume: Vec<u64> = items
+            .iter()
+            .zip(&stages)
+            .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
+            .collect();
+        Ok((items, targets, stages, resume, own, top_stages))
+    })
+    .await??;
     proto::write_frame(ctl_send, &Answer { accept: true, reason: None, resume: resume.clone() }).await?;
     let started = std::time::Instant::now();
 
@@ -431,11 +478,15 @@ async fn receive(
     let resume = Arc::new(resume);
     let is_file: Arc<Vec<bool>> = Arc::new(items.iter().map(|i| i.is_file()).collect());
     let room = Arc::new(tokio::sync::Semaphore::new(RECEIVING));
+    // (the file indexes a stream has claimed: a second stream for one index is refused before it opens the staging
+    // file, instead of both writing it and the transfer failing at the end with the resume state damaged)
+    let claimed = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let mut tasks = Vec::new();
     for _ in 0..files {
         let place = room.clone().acquire_owned().await?;
         let mut stream = conn.accept_uni().await?;
         let is_file = is_file.clone();
+        let claimed = claimed.clone();
         let (stages, sizes, resume, done) = (stages.clone(), sizes.clone(), resume.clone(), done.clone());
         tasks.push(tokio::spawn(async move {
             let _place = place;
@@ -446,13 +497,14 @@ async fn receive(
             // (a stream may start no later than what this side said it already has: a later start made the file that long
             // without its bytes being sent, and the sender can hash zeros as easily as anything; reported privately)
             anyhow::ensure!(header.offset <= resume[index] && header.offset <= sizes[index], "offset past what was asked for");
+            anyhow::ensure!(claim(&claimed, index), "duplicate file index {index}");
             if let Some(dir) = stage.parent() {
                 tokio::fs::create_dir_all(dir).await?;
             }
             // the file is written, and hashed as it is written, on a thread of its own (the network hands over small pieces: one
             // trip to the runtime's file threads each cost a fifth of the speed, and hashing it all again at the end took minutes)
             let offset = header.offset;
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(1024);
             let path = stage.clone();
             let writer = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
                 use std::io::{Read as _, Seek as _, Write as _};
@@ -485,7 +537,7 @@ async fn receive(
                 written += chunk.bytes.len() as u64;
                 anyhow::ensure!(written <= sizes[index], "more bytes than offered");
                 let n = chunk.bytes.len() as u64;
-                if tx.send(chunk.bytes.to_vec()).await.is_err() {
+                if tx.send(chunk.bytes).await.is_err() {
                     // (the writer stopped: its error is the one that counts)
                     break;
                 }
@@ -501,11 +553,12 @@ async fn receive(
         let (index, received) = t.await??;
         anyhow::ensure!(got_hashes.insert(index, received).is_none(), "duplicate file index {index}");
     }
-    ticker.store(true, Ordering::Relaxed);
+    drop(ticker);
     let Done { hashes } = proto::read_frame(ctl_recv).await?;
     anyhow::ensure!(hashes.len() == items.len(), "hash count mismatch");
     // every file is checked; a damaged one is thrown away, so the next attempt sends it again instead of going on from its end
     let mut failure = None;
+    let mut keep: Vec<(PathBuf, Option<i64>, Option<u32>)> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let stage = &stages[index];
         if item.dir {
@@ -527,8 +580,15 @@ async fn receive(
             failure = Some(format!("{} arrived damaged", item.path));
             continue;
         }
-        keep_attributes(stage, item);
+        keep.push((stage.clone(), item.mtime, item.mode));
     }
+    // setting times and permission bits is disk work per file: off the runtime workers too
+    tokio::task::spawn_blocking(move || {
+        for (stage, mtime, mode) in &keep {
+            keep_attributes(stage, *mtime, *mode);
+        }
+    })
+    .await?;
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
@@ -549,13 +609,16 @@ async fn receive(
             }
         }
         // then each top-level item takes its real name (a fresh one, if something took it meanwhile)
+        // (one transfer names its items at a time: two that end together could find the same name free, and one replace the other's)
+        static NAMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _naming = NAMING.lock().await;
         let mut seen = std::collections::HashSet::new();
         for target in targets.iter() {
             let top = top_of(&dest, target);
             if !seen.insert(top.clone()) {
                 continue;
             }
-            let stage = staging(&dest, &top);
+            let stage = staging(&dest, &top, &own.tag);
             if std::fs::symlink_metadata(&stage).is_err() {
                 continue;
             }
@@ -689,8 +752,8 @@ fn free_name_if(dest: &Path, name: &str, available: impl Fn(&Path) -> bool) -> S
 }
 
 /// A received file keeps the sender's modification time and, on Unix, its permission bits. Failures are only logged.
-fn keep_attributes(target: &Path, item: &Item) {
-    if let Some(ms) = item.mtime
+fn keep_attributes(target: &Path, mtime: Option<i64>, mode: Option<u32>) {
+    if let Some(ms) = mtime
         && let Ok(f) = std::fs::OpenOptions::new().write(true).open(target)
     {
         // (the sender's number: one past what a time can hold was a panic, which ends the program; reported privately)
@@ -700,7 +763,7 @@ fn keep_attributes(target: &Path, item: &Item) {
         }
     }
     #[cfg(unix)]
-    if let Some(mode) = item.mode {
+    if let Some(mode) = mode {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o777));
     }
@@ -709,6 +772,9 @@ fn keep_attributes(target: &Path, item: &Item) {
 /// A path as the Mac's file system compares it: letter case and the two ways to write an accented letter make no difference. (By the
 /// letters alone, a link written the other way was not recognised and could be gone through; reported privately.)
 fn folded(path: &str) -> String {
+    if path.is_ascii() {
+        return path.to_ascii_lowercase();
+    }
     use unicode_normalization::UnicodeNormalization as _;
     path.nfc().collect::<String>().to_lowercase().nfc().collect()
 }
@@ -797,21 +863,67 @@ pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashS
     true
 }
 
-/// Where an item is written while it arrives: a top-level file as `<name>.ferrying`, and everything of a top-level folder under
-/// `<folder>.ferrying/`. A broken transfer so leaves nothing that looks finished, and sending the same things again finds the parts
-/// at the same place (the real name is still free) and goes on from there.
-fn staging(dest: &Path, target: &Path) -> PathBuf {
+/// Claims file `index` for one stream. False when another stream already has it.
+fn claim(claimed: &std::sync::Mutex<std::collections::HashSet<usize>>, index: usize) -> bool {
+    claimed.lock().is_ok_and(|mut set| set.insert(index))
+}
+
+/// The staging paths of the transfers that run now.
+static STAGES: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The staging paths of one transfer, its own until it ends. They carry a mark of the sender: with the name alone, two devices that
+/// sent a folder of one name wrote into the same place, and each deleted what was not in its own offer.
+struct OwnStages {
+    tag: String,
+    tops: Vec<PathBuf>,
+}
+
+impl OwnStages {
+    /// The same sender gets the same mark again, so a broken transfer goes on where it stopped; a second transfer of it that runs
+    /// beside the first gets a number.
+    fn take(dest: &Path, targets: &[PathBuf], sender: &str) -> Self {
+        let mark = &blake3::hash(sender.as_bytes()).to_hex()[..8];
+        let names: std::collections::BTreeSet<PathBuf> = targets.iter().map(|t| top_of(dest, t)).collect();
+        let mut used = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = 1;
+        loop {
+            let tag = if n == 1 { format!(".{mark}") } else { format!(".{mark}-{n}") };
+            // (folded: on NTFS and APFS two spellings of a name are one place)
+            let tops: Vec<PathBuf> = names.iter().map(|t| PathBuf::from(folded(&staging(dest, t, &tag).to_string_lossy()))).collect();
+            if tops.iter().all(|t| !used.contains(t)) {
+                used.extend(tops.iter().cloned());
+                return Self { tag, tops };
+            }
+            n += 1;
+        }
+    }
+}
+
+impl Drop for OwnStages {
+    fn drop(&mut self) {
+        let mut used = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for top in &self.tops {
+            used.remove(top);
+        }
+    }
+}
+
+/// Where an item is written while it arrives: a top-level file as `<name><tag>.ferrying`, and everything of a top-level folder under
+/// `<folder><tag>.ferrying/`. A broken transfer so leaves nothing that looks finished, and sending the same things again finds the
+/// parts at the same place (the real name is still free) and goes on from there.
+fn staging(dest: &Path, target: &Path, tag: &str) -> PathBuf {
     let rel = target.strip_prefix(dest).unwrap_or(target);
     let mut parts = rel.components();
     let Some(top) = parts.next() else { return part(target) };
     let mut name = top.as_os_str().to_owned();
-    if name.len() + PART.len() > MAX_NAME {
+    if name.len() + tag.len() + PART.len() > MAX_NAME {
         // (made shorter there, with a sum of the whole name so that two long ones that begin alike stay two)
         let whole = name.to_string_lossy().into_owned();
         let sum = blake3::hash(whole.as_bytes()).to_hex();
-        name = cut_name(&whole, MAX_NAME - PART.len() - 9).into();
+        name = cut_name(&whole, MAX_NAME - tag.len() - PART.len() - 9).into();
         name.push(format!("~{}", &sum[..8]));
     }
+    name.push(tag);
     name.push(PART);
     let mut p = dest.join(name);
     p.extend(parts);
@@ -1088,10 +1200,8 @@ async fn pair(
     proto::write_frame(send, &PairConfirm { ok: mine }).await?;
     let theirs: PairConfirm = tokio::time::timeout(DECISION, proto::read_frame(recv)).await.map_err(|_| anyhow!("no answer"))??;
     let _ = send.finish();
-    let ok = mine && theirs.ok;
-    if ok {
-        inner.trust_device(peer_id, peer_name, fp);
-    }
+    // (a device that could not be written down is not trusted, and is not called paired)
+    let ok = mine && theirs.ok && inner.trust_device(peer_id, peer_name, fp);
     let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     inner.listener.paired(peer_id.to_string(), ok);
     Ok(())
@@ -1111,6 +1221,25 @@ mod tests {
         let (items, sources) = collect(&["a/docs", "b/docs", "c/Docs"].map(|p| dir.path().join(p))).unwrap();
         assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["docs/1.txt", "docs (2)/2.txt", "Docs (3)/3.txt"]);
         assert_eq!(sources[1], Some(dir.path().join("b/docs/2.txt")));
+    }
+
+    #[test]
+    fn a_second_stream_for_one_file_is_refused_before_it_writes() {
+        let claimed = std::sync::Mutex::new(std::collections::HashSet::new());
+        assert!(claim(&claimed, 3), "the first stream for a file goes on");
+        assert!(!claim(&claimed, 3), "a second stream for the same file is refused");
+        assert!(claim(&claimed, 4), "another file is not refused");
+    }
+
+    #[test]
+    fn names_written_the_mac_way_go_out_composed_once() {
+        // (macOS hands out NFD: e + combining acute; the offer carries the composed letter, at every level)
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cafe\u{301}");
+        std::fs::create_dir_all(folder.join("de\u{301}ja\u{300}")).unwrap();
+        std::fs::write(folder.join("de\u{301}ja\u{300}").join("re\u{301}sume\u{301}.txt"), b"x").unwrap();
+        let (items, _) = collect(&[folder]).unwrap();
+        assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["caf\u{e9}/d\u{e9}j\u{e0}/r\u{e9}sum\u{e9}.txt"]);
     }
 
     #[test]
@@ -1198,12 +1327,29 @@ mod tests {
     }
 
     #[test]
+    fn two_senders_of_one_name_never_share_their_unfinished_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let to = vec![d.join("Photos").join("a.jpg"), d.join("Photos").join("b.jpg")];
+        let first = OwnStages::take(d, &to, "phone");
+        let other = OwnStages::take(d, &to, "laptop");
+        let again = OwnStages::take(d, &to, "phone");
+        let at = |own: &OwnStages| staging(d, &to[0], &own.tag);
+        let places: std::collections::HashSet<PathBuf> = [&first, &other, &again].map(at).into();
+        assert_eq!(places.len(), 3);
+        // the first one broke: the next try of the same device finds its parts
+        let place = at(&first);
+        drop(first);
+        assert_eq!(at(&OwnStages::take(d, &to, "phone")), place);
+    }
+
+    #[test]
     fn a_very_long_name_has_room_for_what_is_put_after_it() {
         let dir = tempfile::tempdir().unwrap();
         let names = ["a".repeat(255), "a".repeat(254) + "b", "文".repeat(83) + ".txt"];
         let mut stages = std::collections::HashSet::new();
         for name in &names {
-            let stage = staging(dir.path(), &dir.path().join(name));
+            let stage = staging(dir.path(), &dir.path().join(name), ".12345678");
             assert!(stage.to_string_lossy().ends_with(PART));
             std::fs::write(&stage, b"x").unwrap();
             assert!(stages.insert(stage), "{name}");
@@ -1244,5 +1390,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink("/nowhere/at/all", dir.path().join("a.txt")).unwrap();
         assert_eq!(free_name(dir.path(), "a.txt"), "a (2).txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_utf8_file_does_not_open_or_match_replacement_sibling() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = dir.path().join(OsString::from_vec(b"bad-\xff.txt".to_vec()));
+        let replacement = dir.path().join("bad-\u{FFFD}.txt");
+        std::fs::write(&invalid, b"invalid-utf8").unwrap();
+        std::fs::write(&replacement, b"replacement-sibling").unwrap();
+
+        let err = collect(&[invalid]).unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "expected UTF-8 error, got: {err}");
+
+        let folder = dir.path().join("bundle");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join(OsString::from_vec(b"nested-\xff.txt".to_vec())), b"invalid-nested").unwrap();
+        std::fs::write(folder.join("nested-\u{FFFD}.txt"), b"replacement-nested").unwrap();
+        let nested_err = collect(&[folder]).unwrap_err();
+        assert!(nested_err.to_string().contains("UTF-8"), "expected UTF-8 error for nested entry, got: {nested_err}");
+
+        let raw_dir = dir.path().join(OsString::from_vec(b"dir-\xff".to_vec()));
+        let rep_dir = dir.path().join("dir-\u{FFFD}");
+        std::fs::create_dir(&raw_dir).unwrap();
+        std::fs::create_dir(&rep_dir).unwrap();
+        std::fs::write(raw_dir.join("note.txt"), b"from-raw-dir").unwrap();
+        std::fs::write(rep_dir.join("note.txt"), b"from-rep-dir").unwrap();
+        let (items, sources) = collect(&[raw_dir.join("note.txt")]).unwrap();
+        assert_eq!(items.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["note.txt"]);
+        assert_eq!(sources, [Some(raw_dir.join("note.txt"))]);
+        assert_ne!(sources[0].as_ref(), Some(&rep_dir.join("note.txt")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_utf8_wire_name_is_rejected() {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let bad = std::ffi::OsString::from_wide(&[b'b' as u16, 0xD800, b'.' as u16]);
+        let err = wire_name(&bad, Path::new("bad")).unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "expected UTF-8 error, got: {err}");
     }
 }

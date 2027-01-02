@@ -27,7 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audio::{AudioDecoder, AudioInfo};
-use crate::mp4::{AudioTrack, Movie};
+use crate::mp4::{AudioTrack, Movie, Track};
 use crate::audio_out::{AudioOutput, AudioSink, OutputOptions};
 use crate::player::{Player, Shown, Stats, SystemTime, TimeSource};
 use crate::Result;
@@ -77,6 +77,11 @@ pub struct Playback {
     path: std::path::PathBuf,
     /// What the file offers ([`Movie::audio_tracks`]) and which entry plays.
     tracks: Vec<AudioTrack>,
+    /// The audio tracks themselves, kept from open when there is more than one entry to switch
+    /// between, indexed as in the container (other tracks' sample tables are emptied): switching
+    /// then opens the track without reading the container again, which for Matroska walks the
+    /// whole file. Empty when there is nothing to switch to.
+    kept_tracks: Vec<Track>,
     current: Option<usize>,
 }
 
@@ -93,6 +98,7 @@ fn feed(mut dec: AudioDecoder, sink: Arc<dyn AudioSink>, rx: std::sync::mpsc::Re
     let mut in_ch = info.channels as usize;
     sink.set_input(info.sample_rate, out_ch);
     let mut done = false;
+    let mut front: Vec<f32> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         // a seek is handled before anything else; the wait below also wakes for it
         let msg = if done || sink.buffered() >= QUEUE_AHEAD {
@@ -129,7 +135,8 @@ fn feed(mut dec: AudioDecoder, sink: Arc<dyn AudioSink>, rx: std::sync::mpsc::Re
         }
         match dec.next_block() {
             Ok(Some(b)) if pair => {
-                let front: Vec<f32> = b.samples.chunks_exact(in_ch).flat_map(|f| [f[0], f[1]]).collect();
+                front.clear();
+                front.extend(b.samples.chunks_exact(in_ch).flat_map(|f| [f[0], f[1]]));
                 sink.push(b.pts, &front);
             }
             Ok(Some(b)) => sink.push(b.pts, &b.samples),
@@ -187,7 +194,7 @@ impl Playback {
         let mut tracks = Vec::new();
         let mut current = None;
         // (read once for the sound and the picture: a Matroska file's index means walking the whole file, issue 7608)
-        let movie = crate::container::read(&mut std::fs::File::open(path)?)?;
+        let mut movie = crate::container::read(&mut std::fs::File::open(path)?)?;
         if sink.is_some() {
             tracks = movie.audio_tracks();
             // the default first, then the others in order: the first that opens plays
@@ -213,6 +220,18 @@ impl Playback {
             _ => Arc::new(SystemTime::new()),
         };
         let mut player = Player::open_movie(path, &movie, ring, time)?;
+        let kept_tracks = if tracks.len() > 1 {
+            let members: std::collections::HashSet<usize> = tracks.iter().flat_map(|t| t.members.iter().copied()).collect();
+            let mut kept = std::mem::take(&mut movie.tracks);
+            for (i, t) in kept.iter_mut().enumerate() {
+                if !members.contains(&i) {
+                    t.samples = Vec::new();
+                }
+            }
+            kept
+        } else {
+            Vec::new()
+        };
         drop(movie);
         // the clock starts at whichever comes first: with the sound earlier than the first
         // picture, starting at the picture played the sound that much late
@@ -233,7 +252,7 @@ impl Playback {
             }
             _ => None,
         };
-        Ok(Playback { player, audio, playing: false, audio_note: note, output: None, path: path.to_path_buf(), tracks, current: if decoder_ok { current } else { None } })
+        Ok(Playback { player, audio, playing: false, audio_note: note, output: None, path: path.to_path_buf(), tracks, kept_tracks, current: if decoder_ok { current } else { None } })
     }
 
     /// Output volume 0..1 (with the device output [`Playback::open`] made; otherwise ignored).
@@ -272,9 +291,13 @@ impl Playback {
         if self.current == Some(i) {
             return Ok(());
         }
-        let mut f = std::fs::File::open(&self.path)?;
-        let movie = crate::container::read(&mut f)?;
-        let dec = AudioDecoder::open_choice(&self.path, &movie, choice)?;
+        let dec = if self.kept_tracks.is_empty() {
+            let mut f = std::fs::File::open(&self.path)?;
+            let movie = crate::container::read(&mut f)?;
+            AudioDecoder::open_choice(&self.path, &movie, choice)?
+        } else {
+            AudioDecoder::open_choice_tracks(&self.path, &self.kept_tracks, choice)?
+        };
         let mut info = dec.info().clone();
         info.channels = out_channels(&dec).0 as u16;
         let was = self.playing;

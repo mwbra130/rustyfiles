@@ -306,7 +306,8 @@ pub struct StartView {
     files: Vec<Item>,
     files_state: Files,
     files_req: u64,
-    entries: Vec<Entry>,
+    /// Shared, so a frame of the results borrows the rows by reference instead of cloning them all.
+    entries: std::rc::Rc<Vec<Entry>>,
     selection: Selection,
     sel_ix: usize,
     pending: Option<How>,
@@ -611,7 +612,7 @@ impl StartView {
             files: Vec::new(),
             files_state: Files::Idle,
             files_req: 0,
-            entries: Vec::new(),
+            entries: std::rc::Rc::new(Vec::new()),
             selection: Selection::First,
             sel_ix: 0,
             pending: None,
@@ -856,7 +857,7 @@ impl StartView {
         self.local.clear();
         self.files.clear();
         self.files_state = Files::Idle;
-        self.entries.clear();
+        self.entries = std::rc::Rc::new(Vec::new());
         self.selection = Selection::First;
         self.sel_ix = 0;
         self.detail = detail::Detail::default();
@@ -1018,7 +1019,7 @@ impl StartView {
             self.local.clear();
             self.files.clear();
             self.files_state = Files::Idle;
-            self.entries.clear();
+            self.entries = std::rc::Rc::new(Vec::new());
             cx.notify();
             return;
         }
@@ -1122,7 +1123,10 @@ impl StartView {
     }
 
     fn rebuild_entries(&mut self) {
-        self.entries = search::entries(&self.query, &self.ranking, &self.local, &self.files, self.files_state);
+        if !self.files_state.keeps_earlier_rows() {
+            self.files.clear();
+        }
+        self.entries = std::rc::Rc::new(search::entries(&self.query, &self.ranking, &self.local, &self.files, self.files_state));
         self.sel_ix = self.selection.index(&self.entries);
     }
 

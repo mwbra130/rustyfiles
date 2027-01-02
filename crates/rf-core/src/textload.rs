@@ -42,8 +42,12 @@ fn detect_with_hint(head: &[u8], hint: Option<&[u8]>) -> (&'static Encoding, usi
     // BOM'suz UTF-16: ASCII ağırlıklı metinde her iki bayttan biri 0
     if head.len() >= 4 {
         let pairs = head.len() / 2;
-        let odd0 = head.chunks_exact(2).filter(|p| p[1] == 0 && p[0] != 0).count();
-        let even0 = head.chunks_exact(2).filter(|p| p[0] == 0 && p[1] != 0).count();
+        // both zero columns counted in the one pass over the head
+        let (mut odd0, mut even0) = (0usize, 0usize);
+        for p in head.chunks_exact(2) {
+            odd0 += usize::from(p[1] == 0 && p[0] != 0);
+            even0 += usize::from(p[0] == 0 && p[1] != 0);
+        }
         if odd0 * 10 > pairs * 4 && even0 * 10 < pairs {
             return (UTF_16LE, 0);
         }

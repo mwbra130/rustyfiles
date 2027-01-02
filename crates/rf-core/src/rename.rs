@@ -118,19 +118,29 @@ pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
 /// folder's number comes at its end, and a long name is shortened so that the number fits. `None` when they are all taken.
 pub fn free_name(name: &str, is_dir: bool, taken: impl Fn(&str) -> bool) -> Option<String> {
     let (stem, ext) = split_ext(name, is_dir);
+    // The shortened stem only changes when the room for it does (the number gaining a digit),
+    // so it is kept between candidates instead of being collected again for each one.
+    let mut shortened: Option<(usize, String)> = None;
     (2..10_000u32).find_map(|n| {
         let tail = format!(" ({n}){ext}");
-        if tail.encode_utf16().count() > 255 {
+        let tail_units = tail.encode_utf16().count();
+        if tail_units > 255 {
             return None;
         }
-        let mut room = 255usize.saturating_sub(tail.encode_utf16().count());
-        let fits = |c: &char| {
-            let left = room.checked_sub(c.len_utf16());
-            room = left.unwrap_or(0);
-            left.is_some()
-        };
-        let short: String = stem.chars().take_while(fits).collect();
-        let candidate = format!("{}{tail}", short.trim_end());
+        let room = 255 - tail_units;
+        if shortened.as_ref().map(|(r, _)| *r) != Some(room) {
+            let mut left = room;
+            let short: String = stem
+                .chars()
+                .take_while(|c| {
+                    let fits = left.checked_sub(c.len_utf16());
+                    left = fits.unwrap_or(0);
+                    fits.is_some()
+                })
+                .collect();
+            shortened = Some((room, short.trim_end().to_string()));
+        }
+        let candidate = format!("{}{tail}", shortened.as_ref().unwrap().1);
         (!taken(&candidate)).then_some(candidate)
     })
 }
@@ -201,18 +211,72 @@ struct Dates {
     today: String,
 }
 
+/// What a pattern asks for, worked out once for a whole compute: which dates it uses and
+/// today's text. A date many items share is formatted once and kept by its timestamp.
+struct Pattern {
+    uses_modified: bool,
+    uses_created: bool,
+    today: String,
+    dates: HashMap<i64, String>,
+}
+
+impl Pattern {
+    fn prepare(pattern: &str) -> Self {
+        Self {
+            uses_modified: pattern.contains("{date}"),
+            uses_created: pattern.contains("{created}"),
+            today: if pattern.contains("{today}") { chrono::Local::now().format("%Y-%m-%d").to_string() } else { String::new() },
+            dates: HashMap::new(),
+        }
+    }
+
+    fn date(&mut self, ms: i64) -> &str {
+        self.dates.entry(ms).or_insert_with(|| format_date(ms))
+    }
+}
+
 /// Expands `{n}`, `{n:03}`, `{name}`, `{ext}`, `{date}`, `{created}`, `{today}`; unknown braces are kept literally.
-fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, dates: &Dates) -> String {
-    expand_template(pattern, |tok| match tok {
-        "name" => Some(stem.to_string()),
-        "ext" => Some(ext.trim_start_matches('.').to_string()),
-        "date" => Some(dates.modified.clone()),
-        "created" => Some(dates.created.clone()),
-        "today" => Some(dates.today.clone()),
-        "n" => Some(n.to_string()),
-        t if t.starts_with("n:") => t[2..].parse::<usize>().ok().map(|w| format!("{n:0w$}", w = w.min(32))),
-        _ => None,
-    })
+fn expand_pattern(pattern: &str, n: i64, stem: &str, ext: &str, item: &RenameItem, prepared: &mut Pattern) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(pattern.len() + stem.len() + 16);
+    let mut rest = pattern;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let tok = &after[..close];
+        match tok {
+            "name" => out.push_str(stem),
+            "ext" => out.push_str(ext.trim_start_matches('.')),
+            "date" if prepared.uses_modified => out.push_str(prepared.date(item.modified_ms)),
+            "created" if prepared.uses_created => out.push_str(prepared.date(item.created_ms)),
+            "today" => out.push_str(&prepared.today),
+            "n" => {
+                let _ = write!(out, "{n}");
+            }
+            t if t.starts_with("n:") => match t[2..].parse::<usize>() {
+                Ok(w) => {
+                    let _ = write!(out, "{n:0w$}", w = w.min(32));
+                }
+                Err(_) => {
+                    out.push('{');
+                    out.push_str(tok);
+                    out.push('}');
+                }
+            },
+            _ => {
+                out.push('{');
+                out.push_str(tok);
+                out.push('}');
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 // CONIN$/CONOUT$ and COM/LPT with a superscript ¹, ² or ³ are device names too, as archive
@@ -225,8 +289,15 @@ const RESERVED: [&str; 32] = [
 
 /// Whether Windows keeps this name for a device (CON, NUL, COM1, `COM¹`...), whatever comes after its first dot.
 pub fn is_device_name(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
-    RESERVED.contains(&base.as_str())
+    let base = name.split('.').next().unwrap_or("").trim_end();
+    // Nearly every name is longer than any reserved name or starts with the wrong letters, and
+    // uppercasing it into a new string to find that out was an allocation per validated name.
+    // A name that is not ASCII keeps the old way: "conın$" uppercases to a reserved name.
+    if base.is_ascii() {
+        (3..=7).contains(&base.len()) && RESERVED.iter().any(|r| base.eq_ignore_ascii_case(r))
+    } else {
+        RESERVED.contains(&base.to_uppercase().as_str())
+    }
 }
 
 /// Validates a single file name against Windows rules.
@@ -236,30 +307,56 @@ pub fn is_device_name(name: &str) -> bool {
 /// made them different already) or there is only one. `taken` says whether a name is used by another item of the folder (compared
 /// without case); such a number is skipped, as Explorer skips it. `number` writes the number as Settings has it (issue 5754).
 pub fn number_same_names(names: &[String], is_dir: impl Fn(usize) -> bool, number: impl Fn(u32) -> String, taken: impl Fn(&str) -> bool) -> Option<Vec<String>> {
-    if names.len() < 2 || names[0].is_empty() || names.iter().any(|n| n.to_lowercase() != names[0].to_lowercase()) {
+    if names.len() < 2 || names[0].is_empty() {
+        return None;
+    }
+    // The first name is lowercased once, not once per name beside it; two ASCII names are
+    // compared without case and without allocating. A name that is not ASCII keeps the old
+    // lowercasing, so a Kelvin sign still counts as the letter it lowercases to.
+    let first_lower = names[0].to_lowercase();
+    let same = |n: &String| {
+        if n.is_ascii() && names[0].is_ascii() {
+            n.eq_ignore_ascii_case(&names[0])
+        } else {
+            n.to_lowercase() == first_lower
+        }
+    };
+    if names.iter().any(|n| !same(n)) {
         return None;
     }
     let mut out = Vec::with_capacity(names.len());
     let mut n = 1u32;
+    // The shortened stem for each kind (a folder's number goes after its whole name), kept
+    // while the room for it stays the same; see free_name.
+    let mut shortened: [Option<(usize, String)>; 2] = [None, None];
     while out.len() < names.len() {
         // A taken number advances the counter, but the same item still needs a name.
-        let (stem, ext) = split_ext(&names[0], is_dir(out.len()));
+        let dir = is_dir(out.len());
+        let (stem, ext) = split_ext(&names[0], dir);
         let tail = format!("{}{ext}", number(n));
         // The number and extension alone can pass the limit, as in free_name; no stem
         // shortening can save that, so there is no numbered name to give.
-        if tail.encode_utf16().count() > 255 {
+        let tail_units = tail.encode_utf16().count();
+        if tail_units > 255 {
             return None;
         }
         // A long name is shortened so that the number fits, as in free_name: a name at the
         // 255-unit limit otherwise gained a number it could not keep and the rename was refused.
-        let mut room = 255usize.saturating_sub(tail.encode_utf16().count());
-        let fits = |c: &char| {
-            let left = room.checked_sub(c.len_utf16());
-            room = left.unwrap_or(0);
-            left.is_some()
-        };
-        let short: String = stem.chars().take_while(fits).collect();
-        let candidate = format!("{}{tail}", short.trim_end());
+        let room = 255 - tail_units;
+        let slot = &mut shortened[dir as usize];
+        if slot.as_ref().map(|(r, _)| *r) != Some(room) {
+            let mut left = room;
+            let short: String = stem
+                .chars()
+                .take_while(|c| {
+                    let fits = left.checked_sub(c.len_utf16());
+                    left = fits.unwrap_or(0);
+                    fits.is_some()
+                })
+                .collect();
+            *slot = Some((room, short.trim_end().to_string()));
+        }
+        let candidate = format!("{}{tail}", slot.as_ref().unwrap().1);
         n += 1;
         if !taken(&candidate) {
             out.push(candidate);
@@ -335,7 +432,7 @@ fn numbered_groups(replace: &str, groups: usize) -> String {
     out
 }
 
-fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Result<regex::Regex, RenameError>>) -> Result<String, RenameError> {
+fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Result<regex::Regex, RenameError>>, numbered: Option<&str>, prepared: &mut Pattern) -> Result<String, RenameError> {
     let (stem, ext) = split_ext(&item.name, item.is_dir);
     let (target, tail): (&str, &str) = if spec.include_ext { (&item.name, "") } else { (stem, ext) };
     let body = match &spec.mode {
@@ -343,7 +440,7 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
             if let Some(re) = re {
                 let re = re.as_ref().map_err(Clone::clone)?;
                 if *regex {
-                    re.replace_all(target, numbered_groups(replace, re.captures_len()).as_str()).into_owned()
+                    re.replace_all(target, numbered.unwrap_or(replace)).into_owned()
                 } else {
                     re.replace_all(target, regex::NoExpand(replace.as_str())).into_owned()
                 }
@@ -354,14 +451,7 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
         Mode::Pattern { pattern, start, step } => {
             let n = start.saturating_add(step.saturating_mul(idx as i64));
             let name_tok = if spec.include_ext { item.name.as_str() } else { stem };
-            // (a date is formatted only when the pattern uses it)
-            let when = |tok: &str, ms: i64| if pattern.contains(tok) { format_date(ms) } else { String::new() };
-            let dates = Dates {
-                modified: when("{date", item.modified_ms),
-                created: when("{created", item.created_ms),
-                today: when("{today", chrono::Local::now().timestamp_millis()),
-            };
-            expand_pattern(pattern, n, name_tok, ext, &dates)
+            expand_pattern(pattern, n, name_tok, ext, item, prepared)
         }
         Mode::Case(k) => {
             // The extension (when included) is never cased with locale rules: ".AVI" must
@@ -387,11 +477,23 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
 /// Computes new names. The result has the same length/order as `items`; an unchanged name is `Ok(old)`.
 pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, RenameError>> {
     let re = find_regex(spec);
+    // The replacement text with its group numbers written out depends only on the replacement
+    // and the capture count, so it is worked out once here, not once per item per keystroke.
+    let numbered = match (&spec.mode, &re) {
+        (Mode::FindReplace { replace, regex: true, .. }, Some(Ok(re))) => Some(numbered_groups(replace, re.captures_len())),
+        _ => None,
+    };
+    // The pattern's dates are prepared once for the whole compute, not scanned for and
+    // formatted again per item per keystroke; today is also one day for the whole batch.
+    let mut prepared = match &spec.mode {
+        Mode::Pattern { pattern, .. } => Pattern::prepare(pattern),
+        _ => Pattern { uses_modified: false, uses_created: false, today: String::new(), dates: HashMap::new() },
+    };
     let mut out: Vec<Result<String, RenameError>> = items
         .iter()
         .enumerate()
         .map(|(i, it)| {
-            let n = transform(it, i, spec, re.as_ref())?;
+            let n = transform(it, i, spec, re.as_ref(), numbered.as_deref(), &mut prepared)?;
             // (a name that stays needs no permission: "2026-12-27 12:30.png" is an ordinary one on Linux, and one such file among the
             // selected ones stopped the whole rename)
             if n != it.name {
@@ -446,11 +548,13 @@ pub struct Step {
 /// Unchanged pairs are skipped; case-only renames go direct.
 pub fn plan(pairs: &[(String, String)], tmp: impl Fn(usize) -> String) -> Vec<Step> {
     let changed: Vec<(usize, &(String, String))> = pairs.iter().enumerate().filter(|(_, (a, b))| a != b).collect();
-    let olds: HashSet<String> = changed.iter().map(|(_, (a, _))| a.to_lowercase()).collect();
+    // Each name is lowercased once and the lowered pair is carried through the checks below:
+    // lowercasing the old and new name again per pair was up to three allocations a pair.
+    let lowered: Vec<(String, String)> = changed.iter().map(|(_, (a, b))| (a.to_lowercase(), b.to_lowercase())).collect();
+    let olds: HashSet<&str> = lowered.iter().map(|(a, _)| a.as_str()).collect();
     let (mut out, mut direct, mut back) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, (old, new)) in changed {
-        let case_only = old.to_lowercase() == new.to_lowercase();
-        if !case_only && olds.contains(&new.to_lowercase()) {
+    for ((i, (old, new)), (old_lower, new_lower)) in changed.into_iter().zip(&lowered) {
+        if old_lower != new_lower && olds.contains(new_lower.as_str()) {
             let t = tmp(i);
             out.push(Step { from: old.clone(), to: t.clone() });
             back.push(Step { from: t, to: new.clone() });
@@ -938,7 +1042,7 @@ mod tests {
     /// the way archive extraction already treats them; near names stay allowed.
     #[test]
     fn reserved_device_names_beyond_the_usual_list_are_refused() {
-        for name in ["CONIN$", "conout$.txt", "COM0", "lpt0.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹"] {
+        for name in ["CONIN$", "conout$.txt", "COM0", "lpt0.txt", "COM¹", "lpt².log", "COM³.txt", "LPT¹", "conın$.txt"] {
             assert_eq!(validate(name), Err(RenameError::Reserved), "{name}");
         }
         for name in ["COM10", "CONSOLE", "COM¹0"] {

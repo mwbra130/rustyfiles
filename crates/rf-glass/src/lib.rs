@@ -586,9 +586,17 @@ pub(crate) fn extras_snapshot() -> BTreeSet<isize> {
 }
 
 /// Applies or lifts the display-affinity exclusion on every registered window.
+///
+/// It is lifted only from a window that has it. WHY: most registered windows are hidden popups, and with the session backend none of them
+/// has the exclusion. `SetWindowDisplayAffinity` on a hidden window brings its shadow back on the screen, also when it changes nothing
+/// (measured on Windows 11 build 26300: 96 of 96 hidden windows). The hover card's shadow then stood alone, over every program (issue 8213).
 fn apply_extras(exclude: bool) {
     for h in extras_snapshot() {
-        let _ = set_affinity(h, exclude);
+        if exclude {
+            let _ = set_affinity(h, true);
+        } else {
+            clear_affinity(h);
+        }
     }
 }
 

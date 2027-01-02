@@ -304,8 +304,8 @@ impl Query {
 }
 
 /// Whether a query is one the search answers (design 3.2, 3.7): two letters or more, and a word that is not a little word or a
-/// verb of wanting ("d", "how do i" and "turn off" are not). The window shows nothing for the others, neither results nor "no
-/// setting matches", and dims no category.
+/// verb of wanting ("d", "how do i" and "turn off" are not), or one such verb of a single word alone ("hide"). The window shows
+/// nothing for the others, neither results nor "no setting matches", and dims no category.
 pub(crate) fn is_searchable(query: &str) -> bool {
     !parse(query).content.is_empty() && query.chars().filter(|c| c.is_alphanumeric() || *c == '^').count() >= 2
 }
@@ -314,6 +314,8 @@ fn parse(q: &str) -> Query {
     let at = tokens_at(q);
     let toks: Vec<String> = at.iter().map(|(_, w)| w.clone()).collect();
     let mut out = Query { raw: toks.join(" "), ..Default::default() };
+    // where the last verb stands, for a query that holds nothing else
+    let mut verb_at = 0;
     let mut i = 0;
     'next: while i < toks.len() {
         for (verb, off) in INTENTS {
@@ -321,6 +323,7 @@ fn parse(q: &str) -> Query {
                 out.words.push(verb.join(" "));
                 out.intent_words.extend(verb.iter().map(|v| v.to_string()));
                 out.offish |= off;
+                verb_at = i;
                 i += verb.len();
                 continue 'next;
             }
@@ -337,6 +340,11 @@ fn parse(q: &str) -> Query {
             out.words.push(toks[i].clone());
         }
         i += 1;
+    }
+    // ("hide" and nothing else: the verb is the word that is meant)
+    if out.content.is_empty() && out.intent_words.len() == 1 {
+        out.shown.push(q[at[verb_at].0.clone()].trim_end_matches('.').to_string());
+        out.content.append(&mut out.intent_words);
     }
     out
 }
@@ -971,7 +979,7 @@ impl Index {
 
     /// The settings that match `query`, best first (design 3.2): the tiers, then inside a tier the order of [`Hit`], then the
     /// FAQ rank, then the shorter title; those found only through their page keep the pages' order. Nothing for a query of one
-    /// letter, or of little words and verbs only ("how do i").
+    /// letter, or of little words and verbs only ("how do i"), other than one verb alone ("hide").
     pub(crate) fn search(&self, query: &str) -> Vec<Hit> {
         if !is_searchable(query) {
             return Vec::new();
@@ -1373,6 +1381,26 @@ mod tests {
             // (a problem phrase shows its sentence)
             assert!(matches!(search(docs, "One bar setting does not work")[0].why, Why::Problem(s) if !s.is_empty()));
         });
+    }
+
+    /// A verb alone is the word that is meant: "hide" showed an empty page, neither results nor "no setting matches", while a score of
+    /// settings have it in their title. In a longer query it still says nothing about which setting is meant.
+    #[test]
+    fn a_verb_alone_finds_the_settings_that_hold_it() {
+        in_lang(Lang::En, |docs| {
+            for q in ["hide", "Hide ", "hide.", "how do i hide"] {
+                assert!(is_searchable(q), "{q:?}");
+                let found: Vec<&str> = search(docs, q).iter().map(|h| docs[h.index].title.as_str()).collect();
+                assert!(found.contains(&t("Dock'u otomatik gizle")), "{q:?}: {found:?}");
+                let top = &found[..10.min(found.len())];
+                assert!(top.len() == 10 && top.iter().all(|f| f.to_lowercase().contains("hid")), "{q:?}: {top:?}");
+            }
+            for q in ["turn off", "hide show", "get rid of"] {
+                assert!(!is_searchable(q), "{q:?}");
+            }
+            assert_eq!(first(docs, "hide dock").as_deref(), Some(t("Dock'u otomatik gizle")));
+        });
+        in_lang(Lang::Tr, |docs| assert!(search(docs, "gizle").iter().any(|h| docs[h.index].title == "Dock'u otomatik gizle")));
     }
 
     /// Design 3.9: little words alone, one letter, or nothing find nothing; every setting is found first by its own title, in

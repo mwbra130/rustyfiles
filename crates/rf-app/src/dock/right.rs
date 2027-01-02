@@ -631,21 +631,26 @@ impl RightIsland {
         self.clock_measure = Some((self.lines.time.clone(), self.lines.date.clone(), font, w));
     }
 
+    fn show_bell(&self, cx: &App) -> bool {
+        self.content.bell && !hide_bell_on(cx)
+    }
+
     /// The width the content needs now (logical px). The primary monitor's: the symbols, the clock and the bell, and the tray strip's
     /// room; a secondary monitor's: the clock and, when there is room, the bell.
     fn wanted_width(&self, cx: &App) -> f32 {
+        let bell = self.show_bell(cx);
         if super::host::vertical(cx) {
             let buttons = self.status_buttons(cx).len();
             let status = plan::status_block(buttons);
             // (the clock's length along the edge is its packed lines' height, never less than the horizontal block's, issue 1932)
             let clock = plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H);
-            return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
+            return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         let clock_w = self.clock_width();
         if self.mon.is_home() {
-            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + if bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
-            plan::right_width_secondary(clock_w, self.content.bell)
+            plan::right_width_secondary(clock_w, bell)
         }
     }
 
@@ -813,23 +818,24 @@ impl RightIsland {
         let visible = shape.map_or(0, |s| s.visible);
         let has_chevron = shape.is_some_and(|s| s.chevron);
         let buttons = self.status_buttons(cx);
-        classify_home_hit(hit, visible, has_chevron, &buttons, for_menu)
+        classify_home_hit(hit, visible, has_chevron, &buttons, self.show_bell(cx), for_menu)
     }
 
     /// The boxes of the island's controls, dock units from its glass's top left corner (`empty.rs`).
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
+        let bell = self.show_bell(cx);
         if self.mon.is_home() {
-            let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
-            // the "Show desktop" strip after the bell (the last box), the island's full height
+            let mut c = super::empty::right_controls_with_bell(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx), bell);
+            // the "Show desktop" strip after the bell (or the clock when the bell is hidden), the island's full height
             if show_desktop_on(cx)
-                && let Some(bell) = c.last().copied()
+                && let Some(last) = c.last().copied()
             {
-                c.push([bell[0] + bell[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]);
+                c.push([last[0] + last[2] + plan::RIGHT_GAP, 0.0, plan::SHOW_DESKTOP_W + plan::SIDE_PAD, super::host::side_height_on(self.mon, cx)]);
             }
             c
         } else {
-            super::empty::right_controls_secondary(clock_width, self.content.bell)
+            super::empty::right_controls_secondary(clock_width, bell)
         }
     }
 
@@ -882,12 +888,13 @@ impl RightIsland {
         let logical = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, edge);
         let unit = super::host::side_unit_on(self.mon, cx)?;
         let clock_w = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
+        let bell = self.show_bell(cx);
         let (controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
             let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
-            (super::empty::right_controls_with(clock_w, shape, self.tray_extra, &self.status_widths(cx)), cells)
+            (super::empty::right_controls_with_bell(clock_w, shape, self.tray_extra, &self.status_widths(cx), bell), cells)
         } else {
-            (super::empty::right_controls_secondary(clock_w, self.content.bell), 0)
+            (super::empty::right_controls_secondary(clock_w, bell), 0)
         };
         let buttons = self.status_buttons(cx);
         let clock_ix = if self.mon.is_home() { first_button + buttons.len() } else { 0 };
@@ -912,7 +919,7 @@ impl RightIsland {
             ),
             OwnTip::Clock => (clock_ix, rf_win::dock::clock::long_date().unwrap_or_else(|| self.lines.date.clone())),
             OwnTip::Bell => (clock_ix + 1, crate::t!("Bildirimler").to_string()),
-            OwnTip::ShowDesktop => (clock_ix + 2, crate::t!("Masaüstünü göster").to_string()),
+            OwnTip::ShowDesktop => (clock_ix + 1 + usize::from(bell), crate::t!("Masaüstünü göster").to_string()),
         };
         let b = match (which, controls.get(ix).copied()) {
             (_, Some(b)) => b,
@@ -1329,6 +1336,11 @@ pub fn clock_lines(seconds: bool, cx: &App) -> ClockLines {
 
 fn without_date(lines: ClockLines, hide_date: bool) -> ClockLines {
     if hide_date { ClockLines { date: String::new(), ..lines } } else { lines }
+}
+
+/// The setting to hide the notification bell on the Dock (issue 8332).
+fn hide_bell_on(cx: &App) -> bool {
+    cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_hide_bell)
 }
 
 /// The setting "Masaüstünü göster şeridi" (issue 127).
@@ -2316,7 +2328,7 @@ impl Render for RightIsland {
                     d.child(div().when(!vertical, |d| d.ml(px(plan::RIGHT_SEP_GAP * k)).w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).h(px(plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.mt(px(plan::RIGHT_SEP_GAP * k)).h(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).w(px(plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
                 })
                 .child(clock)
-                .when(self.content.bell, |d| {
+                .when(self.show_bell(cx), |d| {
                     d.child(
                         div()
                             .id("dock-bell-tip")
@@ -2351,14 +2363,14 @@ impl Render for RightIsland {
 /// Classifies a hit control index on the home right island into its menu spot.
 /// The tray overflow chevron opens the full glass menu on right-click (`for_menu = true`) since it has no right-click action of its
 /// own, while returning `None` for left double-clicks (`for_menu = false`) so rapidly toggling the overflow panel never triggers Show desktop.
-fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons: &[Status], for_menu: bool) -> Option<super::island_menu::Spot> {
+fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons: &[Status], bell: bool, for_menu: bool) -> Option<super::island_menu::Spot> {
     use super::island_menu::Spot;
     let cells = visible_tray + usize::from(has_chevron);
     match hit.checked_sub(cells) {
         None => (for_menu && has_chevron && hit == visible_tray).then_some(Spot::Glass),
         Some(i) if i < buttons.len() => Some(Spot::Status(buttons[i])),
         Some(i) if i == buttons.len() => Some(Spot::Clock),
-        Some(i) if i == buttons.len() + 1 => Some(Spot::Bell),
+        Some(i) if bell && i == buttons.len() + 1 => Some(Spot::Bell),
         // (the "Show desktop" strip)
         Some(_) => for_menu.then_some(Spot::Glass),
     }
@@ -2457,16 +2469,18 @@ mod tests {
         use super::super::island_menu::Spot;
         let buttons = [Status::Network, Status::Volume];
         // 2 visible tray icons (indices 0, 1) + chevron (index 2)
-        assert_eq!(super::classify_home_hit(0, 2, true, &buttons, true), None, "tray icon keeps its own app menu");
-        assert_eq!(super::classify_home_hit(1, 2, true, &buttons, true), None, "tray icon keeps its own app menu");
-        assert_eq!(super::classify_home_hit(2, 2, true, &buttons, true), Some(Spot::Glass), "chevron right-click opens full dock menu");
-        assert_eq!(super::classify_home_hit(2, 2, true, &buttons, false), None, "chevron double-click must not toggle show desktop");
-        assert_eq!(super::classify_home_hit(3, 2, true, &buttons, true), Some(Spot::Status(Status::Network)));
-        assert_eq!(super::classify_home_hit(4, 2, true, &buttons, true), Some(Spot::Status(Status::Volume)));
-        assert_eq!(super::classify_home_hit(5, 2, true, &buttons, true), Some(Spot::Clock));
-        assert_eq!(super::classify_home_hit(6, 2, true, &buttons, true), Some(Spot::Bell));
-        assert_eq!(super::classify_home_hit(7, 2, true, &buttons, true), Some(Spot::Glass), "show desktop strip");
-        assert_eq!(super::classify_home_hit(7, 2, true, &buttons, false), None, "the strip already toggles on click");
+        assert_eq!(super::classify_home_hit(0, 2, true, &buttons, true, true), None, "tray icon keeps its own app menu");
+        assert_eq!(super::classify_home_hit(1, 2, true, &buttons, true, true), None, "tray icon keeps its own app menu");
+        assert_eq!(super::classify_home_hit(2, 2, true, &buttons, true, true), Some(Spot::Glass), "chevron right-click opens full dock menu");
+        assert_eq!(super::classify_home_hit(2, 2, true, &buttons, true, false), None, "chevron double-click must not toggle show desktop");
+        assert_eq!(super::classify_home_hit(3, 2, true, &buttons, true, true), Some(Spot::Status(Status::Network)));
+        assert_eq!(super::classify_home_hit(4, 2, true, &buttons, true, true), Some(Spot::Status(Status::Volume)));
+        assert_eq!(super::classify_home_hit(5, 2, true, &buttons, true, true), Some(Spot::Clock));
+        assert_eq!(super::classify_home_hit(6, 2, true, &buttons, true, true), Some(Spot::Bell));
+        assert_eq!(super::classify_home_hit(7, 2, true, &buttons, true, true), Some(Spot::Glass), "show desktop strip");
+        assert_eq!(super::classify_home_hit(7, 2, true, &buttons, true, false), None, "the strip already toggles on click");
+        assert_eq!(super::classify_home_hit(6, 2, true, &buttons, false, true), Some(Spot::Glass), "without bell, slot after clock is show desktop strip");
+        assert_eq!(super::classify_home_hit(6, 2, true, &buttons, false, false), None, "without bell, strip already toggles on click");
     }
 
     #[test]

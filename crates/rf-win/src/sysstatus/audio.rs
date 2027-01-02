@@ -171,6 +171,16 @@ enum Msg {
     Default(String),
 }
 
+/// What a device burst keeps: further `Devices` coalesce into the one rebuild, a level is read again by the rebuild
+/// and a write waits in its slot, but the user's output choice and the preview sound are not the burst's to drop:
+/// they are kept, in order, and handled after the rebuild. Pure.
+fn kept_from_burst(msg: Msg) -> Option<Msg> {
+    match msg {
+        Msg::Default(_) | Msg::Feedback => Some(msg),
+        Msg::Devices | Msg::Level { .. } | Msg::Write => None,
+    }
+}
+
 struct Engine {
     hub: Hub<AudioSnapshot>,
     tx: Sender<Msg>,
@@ -421,12 +431,17 @@ fn run(flow: Flow, rx: Receiver<Msg>, tx: Sender<Msg>, hub: Hub<AudioSnapshot>, 
     // the mute is there because the volume went to 0 (`mute_with`)
     let mut muted_at_zero = false;
     hub.publish(snap.clone());
-    while let Ok(msg) = rx.recv() {
+    let mut pending: std::collections::VecDeque<Msg> = std::collections::VecDeque::new();
+    while let Some(msg) = pending.pop_front().or_else(|| rx.recv().ok()) {
         let mut feedback = false;
         match msg {
             Msg::Devices => {
-                // wait for the burst to end, keeping the last level that was reported meanwhile
-                while rx.recv_timeout(BURST).is_ok() {}
+                // wait for the burst to end; what the user asked for meanwhile is kept for after the rebuild
+                while let Ok(msg) = rx.recv_timeout(BURST) {
+                    if let Some(kept) = kept_from_burst(msg) {
+                        pending.push_back(kept);
+                    }
+                }
                 // (the old registration comes off first, then the new default output is attached)
                 drop(ep.take());
                 ep = Endpoint::attach(flow, &en, &tx);
@@ -623,6 +638,17 @@ mod tests {
         assert_eq!(mute_with(0.004, false), Some(true), "shown as 0 %");
         assert_eq!(mute_with(0.02, true), Some(false));
         assert_eq!(mute_with(0.5, false), None, "a mute the user asked for is not ours to take away");
+    }
+
+    #[test]
+    fn a_device_burst_keeps_the_users_choice_and_the_preview_sound() {
+        let kept: Vec<Msg> = [Msg::Devices, Msg::Default("headset".into()), Msg::Feedback, Msg::Devices, Msg::Level { volume: 0.5, muted: false }, Msg::Write]
+            .into_iter()
+            .filter_map(kept_from_burst)
+            .collect();
+        assert_eq!(kept.len(), 2, "the burst coalesces, the choice and the sound stay");
+        assert!(matches!(&kept[0], Msg::Default(id) if id == "headset"), "the choice first, as it came");
+        assert!(matches!(kept[1], Msg::Feedback));
     }
 
     #[test]
