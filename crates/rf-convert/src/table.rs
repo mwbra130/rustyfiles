@@ -130,16 +130,22 @@ impl Cell {
     /// strict on purpose: `007`, `+90 532…`, `1e5` and numbers of more than 15 digits are IDs and stay text (Excel would eat them).
     /// With `comma_decimal` (a `;` file, as Turkish Excel writes) `3,5` is a number as well.
     pub fn infer(field: &str, comma_decimal: bool) -> Cell {
+        Self::infer_typed(field, comma_decimal).unwrap_or_else(|| Cell::Text(field.to_string()))
+    }
+
+    /// The typed cell `field` stands for, or `None` when it is plain text. Builds no text cell, so a caller that
+    /// already owns the field can keep it, and a caller that only asks can ask cheaply.
+    fn infer_typed(field: &str, comma_decimal: bool) -> Option<Cell> {
         if field.is_empty() {
-            return Cell::Empty;
+            return Some(Cell::Empty);
         }
         for (b, word) in [(true, "TRUE"), (false, "FALSE")] {
             if field.eq_ignore_ascii_case(word) {
-                return if field == word { Cell::Bool(b) } else { Cell::BoolAs(b, field.to_string()) };
+                return Some(if field == word { Cell::Bool(b) } else { Cell::BoolAs(b, field.to_string()) });
             }
         }
         if let Some(d) = Stamp::parse(field) {
-            return if field == d.iso(' ') { Cell::Date(d) } else { Cell::DateAs(d, field.to_string()) };
+            return Some(if field == d.iso(' ') { Cell::Date(d) } else { Cell::DateAs(d, field.to_string()) });
         }
         let dotted;
         let s = if comma_decimal && field.matches(',').count() == 1 && !field.contains('.') {
@@ -155,18 +161,28 @@ impl Cell {
         };
         let all_digits = |x: &str| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit());
         if !all_digits(whole) || frac.is_some_and(|f| !all_digits(f)) || (whole.len() > 1 && whole.starts_with('0')) || whole.len() + frac.map_or(0, str::len) > 15 {
-            return Cell::Text(field.to_string());
+            return None;
         }
         if frac.is_none() && !s.starts_with("-0") {
             if let Ok(i) = s.parse::<i64>() {
-                return Cell::Int(i);
+                return Some(Cell::Int(i));
             }
         }
         match s.parse::<f64>() {
             // ("-0" and "-0.0" keep their sign as text: a number would lose it)
-            Ok(n) if n != 0.0 || !s.starts_with('-') => if frac.is_some_and(|f| f.ends_with('0')) { Cell::Decimal(n, s.to_string()) } else { Cell::Number(n) },
-            _ => Cell::Text(field.to_string()),
+            Ok(n) if n != 0.0 || !s.starts_with('-') => Some(if frac.is_some_and(|f| f.ends_with('0')) { Cell::Decimal(n, s.to_string()) } else { Cell::Number(n) }),
+            _ => None,
         }
+    }
+
+    /// [`Cell::infer`] for a field the caller owns: plain text keeps that very string instead of a copy of it.
+    pub(crate) fn infer_owned(field: String, comma_decimal: bool) -> Cell {
+        Self::infer_typed(&field, comma_decimal).unwrap_or(Cell::Text(field))
+    }
+
+    /// Whether a text cell would be read back as a number, a date or a truth value, in either decimal mark.
+    pub(crate) fn looks_typed(field: &str) -> bool {
+        Self::infer_typed(field, false).is_some() || Self::infer_typed(field, true).is_some()
     }
 }
 
@@ -363,8 +379,55 @@ fn float_cell(f: f64) -> Cell {
 /// `1.1 + 2.2` is stored as 3.3000000000000003, and Excel shows its first 15 digits: 3.3. The same here when that drops a tail of
 /// zeros or nines; a number that uses its digits (a third, pi) and a whole one (a long ID) keep them all.
 pub fn without_noise(f: f64) -> f64 {
-    let short = format!("{f:.14e}").parse().unwrap_or(f);
-    if f.fract() != 0.0 && number_text(short).len() + 2 < number_text(f).len() { short } else { f }
+    if f.fract() == 0.0 {
+        return f;
+    }
+    // (the short form written into a stack buffer: no string is built for a cell that keeps its digits)
+    let mut buf = [0u8; 32];
+    let mut len = 0usize;
+    {
+        use std::fmt::Write as _;
+        struct Stack<'a> {
+            buf: &'a mut [u8],
+            len: &'a mut usize,
+        }
+        impl std::fmt::Write for Stack<'_> {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                let end = *self.len + text.len();
+                if end > self.buf.len() {
+                    return Err(std::fmt::Error);
+                }
+                self.buf[*self.len..end].copy_from_slice(text.as_bytes());
+                *self.len = end;
+                Ok(())
+            }
+        }
+        let mut stack = Stack { buf: &mut buf, len: &mut len };
+        if write!(stack, "{f:.14e}").is_err() {
+            len = 0;
+        }
+    }
+    let short = std::str::from_utf8(&buf[..len]).ok().and_then(|t| t.parse().ok()).unwrap_or(f);
+    if number_text_len(short) + 2 < number_text_len(f) { short } else { f }
+}
+
+/// How long [`number_text`] would be, counted without building it.
+fn number_text_len(n: f64) -> usize {
+    struct Count(usize);
+    impl std::fmt::Write for Count {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 += text.len();
+            Ok(())
+        }
+    }
+    use std::fmt::Write as _;
+    let mut count = Count(0);
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        let _ = write!(count, "{}", n as i64);
+    } else {
+        let _ = write!(count, "{n}");
+    }
+    count.0
 }
 
 /// The time of an ODS cell (`PT13H30M00S`) as `excel_date` writes one: `13:30:00`, hours past 24 counted. `None` for what is no such text.
@@ -427,10 +490,24 @@ pub fn parse_csv(bytes: &[u8], forced: Option<char>) -> Result<Vec<Vec<Cell>>> {
     let records = split_csv(text, sep);
     // `1.234` in a `;` file is 1234 where the comma is the decimal mark, and Excel would get a thousandth of it. It is a number only
     // when the file shows that its decimal mark is the point (`2.5`); else it stays the text it is, as `1.234,56` does.
-    let decimals = |mark: char| records.iter().flatten().any(|(f, quoted)| !*quoted && f.contains(mark) && !is_grouped(f) && Cell::infer(f, true).is_number());
+    let decimals = |mark: char| records.iter().flatten().any(|(f, quoted)| !*quoted && f.contains(mark) && !is_grouped(f) && Cell::infer_typed(f, true).is_some_and(|c| c.is_number()));
     let grouped_is_text = comma_decimal && (decimals(',') || !decimals('.'));
-    let cell = |f: &str| if grouped_is_text && is_grouped(f) { Cell::Text(f.to_string()) } else { Cell::infer(f, comma_decimal) };
-    let mut rows: Vec<Vec<Cell>> = records.into_iter().map(|r| r.iter().map(|(f, quoted)| if *quoted { quoted_cell(f) } else { cell(f) }).collect()).collect();
+    let mut rows: Vec<Vec<Cell>> = records
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|(f, quoted)| {
+                    if quoted {
+                        if f.is_empty() { Cell::Empty } else { Cell::Text(f) }
+                    } else if grouped_is_text && is_grouped(&f) {
+                        Cell::Text(f)
+                    } else {
+                        Cell::infer_owned(f, comma_decimal)
+                    }
+                })
+                .collect()
+        })
+        .collect();
     // (the blank lines at the end are no rows)
     while rows.last().is_some_and(|r| r.iter().all(Cell::is_empty)) {
         rows.pop();
@@ -444,15 +521,11 @@ fn is_grouped(f: &str) -> bool {
     f.strip_prefix('-').unwrap_or(f).split_once('.').is_some_and(|(w, g)| (1..=3).contains(&w.len()) && !w.starts_with('0') && g.len() == 3 && digits(w) && digits(g))
 }
 
-/// A quoted field is text: `"007"`, `"2024-05-01"` were quoted by someone who meant text; an empty `""` stays empty.
-fn quoted_cell(f: &str) -> Cell {
-    if f.is_empty() { Cell::Empty } else { Cell::Text(f.to_string()) }
-}
-
 /// The separator the first lines use most, evenly: the one with the highest count that is the same in the first lines.
 fn guess_separator(text: &str) -> char {
     // (`1,5;2,5`: the commas are decimal ones when each stands between two digits and there are semicolons too)
-    let head: String = text.chars().take(64 * 1024).collect();
+    let head_end = text.char_indices().nth(64 * 1024).map_or(text.len(), |(i, _)| i);
+    let head = &text[..head_end];
     let b = head.as_bytes();
     let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
     let decimals = head.contains(';') && head.match_indices(',').all(|(i, _)| i > 0 && digit(i - 1) && digit(i + 1));
@@ -463,7 +536,7 @@ fn guess_separator(text: &str) -> char {
         if sep == ',' && decimals {
             continue;
         }
-        let counts: Vec<usize> = split_csv(text.get(..text.len().min(64 * 1024)).unwrap_or(text), sep).into_iter().take(20).map(|r| r.len()).collect();
+        let counts: Vec<usize> = csv_field_counts(text.get(..text.len().min(64 * 1024)).unwrap_or(text), sep, 20);
         let first = counts.first().copied().unwrap_or(1);
         // (a separator splits every line into the same number of fields)
         let even = counts.iter().filter(|&&c| c == first).count();
@@ -478,6 +551,60 @@ fn guess_separator(text: &str) -> char {
         }
     }
     if best.1 > 0 { best.0 } else { below_title.0 }
+}
+
+/// How many fields each of the first `most` records of `text` has, split as [`split_csv`] splits them, without
+/// building any field. The separator guess only ever counts.
+fn csv_field_counts(text: &str, sep: char, most: usize) -> Vec<usize> {
+    let mut counts = Vec::new();
+    let mut fields = 1usize;
+    let mut field_empty = true;
+    let mut quoted = false;
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field_empty = false;
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field_empty = false;
+            }
+            continue;
+        }
+        match c {
+            '"' if field_empty && !quoted => {
+                in_quotes = true;
+                quoted = true;
+            }
+            c if c == sep => {
+                fields += 1;
+                field_empty = true;
+                quoted = false;
+            }
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                counts.push(fields);
+                if counts.len() >= most {
+                    return counts;
+                }
+                fields = 1;
+                field_empty = true;
+                quoted = false;
+            }
+            _ => field_empty = false,
+        }
+    }
+    if !field_empty || quoted || fields > 1 {
+        counts.push(fields);
+    }
+    counts
 }
 
 /// The records of `text` split at `sep` outside quotes: each field and whether it was quoted. A quote inside a quoted field is
@@ -591,35 +718,70 @@ impl<'de> serde::Deserialize<'de> for Node {
 
 impl Node {
     /// The value written as JSON again (a nested array or object in a cell keeps its shape as text).
-    fn json(&self) -> String {
+    /// The value written as JSON again into `out`, in one pass however deep it nests.
+    fn write_json(&self, out: &mut String) {
+        use std::fmt::Write as _;
         match self {
-            Node::Null => "null".into(),
-            Node::Bool(b) => b.to_string(),
-            Node::Int(i) => i.to_string(),
-            Node::Number(n) => serde_json::Number::from_f64(*n).map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
-            Node::Big(s) => s.clone(),
-            Node::Str(s) => serde_json::to_string(s).unwrap_or_default(),
-            Node::Array(v) => format!("[{}]", v.iter().map(Node::json).collect::<Vec<_>>().join(",")),
+            Node::Null => out.push_str("null"),
+            Node::Bool(b) => {
+                let _ = write!(out, "{b}");
+            }
+            Node::Int(i) => {
+                let _ = write!(out, "{i}");
+            }
+            Node::Number(n) => match serde_json::Number::from_f64(*n) {
+                Some(n) => {
+                    let _ = write!(out, "{n}");
+                }
+                None => out.push_str("null"),
+            },
+            Node::Big(s) => out.push_str(s),
+            Node::Str(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
+            Node::Array(v) => {
+                out.push('[');
+                for (i, n) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    n.write_json(out);
+                }
+                out.push(']');
+            }
             Node::Object(v) => {
-                format!("{{{}}}", v.iter().map(|(k, n)| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), n.json())).collect::<Vec<_>>().join(","))
+                out.push('{');
+                for (i, (k, n)) in v.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                    out.push(':');
+                    n.write_json(out);
+                }
+                out.push('}');
             }
         }
     }
 
-    fn cell(&self) -> Cell {
+    fn cell(self) -> Cell {
         match self {
             Node::Null => Cell::Empty,
-            Node::Bool(b) => Cell::Bool(*b),
-            Node::Int(i) => Cell::Int(*i),
-            Node::Number(n) if n.is_finite() => Cell::Number(*n),
+            Node::Bool(b) => Cell::Bool(b),
+            Node::Int(i) => Cell::Int(i),
+            Node::Number(n) if n.is_finite() => Cell::Number(n),
             Node::Number(n) => Cell::Text(n.to_string()),
-            Node::Big(s) => Cell::Text(s.clone()),
+            Node::Big(s) => Cell::Text(s),
             // (a string stays text, even when it reads like a number: JSON said so; an ISO date is the one exception, JSON has no date
             // type and this is how a date goes through it)
-            Node::Str(s) if Stamp::parse(s).is_some() => Stamp::parse(s).map(Cell::Date).unwrap_or(Cell::Empty),
-            Node::Str(s) if s.is_empty() => Cell::Empty,
-            Node::Str(s) => Cell::Text(s.clone()),
-            nested => Cell::Text(nested.json()),
+            Node::Str(s) => match Stamp::parse(&s) {
+                Some(d) => Cell::Date(d),
+                None if s.is_empty() => Cell::Empty,
+                None => Cell::Text(s),
+            },
+            nested => {
+                let mut text = String::new();
+                nested.write_json(&mut text);
+                Cell::Text(text)
+            }
         }
     }
 }
@@ -646,23 +808,24 @@ fn rows_of(node: Node) -> Result<Vec<Vec<Cell>>> {
         _ => bail!("the JSON is no table: it is not a list of rows"),
     };
     if items.iter().all(|n| matches!(n, Node::Array(_))) {
-        return Ok(items.into_iter().map(|n| if let Node::Array(v) = n { v.iter().map(Node::cell).collect() } else { Vec::new() }).collect());
+        return Ok(items.into_iter().map(|n| if let Node::Array(v) = n { v.into_iter().map(Node::cell).collect() } else { Vec::new() }).collect());
     }
     if items.iter().all(|n| matches!(n, Node::Object(_))) {
+        // (each distinct key is copied once, for the heading row it ends in; the sets only borrow)
         let mut keys: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for n in &items {
             if let Node::Object(fields) = n {
                 for (k, _) in fields {
-                    if seen.insert(k.clone()) {
+                    if seen.insert(k.as_str()) {
                         keys.push(k.clone());
                     }
                 }
             }
         }
         let index: std::collections::HashMap<&str, usize> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
-        let mut rows = vec![keys.iter().map(|k| Cell::Text(k.clone())).collect::<Vec<_>>()];
-        for n in &items {
+        let mut rows = vec![Vec::new()];
+        for n in items {
             let mut row = vec![Cell::Empty; keys.len()];
             if let Node::Object(fields) = n {
                 for (k, v) in fields {
@@ -671,6 +834,7 @@ fn rows_of(node: Node) -> Result<Vec<Vec<Cell>>> {
             }
             rows.push(row);
         }
+        rows[0] = keys.into_iter().map(Cell::Text).collect();
         return Ok(rows);
     }
     if items.iter().any(|n| matches!(n, Node::Array(_) | Node::Object(_))) {
@@ -678,7 +842,7 @@ fn rows_of(node: Node) -> Result<Vec<Vec<Cell>>> {
     }
     // plain values: one column
     let mut rows = vec![vec![Cell::Text("value".into())]];
-    rows.extend(items.iter().map(|n| vec![n.cell()]));
+    rows.extend(items.into_iter().map(|n| vec![n.cell()]));
     Ok(rows)
 }
 

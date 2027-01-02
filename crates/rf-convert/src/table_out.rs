@@ -10,24 +10,38 @@ use crate::table::{Cell, Sheet, Workbook};
 /// wants them (Turkish, German): it reads `3.5` as the third of May.
 pub fn csv(sheet: &Sheet, sep: char) -> Vec<u8> {
     let width = sheet.width();
-    let mut out = String::from('\u{feff}');
+    let mut out = String::with_capacity(3 + sheet.rows.len().saturating_mul(width.saturating_mul(8).saturating_add(2)));
+    out.push('\u{feff}');
     for row in &sheet.rows {
         for i in 0..width {
             if i > 0 {
                 out.push(sep);
             }
             let Some(cell) = row.get(i) else { continue };
-            let mut text = cell.text();
+            // (a text cell is written from the string it already holds, not a copy of it)
+            let mut text: std::borrow::Cow<'_, str> = match cell {
+                Cell::Text(t) | Cell::Decimal(_, t) | Cell::BoolAs(_, t) | Cell::DateAs(_, t) => std::borrow::Cow::Borrowed(t),
+                Cell::Empty => std::borrow::Cow::Borrowed(""),
+                Cell::Bool(b) => std::borrow::Cow::Borrowed(if *b { "TRUE" } else { "FALSE" }),
+                other => std::borrow::Cow::Owned(other.text()),
+            };
             // (alone in its row, its comma would be taken for the separator: quoted, Excel still reads the number)
             let mut alone = false;
-            if sep == ';' && matches!(cell, Cell::Number(_) | Cell::Decimal(..)) {
-                text = text.replace('.', ",");
-                alone = width == 1 && text.contains(',');
+            if sep == ';' && matches!(cell, Cell::Number(_) | Cell::Decimal(..)) && text.contains('.') {
+                text = std::borrow::Cow::Owned(text.replace('.', ","));
+                alone = width == 1;
             }
-            let looks_typed = matches!(cell, Cell::Text(t) if !matches!(Cell::infer(t, false), Cell::Text(_)) || !matches!(Cell::infer(t, true), Cell::Text(_)));
+            let looks_typed = matches!(cell, Cell::Text(t) if Cell::looks_typed(t));
             if looks_typed || alone || text.contains([sep, '"', '\r', '\n']) || text.starts_with(' ') || text.ends_with(' ') {
                 out.push('"');
-                out.push_str(&text.replace('"', "\"\""));
+                // (quotes are doubled in place; a field with none is copied once, as it stands)
+                let mut rest = &*text;
+                while let Some(at) = rest.find('"') {
+                    out.push_str(&rest[..=at]);
+                    out.push('"');
+                    rest = &rest[at + 1..];
+                }
+                out.push_str(rest);
                 out.push('"');
             } else {
                 out.push_str(&text);
@@ -51,20 +65,33 @@ pub fn json(sheet: &Sheet, compact: bool) -> Vec<u8> {
         }
         let base = key.clone();
         let mut n = 2;
-        while !used.insert(key.clone()) {
+        while used.contains(&key) {
             key = format!("{base} ({n})");
             n += 1;
         }
+        used.insert(key.clone());
         keys.push(key);
     }
-    let value = |c: &Cell| -> String {
+    let value = |c: &Cell, out: &mut String| {
+        use std::fmt::Write as _;
         match c {
-            Cell::Empty => "null".into(),
-            Cell::Text(s) => serde_json::to_string(s).unwrap_or_default(),
-            Cell::Int(i) => i.to_string(),
-            Cell::Number(n) | Cell::Decimal(n, _) => serde_json::Number::from_f64(*n).map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
-            Cell::Bool(b) | Cell::BoolAs(b, _) => b.to_string(),
-            Cell::Date(d) | Cell::DateAs(d, _) => format!("\"{}\"", d.iso('T')),
+            Cell::Empty => out.push_str("null"),
+            Cell::Text(s) => out.push_str(&serde_json::to_string(s).unwrap_or_default()),
+            Cell::Int(i) => {
+                let _ = write!(out, "{i}");
+            }
+            Cell::Number(n) | Cell::Decimal(n, _) => match serde_json::Number::from_f64(*n) {
+                Some(n) => {
+                    let _ = write!(out, "{n}");
+                }
+                None => out.push_str("null"),
+            },
+            Cell::Bool(b) | Cell::BoolAs(b, _) => {
+                let _ = write!(out, "{b}");
+            }
+            Cell::Date(d) | Cell::DateAs(d, _) => {
+                let _ = write!(out, "\"{}\"", d.iso('T'));
+            }
         }
     };
     let quoted_keys: Vec<String> = keys.iter().map(|k| serde_json::to_string(k).unwrap_or_default()).collect();
@@ -91,7 +118,10 @@ pub fn json(sheet: &Sheet, compact: bool) -> Vec<u8> {
             out.push_str(ind2);
             out.push_str(key);
             out.push_str(if compact { ":" } else { ": " });
-            out.push_str(&row.get(i).map(&value).unwrap_or_else(|| "null".into()));
+            match row.get(i) {
+                Some(c) => value(c, &mut out),
+                None => out.push_str("null"),
+            }
         }
         out.push_str(nl);
         out.push_str(ind1);
@@ -159,7 +189,21 @@ pub fn html(sheet: &Sheet, title: &str) -> Vec<u8> {
 /// A GitHub-flavoured Markdown table: the first row is the header, a column of numbers is aligned right.
 pub fn markdown(sheet: &Sheet) -> Vec<u8> {
     let width = sheet.width().max(1);
-    let cell = |c: &Cell| crate::text::escape_markdown(&c.text()).replace('\r', "").replace('\n', "<br>");
+    let cell = |c: &Cell| {
+        let escaped = crate::text::escape_markdown(&c.text());
+        if !escaped.contains(['\r', '\n']) {
+            return escaped;
+        }
+        let mut out = String::with_capacity(escaped.len());
+        for ch in escaped.chars() {
+            match ch {
+                '\r' => {}
+                '\n' => out.push_str("<br>"),
+                ch => out.push(ch),
+            }
+        }
+        out
+    };
     let line = |row: &[Cell]| -> String {
         let cells: Vec<String> = (0..width).map(|i| row.get(i).map(&cell).unwrap_or_default()).collect();
         format!("| {} |\n", cells.join(" | "))
@@ -167,12 +211,18 @@ pub fn markdown(sheet: &Sheet) -> Vec<u8> {
     let mut out = String::new();
     let empty: Vec<Cell> = Vec::new();
     out.push_str(&line(sheet.rows.first().unwrap_or(&empty)));
-    let aligns: Vec<&str> = (0..width)
-        .map(|i| {
-            let body: Vec<&Cell> = sheet.rows.iter().skip(1).filter_map(|r| r.get(i)).filter(|c| !c.is_empty()).collect();
-            if !body.is_empty() && body.iter().all(|c| c.is_number()) { "---:" } else { "---" }
-        })
-        .collect();
+    // (one pass over the body rows settles every column: seen a cell, and every cell seen a number)
+    let mut seen = vec![false; width];
+    let mut all_number = vec![true; width];
+    for row in sheet.rows.iter().skip(1) {
+        for (i, c) in row.iter().enumerate().take(width) {
+            if !c.is_empty() {
+                seen[i] = true;
+                all_number[i] &= c.is_number();
+            }
+        }
+    }
+    let aligns: Vec<&str> = (0..width).map(|i| if seen[i] && all_number[i] { "---:" } else { "---" }).collect();
     out.push_str(&format!("| {} |\n", aligns.join(" | ")));
     for row in sheet.rows.iter().skip(1) {
         out.push_str(&line(row));
@@ -290,29 +340,33 @@ fn xml_escape(s: &str) -> String {
 /// Text for a `text:p`: a run of spaces and a tab are written the way ODS keeps them.
 fn ods_text(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '\t' => {
-                out.push_str("<text:tab/>");
-                i += 1;
-            }
+    let mut chars = line.chars().peekable();
+    let mut first = true;
+    while let Some(c) = chars.next() {
+        match c {
+            '\t' => out.push_str("<text:tab/>"),
             ' ' => {
-                let run = chars[i..].iter().take_while(|&&c| c == ' ').count();
+                let mut run = 1usize;
+                while chars.peek() == Some(&' ') {
+                    chars.next();
+                    run += 1;
+                }
                 // (one space between words is plain; any other run, or a space at the start, is counted)
-                if run == 1 && i > 0 {
+                if run == 1 && !first {
                     out.push(' ');
                 } else {
-                    out.push_str(&format!("<text:s text:c=\"{run}\"/>"));
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "<text:s text:c=\"{run}\"/>");
                 }
-                i += run;
             }
-            c => {
-                out.push_str(&xml_escape(&c.to_string()));
-                i += 1;
-            }
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
         }
+        first = false;
     }
     out
 }
