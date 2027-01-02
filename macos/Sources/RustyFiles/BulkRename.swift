@@ -29,6 +29,7 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     private let inputs: [RenameInput]
     private let existing: [String]
     private var outcomes: [RenameOutcome] = []
+    private var refreshSoon: DispatchWorkItem?
 
     private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 560), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
     private let modes = NSSegmentedControl()
@@ -215,7 +216,14 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
 
     @objc private func changed() { refresh() }
 
-    func controlTextDidChange(_ obj: Notification) { refresh() }
+    func controlTextDidChange(_ obj: Notification) {
+        // Typing waits for a short pause. A preview over every selected file and the
+        // whole folder does not need to run again at every letter.
+        refreshSoon?.cancel()
+        let work = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.refresh() } }
+        refreshSoon = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
 
     // MARK: table
 
@@ -256,6 +264,11 @@ final class BulkRenameSheet: NSObject, NSTableViewDataSource, NSTableViewDelegat
     @objc private func cancelled() { close() }
 
     @objc private func applied() {
+        if refreshSoon != nil {
+            refreshSoon?.cancel()
+            refreshSoon = nil
+            refresh()
+        }
         let pairs = zip(inputs, outcomes).filter { $0.0.name != $0.1.name }.map { RenameStep(from: $0.0.name, to: $0.1.name) }
         let steps = renamePlan(pairs: pairs)
         let dir = self.dir

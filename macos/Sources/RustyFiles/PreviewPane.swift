@@ -26,6 +26,7 @@ final class PreviewPane: FlippedView {
     private var shown: URL?
     private var properties: [(String, String)] = []
     private var generation = 0
+    private var slowWork: DispatchWorkItem?
     /// The file whose playback last stopped part way, and where (seconds): back on it, the
     /// player is put at that place, so Play goes on from there (issue 326). One for the app,
     /// as the pane of another tab or window may be the one that shows the file next.
@@ -212,17 +213,23 @@ final class PreviewPane: FlippedView {
         }
         setProperties(Self.quickProperties(url, folder: folder))
         if onlineOnly { needsLayout = true; return } // issue 7622: never run slowProperties on a dataless item
-        // the slow ones (folder contents, picture size, duration) come when they are known
+        // The slow ones come when they are known. A short wait first means arrowing
+        // through folders does not start a size walk for every folder passed.
         let gen = generation
-        DispatchQueue.global(qos: .userInitiated).async {
-            let more = Self.slowProperties(url, folder: folder)
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard gen == self.generation, !more.isEmpty else { return }
-                    self.setProperties(self.properties + more)
+        slowWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let more = Self.slowProperties(url, folder: folder)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, gen == self.generation, !more.isEmpty else { return }
+                        self.setProperties(self.properties + more)
+                    }
                 }
             }
         }
+        slowWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
         needsLayout = true
     }
 

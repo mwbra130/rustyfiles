@@ -219,6 +219,7 @@ final class StatusCenter {
 @MainActor
 final class StatusCenterView: FlippedView {
     private var rows: [StatusCardView] = []
+    private var shownStates: [UUID: StatusCenter.State] = [:]
     private let clear = PlainLinkButton(String(localized: "Clear finished"))
     var onResize: ((NSSize) -> Void)?
 
@@ -256,7 +257,16 @@ final class StatusCenterView: FlippedView {
             // a new card appears in its place (it fades in there)
             for (r, f) in zip(rows, frames()) where r.alphaValue == 0 { r.frame = f }
         }
-        rows.forEach { $0.needsDisplay = true; $0.needsLayout = true }
+        // Only a running card changes on a progress tick. Finished cards are drawn
+        // again when their state changes, not ten times a second.
+        for row in rows {
+            let state = row.card.state
+            if state == .running || shownStates[row.card.id] != state || row.alphaValue < 1 {
+                row.needsDisplay = true
+                row.needsLayout = true
+            }
+            shownStates[row.card.id] = state
+        }
         clear.isHidden = !cards.contains { $0.state != .running }
         guard animate, !leaving.isEmpty || rows.contains(where: { $0.alphaValue < 1 }) else {
             leaving.forEach { $0.removeFromSuperview() }

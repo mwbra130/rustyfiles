@@ -14,6 +14,7 @@ final class BookmarksBar: FlippedView {
     var current: (() -> URL?)?
 
     private var rects: [NSRect] = []
+    private var icons: [String] = []
     private var hovered: Int?
     private var dropHighlight = false
 
@@ -62,6 +63,9 @@ final class BookmarksBar: FlippedView {
     override func layout() {
         super.layout()
         var x: CGFloat = 8
+        // What each bookmark is gets asked once here. Drawing then reads the answer
+        // instead of asking the disk on every hover frame.
+        icons = Bookmarks.items.map { Self.resolvedIcon(for: $0) }
         rects = Bookmarks.items.map { b in
             let w = min(ceil((b.name as NSString).size(withAttributes: [.font: Self.font]).width), 180) + 16 + 6 + 16
             defer { x += w + 2 }
@@ -87,11 +91,12 @@ final class BookmarksBar: FlippedView {
         style.lineBreakMode = .byTruncatingTail
         for (i, b) in items.enumerated() where rects.indices.contains(i) {
             let r = rects[i]
+            if r.minX >= bounds.width { break }
             if hovered == i {
                 p.hover.setFill()
                 NSBezierPath(roundedRect: r, xRadius: Metrics.radius, yRadius: Metrics.radius).fill()
             }
-            Draw.icon(icon(b), in: NSRect(x: r.minX + 8, y: r.minY, width: 16, height: r.height), size: 14, color: p.textSecondary)
+            Draw.icon(icons.indices.contains(i) ? icons[i] : icon(b), in: NSRect(x: r.minX + 8, y: r.minY, width: 16, height: r.height), size: 14, color: p.textSecondary)
             let attrs: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: p.text, .paragraphStyle: style]
             let h = (b.name as NSString).size(withAttributes: attrs).height
             (b.name as NSString).draw(in: NSRect(x: r.minX + 8 + 16 + 6, y: r.midY - h / 2, width: r.width - 8 - 16 - 6 - 8, height: h), withAttributes: attrs)
