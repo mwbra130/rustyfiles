@@ -634,8 +634,9 @@ pub(crate) fn pick_confirmed(files: &[Listed], name: &str, target: &Path, args: 
     // No shortcut of that name starts this program so the rest are read by target alone.
     let mut exact: Vec<PathBuf> = Vec::new();
     let mut by_target: Vec<PathBuf> = Vec::new();
+    let matched: std::collections::HashSet<&PathBuf> = matches.iter().collect();
     for f in files.iter().rev() {
-        if matches.contains(&f.path) {
+        if matched.contains(&f.path) {
             continue;
         }
         let Some((t, a)) = resolve(&f.path) else { continue };
@@ -794,9 +795,36 @@ fn confirmed_shortcut(app: &App, files: Vec<Listed>) -> Option<PathBuf> {
         let parsing = app.parsing();
         let target = super::startapps::target_of(&parsing)?;
         let args = crate::apps_direct::arguments_of(&parsing).unwrap_or_default();
-        pick_confirmed(&files, &app.name, &target, &args, |p| crate::shortcut::resolve(p).ok().map(|i| (i.target, i.args)))
+        pick_confirmed(&files, &app.name, &target, &args, resolve_kept)
     })
     .flatten()
+}
+
+/// A shortcut's target and arguments, kept by the file's length and write time: confirming a drag whose
+/// name matches none or several shortcuts reads every shortcut through COM, and the next such drag read
+/// them all again. An edited shortcut misses by its fingerprint and is read in full. Pick rules unchanged.
+fn resolve_kept(p: &Path) -> Option<(PathBuf, String)> {
+    use std::collections::HashMap;
+    type Kept = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(PathBuf, String)>)>;
+    static CACHE: Mutex<Option<Kept>> = Mutex::new(None);
+    let meta = std::fs::metadata(p).ok();
+    let fingerprint = (meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok()));
+    if let Ok(cache) = CACHE.lock()
+        && let Some((len, modified, found)) = cache.as_ref().and_then(|c| c.get(p))
+        && *len == fingerprint.0
+        && *modified == fingerprint.1
+    {
+        return found.clone();
+    }
+    let found = crate::shortcut::resolve(p).ok().map(|i| (i.target, i.args));
+    if let Ok(mut cache) = CACHE.lock() {
+        let cache = cache.get_or_insert_with(HashMap::new);
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(p.to_path_buf(), (fingerprint.0, fingerprint.1, found.clone()));
+    }
+    found
 }
 
 /// A shortcut file for `app`, for a drag out of Start or "Create desktop shortcut": the Start menu's own shortcut for a classic app
