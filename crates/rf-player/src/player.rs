@@ -198,32 +198,32 @@ fn video_loop(s: &Shared, media: &Media) {
     }
 }
 
-/// `src` içindeki `from` kanallı araya karışık sesi `to` kanala çevirir.
-fn map_channels(src: &[f32], from: usize, to: usize) -> Vec<f32> {
+/// `src` içindeki `from` kanallı araya karışık sesi `to` kanala çevirir, `out` içine yazar.
+/// (The buffer is the caller's and is reused: a chunk arrives every few milliseconds while a preview plays.)
+fn map_channels(src: &[f32], from: usize, to: usize, out: &mut Vec<f32>) {
+    out.clear();
     if from == to || from == 0 {
-        return src.to_vec();
-    }
-    if to == 1 {
-        // one speaker gets what two would, both sides together: it got the left channel alone (#8586)
-        return map_channels(src, from, 2).chunks_exact(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+        out.extend_from_slice(src);
+        return;
     }
     let frames = src.len() / from;
-    let mut out = Vec::with_capacity(frames * to);
+    out.reserve(frames * to);
+    if to == 1 {
+        // one speaker gets what two would, both sides together: it got the left channel alone (#8586).
+        // Worked out directly, not by building the stereo chunk and averaging it afterwards.
+        for f in src.chunks_exact(from) {
+            let (left, right) = stereo_pair(f, from);
+            out.push((left + right) * 0.5);
+        }
+        return;
+    }
     for f in src.chunks_exact(from) {
         if from == 1 {
             out.extend(std::iter::repeat_n(f[0], to));
-        } else if to == 2 && from >= 6 {
-            // 5.1 → stereo (FL FR C LFE BL BR)
-            let k = std::f32::consts::FRAC_1_SQRT_2;
-            let norm = 1.0 / (1.0 + 2.0 * k);
-            out.push((f[0] + k * f[2] + k * f[4]) * norm);
-            out.push((f[1] + k * f[2] + k * f[5]) * norm);
-        } else if to == 2 && (from == 3 || from == 5) {
-            // 3.0 (FL FR C), 5.0 (FL FR C BL BR) → stereo
-            let k = std::f32::consts::FRAC_1_SQRT_2;
-            let (left, right, norm) = if from == 5 { (f[3], f[4], 1.0 / (1.0 + 2.0 * k)) } else { (0.0, 0.0, 1.0 / (1.0 + k)) };
-            out.push((f[0] + k * f[2] + k * left) * norm);
-            out.push((f[1] + k * f[2] + k * right) * norm);
+        } else if to == 2 {
+            let (left, right) = stereo_pair(f, from);
+            out.push(left);
+            out.push(right);
         } else if from == 5 && to >= 6 {
             // 5.0 → 5.1, 7.1: no LFE, and the device's comes before its surrounds
             out.extend([f[0], f[1], f[2], 0.0, f[3], f[4]]);
@@ -232,7 +232,22 @@ fn map_channels(src: &[f32], from: usize, to: usize) -> Vec<f32> {
             out.extend((0..to).map(|c| if c < from { f[c] } else { 0.0 }));
         }
     }
-    out
+}
+
+/// The stereo pair one frame of `from` channels (at least two) makes.
+fn stereo_pair(f: &[f32], from: usize) -> (f32, f32) {
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    if from >= 6 {
+        // 5.1 → stereo (FL FR C LFE BL BR)
+        let norm = 1.0 / (1.0 + 2.0 * k);
+        ((f[0] + k * f[2] + k * f[4]) * norm, (f[1] + k * f[2] + k * f[5]) * norm)
+    } else if from == 3 || from == 5 {
+        // 3.0 (FL FR C), 5.0 (FL FR C BL BR) → stereo
+        let (left, right, norm) = if from == 5 { (f[3], f[4], 1.0 / (1.0 + 2.0 * k)) } else { (0.0, 0.0, 1.0 / (1.0 + k)) };
+        ((f[0] + k * f[2] + k * left) * norm, (f[1] + k * f[2] + k * right) * norm)
+    } else {
+        (f[0], f[1])
+    }
 }
 
 fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
@@ -245,6 +260,8 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
     let mut anchor_at: Option<Instant> = None;
     let mut next_sample: i64 = 0;
     let mut pending: Vec<f32> = Vec::new();
+    // (how much of `pending` the sink has taken: a partial write used to drain the front and move the rest)
+    let mut pending_at = 0usize;
     let mut playing = false;
     let mut applied_volume = -1.0f32;
     sink.pause(true);
@@ -267,6 +284,7 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
         if let Some(t) = seek {
             sink.flush();
             pending.clear();
+            pending_at = 0;
             anchor = t;
             anchor_played = sink.played_frames();
             anchor_at = playing.then(Instant::now);
@@ -287,14 +305,15 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
         }
         if playing && let Some(mc) = audio_channels {
             loop {
-                if pending.is_empty() {
+                if pending_at >= pending.len() {
                     if next_sample as f64 / rate as f64 >= s.duration {
                         break;
                     }
                     match media.audio(next_sample, AUDIO_CHUNK, rate) {
                         Ok(a) => {
                             next_sample += (a.len() / mc.max(1)) as i64;
-                            pending = map_channels(&a, mc, out_ch);
+                            map_channels(&a, mc, out_ch, &mut pending);
+                            pending_at = 0;
                         }
                         Err(_) => break,
                     }
@@ -302,11 +321,13 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
                         break;
                     }
                 }
-                let w = sink.write(&pending);
-                pending.drain(..w * out_ch);
-                if !pending.is_empty() {
+                let w = sink.write(&pending[pending_at..]);
+                pending_at += w * out_ch;
+                if pending_at < pending.len() {
                     break;
                 }
+                pending.clear();
+                pending_at = 0;
             }
         }
         let mut pos = pos_now(&*sink, anchor_at, anchor, anchor_played).max(0.0);
@@ -331,5 +352,22 @@ fn clock_loop(s: &Shared, media: &Media, mut sink: Box<dyn AudioSink>) {
         // paused: the clock does not move, only a play or a seek wakes it (each read on the next
         // look); playing keeps the audio fed
         std::thread::sleep(Duration::from_millis(if playing || seek.is_some() { 4 } else { 20 }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_speaker_gets_the_average_of_the_stereo_pair() {
+        for from in 2..=8usize {
+            let src: Vec<f32> = (0..from * 4).map(|i| i as f32 / 7.0 - 1.0).collect();
+            let (mut stereo, mut mono) = (Vec::new(), vec![9.0; 3]);
+            map_channels(&src, from, 2, &mut stereo);
+            map_channels(&src, from, 1, &mut mono);
+            let want: Vec<f32> = stereo.chunks_exact(2).map(|f| (f[0] + f[1]) * 0.5).collect();
+            assert_eq!(mono, want, "{from} channels to one speaker");
+        }
     }
 }

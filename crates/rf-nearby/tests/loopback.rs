@@ -74,6 +74,12 @@ fn device(name: &str, auto_accept_trusted: bool) -> Device {
     Device { nearby, events: rx, inbox, _state: state }
 }
 
+/// The staging name of a top-level item that `from` sends.
+fn unfinished(name: &str, from: &Device) -> String {
+    let mark = &blake3::hash(from.nearby.fingerprint().as_bytes()).to_hex()[..8];
+    format!("{name}.{mark}{}", rf_nearby::PART)
+}
+
 fn addr(d: &Device) -> String {
     format!("127.0.0.1:{}", d.nearby.port())
 }
@@ -118,7 +124,7 @@ fn an_offer_is_asked_and_the_files_arrive_whole() {
     let file = src.path().join("single.txt");
     std::fs::write(&file, b"one file").unwrap();
 
-    let t = a.nearby.send_to_address(addr(&b), vec![top.to_string_lossy().into(), file.to_string_lossy().into()]).unwrap();
+    let t = a.nearby.send_to_address(addr(&b), vec![top.clone(), file.clone()]).unwrap();
     let Ev::Offer(offer) = next(&b.events) else { panic!("B was not asked") };
     assert_eq!((offer.from_name.as_str(), offer.trusted, offer.file_count), ("A", false, 4));
     assert_eq!(offer.names, vec!["project".to_string(), "single.txt".to_string()]);
@@ -150,7 +156,7 @@ fn a_file_that_shrank_after_the_offer_does_not_arrive_as_complete() {
     let src = tempfile::tempdir().unwrap();
     let file = src.path().join("report.txt");
     std::fs::write(&file, b"complete").unwrap();
-    let send = || a.nearby.send_to_address(addr(&b), vec![file.to_string_lossy().into()]).unwrap();
+    let send = || a.nearby.send_to_address(addr(&b), vec![file.clone()]).unwrap();
 
     send();
     let Ev::Offer(offer) = next(&b.events) else { panic!() };
@@ -185,7 +191,7 @@ fn a_file_that_grew_after_the_offer_arrives_as_it_was_offered() {
     std::fs::write(top.join("app.log"), b"first line\n").unwrap();
     std::fs::write(top.join("notes.txt"), b"notes").unwrap();
 
-    a.nearby.send_to_address(addr(&b), vec![top.to_string_lossy().into()]).unwrap();
+    a.nearby.send_to_address(addr(&b), vec![top.clone()]).unwrap();
     let Ev::Offer(offer) = next(&b.events) else { panic!() };
     assert_eq!(offer.total_bytes, 16);
     std::fs::write(top.join("app.log"), b"first line\nsecond line\n").unwrap();
@@ -198,6 +204,21 @@ fn a_file_that_grew_after_the_offer_arrives_as_it_was_offered() {
 }
 
 #[test]
+fn an_answer_to_an_offer_that_is_over_says_so() {
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("x.txt");
+    std::fs::write(&file, b"x").unwrap();
+    a.nearby.send_to_address(addr(&b), vec![file]).unwrap();
+    let Ev::Offer(offer) = next(&b.events) else { panic!() };
+    let inbox = b.inbox.path().to_string_lossy().into_owned();
+    assert!(b.nearby.accept_in_time(offer.id, inbox.clone()));
+    assert!(!b.nearby.accept_in_time(offer.id, inbox), "nobody waits for a second answer");
+}
+
+#[test]
 fn a_declined_offer_sends_nothing() {
     let a = device("A", true);
     let b = device("B", true);
@@ -205,7 +226,7 @@ fn a_declined_offer_sends_nothing() {
     let src = tempfile::tempdir().unwrap();
     let file = src.path().join("x.txt");
     std::fs::write(&file, b"x").unwrap();
-    a.nearby.send_to_address(addr(&b), vec![file.to_string_lossy().into()]).unwrap();
+    a.nearby.send_to_address(addr(&b), vec![file.clone()]).unwrap();
     let Ev::Offer(offer) = next(&b.events) else { panic!() };
     b.nearby.reject(offer.id);
     let Ev::Finished(_, r) = next(&a.events) else { panic!() };
@@ -236,7 +257,7 @@ fn paired_devices_show_the_same_code_and_then_trust_each_other() {
     let src = tempfile::tempdir().unwrap();
     let file = src.path().join("photo.jpg");
     std::fs::write(&file, b"jpeg").unwrap();
-    a.nearby.send_to_address(addr(&b), vec![file.to_string_lossy().into()]).unwrap();
+    a.nearby.send_to_address(addr(&b), vec![file.clone()]).unwrap();
     let Ev::Receiving(offer) = next(&b.events) else { panic!("B was asked") };
     assert!(offer.trusted && offer.from_name == "A" && offer.names == ["photo.jpg"]);
     let Ev::Finished(t, r) = next(&b.events) else { panic!("B did not finish") };
@@ -253,7 +274,7 @@ fn trusted_only_turns_strangers_away_and_a_refused_pairing_trusts_nobody() {
     let src = tempfile::tempdir().unwrap();
     let file = src.path().join("x.txt");
     std::fs::write(&file, b"x").unwrap();
-    a.nearby.send_to_address(addr(&b), vec![file.to_string_lossy().into()]).unwrap();
+    a.nearby.send_to_address(addr(&b), vec![file.clone()]).unwrap();
     let Ev::Finished(_, r) = next(&a.events) else { panic!() };
     assert!(!r.ok, "{r:?}");
     assert!(b.events.recv_timeout(Duration::from_millis(500)).is_err(), "B was bothered");
@@ -289,12 +310,12 @@ fn a_broken_transfer_goes_on_and_a_damaged_part_is_sent_again() {
     let top = sample(src.path());
     let dest = tempfile::tempdir().unwrap();
     // an earlier transfer broke off: it left the first 5 MB of big.bin, and a wrong beginning of readme.txt
-    let stage = dest.path().join(format!("project{}", rf_nearby::PART));
+    let stage = dest.path().join(unfinished("project", &a));
     std::fs::create_dir_all(stage.join("sub")).unwrap();
     let big = std::fs::read(top.join("sub").join("big.bin")).unwrap();
     std::fs::write(stage.join("sub").join("big.bin"), &big[..5 << 20]).unwrap();
     std::fs::write(stage.join("readme.txt"), b"HELLO").unwrap();
-    let send = || a.nearby.send_to_address(addr(&b), vec![top.to_string_lossy().into()]).unwrap();
+    let send = || a.nearby.send_to_address(addr(&b), vec![top.clone()]).unwrap();
 
     send();
     let Ev::Offer(offer) = next(&b.events) else { panic!() };
@@ -329,7 +350,7 @@ fn a_folder_arrives_without_what_a_broken_transfer_left_under_other_names() {
     let top = sample(src.path());
     let dest = tempfile::tempdir().unwrap();
     // an earlier transfer of a folder of this name broke off; the files it was at are not in the folder any more
-    let stage = dest.path().join(format!("project{}", rf_nearby::PART));
+    let stage = dest.path().join(unfinished("project", &a));
     std::fs::create_dir_all(stage.join("sub")).unwrap();
     std::fs::create_dir_all(stage.join("empty")).unwrap();
     std::fs::create_dir_all(stage.join("old").join("deep")).unwrap();
@@ -339,7 +360,7 @@ fn a_folder_arrives_without_what_a_broken_transfer_left_under_other_names() {
     let big = std::fs::read(top.join("sub").join("big.bin")).unwrap();
     std::fs::write(stage.join("sub").join("big.bin"), &big[..5 << 20]).unwrap();
 
-    a.nearby.send_to_address(addr(&b), vec![top.to_string_lossy().into()]).unwrap();
+    a.nearby.send_to_address(addr(&b), vec![top.clone()]).unwrap();
     let Ev::Offer(offer) = next(&b.events) else { panic!() };
     b.nearby.accept(offer.id, dest.path().to_string_lossy().into());
     let Ev::Finished(_, r) = next(&b.events) else { panic!() };
@@ -358,10 +379,10 @@ fn a_device_cannot_pile_up_offers() {
     let src = tempfile::tempdir().unwrap();
     let file = src.path().join("x.txt");
     std::fs::write(&file, b"x").unwrap();
-    a.nearby.send_to_address(addr(&b), vec![file.to_string_lossy().into()]).unwrap();
+    a.nearby.send_to_address(addr(&b), vec![file.clone()]).unwrap();
     let Ev::Offer(first) = next(&b.events) else { panic!() };
     // a second offer while the first waits: turned away without asking
-    let second = a.nearby.send_to_address(addr(&b), vec![file.to_string_lossy().into()]).unwrap();
+    let second = a.nearby.send_to_address(addr(&b), vec![file.clone()]).unwrap();
     let Ev::Finished(t, r) = next(&a.events) else { panic!() };
     assert_eq!(t, second);
     assert!(!r.ok, "{r:?}");
@@ -369,7 +390,7 @@ fn a_device_cannot_pile_up_offers() {
     // once the first is answered, the device may offer again
     b.nearby.reject(first.id);
     let Ev::Finished(..) = next(&a.events) else { panic!() };
-    a.nearby.send_to_address(addr(&b), vec![file.to_string_lossy().into()]).unwrap();
+    a.nearby.send_to_address(addr(&b), vec![file.clone()]).unwrap();
     assert!(matches!(next(&b.events), Ev::Offer(_)));
 }
 
@@ -444,4 +465,44 @@ fn pairing_started_on_both_devices_at_once_asks_once_and_pairs() {
     assert!(b.events.recv_timeout(Duration::from_millis(800)).is_err(), "B heard more");
     assert_eq!(a.nearby.trusted().len(), 1);
     assert_eq!(b.nearby.trusted().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_utf8_selection_never_transfers_replacement_character_sibling() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+    let src = tempfile::tempdir().unwrap();
+
+    let invalid = src.path().join(OsString::from_vec(b"secret-\xff.txt".to_vec()));
+    let replacement = src.path().join("secret-\u{FFFD}.txt");
+    std::fs::write(&invalid, b"invalid-utf8-bytes").unwrap();
+    std::fs::write(&replacement, b"replacement-sibling").unwrap();
+
+    a.nearby.send_to_address(addr(&b), vec![invalid]).unwrap();
+    let Ev::Finished(_, ar) = next(&a.events) else { panic!("A did not finish") };
+    assert!(!ar.ok, "invalid UTF-8 file should not transfer: {ar:?}");
+    assert!(ar.error.as_deref().is_some_and(|e| e.contains("UTF-8")), "expected UTF-8 error, got: {ar:?}");
+    assert!(b.events.recv_timeout(Duration::from_millis(300)).is_err(), "B must not receive an offer for the replacement sibling");
+    assert!(std::fs::read_dir(b.inbox.path()).unwrap().next().is_none(), "receiver inbox must remain empty");
+
+    // A valid UTF-8 file inside a non-UTF-8 parent folder still opens the exact native path.
+    let raw_dir = src.path().join(OsString::from_vec(b"dir-\xff".to_vec()));
+    let rep_dir = src.path().join("dir-\u{FFFD}");
+    std::fs::create_dir(&raw_dir).unwrap();
+    std::fs::create_dir(&rep_dir).unwrap();
+    std::fs::write(raw_dir.join("note.txt"), b"from-raw-dir").unwrap();
+    std::fs::write(rep_dir.join("note.txt"), b"from-replacement-dir").unwrap();
+
+    a.nearby.send_to_address(addr(&b), vec![raw_dir.join("note.txt")]).unwrap();
+    let Ev::Offer(offer) = next(&b.events) else { panic!("B was not asked") };
+    b.nearby.accept(offer.id, b.inbox.path().to_string_lossy().into());
+    let Ev::Finished(_, br) = next(&b.events) else { panic!("B did not finish") };
+    let Ev::Finished(_, ar) = next(&a.events) else { panic!("A did not finish") };
+    assert!(br.ok && ar.ok, "{br:?} {ar:?}");
+    assert_eq!(std::fs::read(b.inbox.path().join("note.txt")).unwrap(), b"from-raw-dir");
 }

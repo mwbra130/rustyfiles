@@ -24,7 +24,12 @@ impl gpui::Global for Embedded {}
 pub fn personal_fonts(cx: &App) -> Vec<String> {
     let mut names = cx.text_system().all_font_names();
     if let Some(embedded) = cx.try_global::<Embedded>() {
-        names.retain(|name| !embedded.0.contains(name));
+        if embedded.0.len() > 16 {
+            let hidden: std::collections::HashSet<&str> = embedded.0.iter().map(String::as_str).collect();
+            names.retain(|name| !hidden.contains(name.as_str()));
+        } else {
+            names.retain(|name| !embedded.0.contains(name));
+        }
     }
     names
 }
@@ -74,8 +79,9 @@ fn register(cx: &mut App, family: &str, faces: Vec<Cow<'static, [u8]>>) -> Optio
         log::warn!("theme: cannot register {family:?}: {e:#}");
     }
     let after = cx.text_system().all_font_names();
+    let known: std::collections::HashSet<&str> = before.iter().map(String::as_str).collect();
     let embedded = cx.default_global::<Embedded>();
-    embedded.0.extend(after.iter().filter(|n| !before.contains(n)).cloned());
+    embedded.0.extend(after.iter().filter(|n| !known.contains(n.as_str())).cloned());
     match_family(family, after)
 }
 

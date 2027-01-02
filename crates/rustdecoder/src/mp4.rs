@@ -19,8 +19,11 @@ use crate::{Error, Result};
 
 /// `moov` larger than this is refused (a two-hour film's is a few MB).
 pub(crate) const MOOV_MAX: u64 = 256 << 20;
-/// Samples per track at most (a day of 240 fps video is 21 million).
-const SAMPLES_MAX: usize = 50_000_000;
+/// Samples per track at most: 37 hours of 60 fps video, 9 hours at 240 fps, or about two days
+/// of AAC or Opus packets. Uncompressed audio is chunked separately and does not come here.
+/// A track is also bounded by the file's length in bytes (see `read`): a constant sample size
+/// and one timing run otherwise let a tiny header claim this many samples and gigabytes of tables.
+const SAMPLES_MAX: usize = 8_000_000;
 
 /// The whole file: movie timescale and the tracks.
 #[derive(Debug, Clone)]
@@ -303,9 +306,10 @@ impl Track {
             Storage::AnnexB(a) => {
                 let size = *a.raw.get(i).ok_or(Error::Invalid("sample index"))?;
                 in_file(r, s.offset, size)?;
-                let mut raw = vec![0u8; size as usize];
+                let mut raw = Vec::with_capacity(size as usize);
                 r.seek(SeekFrom::Start(s.offset))?;
-                r.read_exact(&mut raw)?;
+                r.by_ref().take(size as u64).read_to_end(&mut raw)?;
+                if raw.len() as u64 != size as u64 { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
                 buf.clear();
                 crate::nal::annexb_to_length_prefixed(&raw, a.hevc, buf);
                 return Ok(());
@@ -316,9 +320,9 @@ impl Track {
         in_file(r, s.offset, stored)?;
         buf.clear();
         buf.extend_from_slice(start);
-        buf.resize(s.size as usize, 0);
         r.seek(SeekFrom::Start(s.offset))?;
-        r.read_exact(&mut buf[start.len()..])?;
+        r.by_ref().take(stored as u64).read_to_end(buf)?;
+        if buf.len() != s.size as usize { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
         match self.codec {
             // MXF keeps H.264 and HEVC as Annex B: the decoders read length-prefixed units
             Codec::H264 { .. } | Codec::Hevc { .. } if crate::annexb::is_annexb(buf) => {
@@ -345,8 +349,7 @@ impl Track {
         if n < 2 || self.timescale == 0 {
             return 0.0;
         }
-        let first = self.samples.iter().map(|s| s.dts).min().unwrap_or(0);
-        let last = self.samples.iter().map(|s| s.dts).max().unwrap_or(0);
+        let (first, last) = self.samples.iter().fold((i64::MAX, i64::MIN), |(lo, hi), s| (lo.min(s.dts), hi.max(s.dts)));
         if last <= first {
             return 0.0;
         }
@@ -432,11 +435,12 @@ pub fn read<R: Read + Seek>(r: &mut R) -> Result<Movie> {
     let Some(moov) = moov else {
         return Err(Error::Invalid("no movie header (moov)"));
     };
-    let (mut movie, mut extra) = parse_moov(&moov)?;
+    let max_samples = end.min(SAMPLES_MAX as u64) as usize;
+    let (mut movie, mut extra) = parse_moov(&moov, max_samples)?;
     if !moofs.is_empty() {
         for (pos, b) in &moofs {
             // one broken fragment ends the walk: what follows would be timed from a wrong place
-            if let Err(e) = add_fragment(&mut movie.tracks, &mut extra, *pos, b) {
+            if let Err(e) = add_fragment(&mut movie.tracks, &mut extra, *pos, b, max_samples) {
                 log::debug!("mp4: fragment at {pos}: {e}");
                 break;
             }
@@ -504,7 +508,7 @@ struct Defaults {
 const NON_SYNC: u32 = 0x0001_0000;
 const DEPENDS_YES: u32 = 0x0100_0000;
 
-fn add_fragment(tracks: &mut [Track], extra: &mut [Extra], moof_pos: u64, moof: &[u8]) -> Result<()> {
+fn add_fragment(tracks: &mut [Track], extra: &mut [Extra], moof_pos: u64, moof: &[u8], max_samples: usize) -> Result<()> {
     let boxes = children(moof)?;
     let mut prev_end: Option<u64> = None;
     for (k, traf) in &boxes {
@@ -554,9 +558,9 @@ fn add_fragment(tracks: &mut [Track], extra: &mut [Extra], moof_pos: u64, moof: 
             let first_flags = if f & 0x04 != 0 { Some(c.u32()?) } else { None };
             first_run = false;
             let per = 4 * ((f & 0x100 != 0) as usize + (f & 0x200 != 0) as usize + (f & 0x400 != 0) as usize + (f & 0x800 != 0) as usize);
-            let n = if per == 0 { n.min(SAMPLES_MAX) } else { n.min(c.left() / per) };
+            let n = if per == 0 { n.min(max_samples) } else { n.min(c.left() / per) };
             let t = &mut tracks[ti];
-            if t.samples.len() + n > SAMPLES_MAX {
+            if t.samples.len() + n > max_samples {
                 return Err(Error::Unsupported("too many samples"));
             }
             t.samples.reserve(n);
@@ -671,7 +675,7 @@ pub(crate) fn child<'a>(boxes: &[([u8; 4], &'a [u8])], kind: &[u8; 4]) -> Option
 
 // ------------------------------------------------------------------ moov
 
-fn parse_moov(b: &[u8]) -> Result<(Movie, Vec<Extra>)> {
+fn parse_moov(b: &[u8], max_samples: usize) -> Result<(Movie, Vec<Extra>)> {
     let boxes = children(b)?;
     let mvhd = child(&boxes, b"mvhd").ok_or(Error::Invalid("no movie header (mvhd)"))?;
     let mut c = Cur::new(mvhd);
@@ -706,7 +710,7 @@ fn parse_moov(b: &[u8]) -> Result<(Movie, Vec<Extra>)> {
     let mut extra = Vec::new();
     for (k, t) in &boxes {
         if k == b"trak" {
-            match parse_trak(t, timescale, fragmented) {
+            match parse_trak(t, timescale, fragmented, max_samples) {
                 Ok((t, shift)) => {
                     extra.push(Extra {
                         moov_samples: t.samples.len(),
@@ -739,7 +743,7 @@ const MAC_LANGUAGES: [&str; 86] = [
     "msa", "amh",
 ];
 
-fn parse_trak(b: &[u8], movie_timescale: u32, fragmented: bool) -> Result<(Track, i64)> {
+fn parse_trak(b: &[u8], movie_timescale: u32, fragmented: bool, max_samples: usize) -> Result<(Track, i64)> {
     let boxes = children(b)?;
     let tkhd = child(&boxes, b"tkhd").ok_or(Error::Invalid("no track header"))?;
     let mut c = Cur::new(tkhd);
@@ -845,8 +849,8 @@ fn parse_trak(b: &[u8], movie_timescale: u32, fragmented: bool) -> Result<(Track
         t.sample_rate = timescale;
     }
     let table = match t.codec {
-        Codec::Pcm { bits, .. } if kind == Kind::Audio => pcm_chunks(&stbl, t.channels as u64 * bits.div_ceil(8) as u64),
-        _ => samples(&stbl),
+        Codec::Pcm { bits, .. } if kind == Kind::Audio => pcm_chunks(&stbl, t.channels as u64 * bits.div_ceil(8) as u64, max_samples),
+        _ => samples(&stbl, max_samples),
     };
     t.samples = match table {
         Ok(s) => s,
@@ -1081,14 +1085,14 @@ fn esds(kids: &[([u8; 4], &[u8])]) -> Option<(u8, Option<Vec<u8>>)> {
 /// Uncompressed audio lists every sample (one per channel group: 48 000 a second), so its
 /// samples are taken a chunk at a time instead: one entry per chunk, its size the chunk's bytes. `frame` is the size of one
 /// sample of every channel, as the sample description has it.
-fn pcm_chunks(stbl: &[([u8; 4], &[u8])], frame: u64) -> Result<Vec<Sample>> {
-    let Some(stsz) = child(stbl, b"stsz") else { return samples(stbl) };
+fn pcm_chunks(stbl: &[([u8; 4], &[u8])], frame: u64, max_samples: usize) -> Result<Vec<Sample>> {
+    let Some(stsz) = child(stbl, b"stsz") else { return samples(stbl, max_samples) };
     let mut c = Cur::new(stsz);
     c.full()?;
     let size = c.u32()? as u64;
     let count = c.u32()? as u64;
     if size == 0 {
-        return samples(stbl);
+        return samples(stbl, max_samples);
     }
     // (QuickTime writes 1 there for any format and leaves the real size to the sample description)
     let size = if size == 1 { frame.max(1) } else { size };
@@ -1160,7 +1164,7 @@ fn pcm_chunks(stbl: &[([u8; 4], &[u8])], frame: u64) -> Result<Vec<Sample>> {
     Ok(out)
 }
 
-fn samples(stbl: &[([u8; 4], &[u8])]) -> Result<Vec<Sample>> {
+fn samples(stbl: &[([u8; 4], &[u8])], max_samples: usize) -> Result<Vec<Sample>> {
     // sizes
     let mut sizes: Vec<u32> = Vec::new();
     let mut count;
@@ -1222,7 +1226,7 @@ fn samples(stbl: &[([u8; 4], &[u8])]) -> Result<Vec<Sample>> {
             let k = c.u32()?;
             let delta = c.u32()? as i64;
             for _ in 0..k {
-                if dts.len() >= count.min(SAMPLES_MAX) {
+                if dts.len() >= count.min(max_samples) {
                     break 'outer;
                 }
                 dts.push(t);
@@ -1230,7 +1234,7 @@ fn samples(stbl: &[([u8; 4], &[u8])]) -> Result<Vec<Sample>> {
             }
         }
     }
-    count = count.min(dts.len()).min(SAMPLES_MAX);
+    count = count.min(dts.len()).min(max_samples);
     if constant.is_some() {
         sizes = vec![constant.unwrap(); count];
     }
@@ -1331,4 +1335,23 @@ mod tests {
         assert_eq!(super::rotation(&[-one, 0, 0, 0, -one, 0, 0, 0, 0x4000_0000]), 180);
         assert_eq!(super::rotation(&[0, -one, 0, one, 0, 0, 0, 0, 0x4000_0000]), 270);
     }
+    #[test]
+    fn a_tiny_header_cannot_claim_more_samples_than_the_file_has_bytes() {
+        // constant sample size, one timing run and one chunk claiming 50 million samples
+        let full = |vals: &[u32]| -> Vec<u8> {
+            let mut b = vec![0u8; 4];
+            for v in vals {
+                b.extend_from_slice(&v.to_be_bytes());
+            }
+            b
+        };
+        let stsz = full(&[1, 50_000_000]);
+        let stts = full(&[1, 50_000_000, 1]);
+        let stco = full(&[1, 0]);
+        let stsc = full(&[1, 1, 50_000_000, 1]);
+        let stbl: [([u8; 4], &[u8]); 4] = [(*b"stsz", &stsz), (*b"stts", &stts), (*b"stco", &stco), (*b"stsc", &stsc)];
+        let out = super::samples(&stbl, 1000).unwrap();
+        assert_eq!(out.len(), 1000);
+    }
+
 }

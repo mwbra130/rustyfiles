@@ -22,12 +22,12 @@ thread_local! {
 }
 
 /// Keeps [`WAITING`] true while the outermost send of this thread runs; a nested one leaves the flag to it.
-struct WaitScope {
-    nested: bool,
+pub(super) struct WaitScope {
+    pub(super) nested: bool,
 }
 
 impl WaitScope {
-    fn enter() -> WaitScope {
+    pub(super) fn enter() -> WaitScope {
         WaitScope { nested: WAITING.with(|w| w.replace(true)) }
     }
 }

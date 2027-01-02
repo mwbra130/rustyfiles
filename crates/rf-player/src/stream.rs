@@ -105,10 +105,20 @@ pub fn open_stream(url: &str, name: &str) -> anyhow::Result<Media> {
 
 /// The first `n` bytes of the stream (what a viewer looks at to tell the kind of file).
 pub fn head(url: &str, n: usize) -> Vec<u8> {
-    let Ok(r) = HttpReader::open(url) else { return Vec::new() };
-    let n = (n as u64).min(r.len) as usize;
-    let mut buf = vec![0u8; n];
-    if r.read_at(0, &mut buf).is_ok() { buf } else { Vec::new() }
+    if n == 0 {
+        return Vec::new();
+    }
+    // one range of exactly the bytes asked for: the block cache would fetch a whole megabyte
+    let Ok(resp) = agent().get(url).header("Range", format!("bytes=0-{}", n - 1)).call() else { return Vec::new() };
+    if resp.status().as_u16() != 206 {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(n);
+    // (never more than was asked for, whatever the server sends)
+    if io::Read::read_to_end(&mut io::Read::take(resp.into_body().into_reader(), n as u64), &mut buf).is_err() {
+        return Vec::new();
+    }
+    buf
 }
 
 #[cfg(test)]

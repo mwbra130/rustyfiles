@@ -14,14 +14,18 @@ use rf_win::dock::recents::{self, Noted, Recent};
 
 /// How often a change of the order alone is written.
 const ORDER_WRITE_EVERY: Duration = Duration::from_secs(60);
+/// How often the remembered programs are looked for on the disk while the islands refresh.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 struct State {
     loaded: bool,
     list: Vec<Recent>,
     written: Option<Instant>,
+    /// When the programs were last looked for on the disk ([`leave_out_gone`]).
+    looked: Option<Instant>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { loaded: false, list: Vec::new(), written: None });
+static STATE: Mutex<State> = Mutex::new(State { loaded: false, list: Vec::new(), written: None, looked: None });
 
 fn path() -> Option<PathBuf> {
     crate::settings::app_dir().map(|d| d.join(recents::FILE))
@@ -64,6 +68,7 @@ fn writes_now(noted: Noted, since_last: Option<Duration>) -> bool {
 /// `elsewhere`: the keys of the apps that run on any monitor, so that an app running on another dock is not offered as recent.
 /// Before the file is read nothing is placed (the next refresh has it).
 pub fn with_recents(items: Vec<DockItem>, elsewhere: &[String], cx: &gpui::App) -> Vec<DockItem> {
+    leave_out_gone(elsewhere, cx);
     let (recent, to_write) = {
         let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
         if !st.loaded {
@@ -86,6 +91,31 @@ pub fn with_recents(items: Vec<DockItem>, elsewhere: &[String], cx: &gpui::App) 
             .detach();
     }
     recents::place(items, recent)
+}
+
+/// Takes the apps that were uninstalled since they were noted off the islands (issue 9315). The disk is asked on a worker, at most
+/// once in [`LOOK_EVERY`], and only when an island refreshes: nothing wakes for it. One that still runs is left for later: it would
+/// be noted again at once.
+fn leave_out_gone(running: &[String], cx: &gpui::App) {
+    let list = {
+        let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if st.list.is_empty() || st.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
+            return;
+        }
+        st.looked = Some(Instant::now());
+        st.list.iter().filter(|r| !running.contains(&r.key)).cloned().collect::<Vec<_>>()
+    };
+    cx.spawn(async move |cx| {
+        let gone = cx.background_executor().spawn(async move { recents::gone(&list) }).await;
+        if !gone.is_empty() {
+            cx.update(|cx| {
+                for key in &gone {
+                    remove(key, cx);
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// Whether `key` is currently in the remembered recent apps list.

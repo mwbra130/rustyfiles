@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
+use std::ops::Range;
+use std::sync::Arc;
 use std::path::Path;
 
 use windows::core::GUID;
@@ -17,14 +19,18 @@ use crate::h264_dpb::{Dpb, Started};
 use crate::mp4::{Codec, Track};
 use crate::{Error, Result, nal};
 
-/// One picture collected from a sample: its slice NAL units, as stored (escaped).
+/// One picture collected from a sample. The sample is kept whole and shared between the two
+/// fields a sample can hold, instead of copying each slice out of it; its capacity goes back
+/// to the read buffer once the last picture from it is decoded.
 struct Pending {
     sh: SliceHeader,
     sps: Sps,
     pps: Pps,
     pts: i64,
     intra: bool,
-    slices: Vec<Vec<u8>>,
+    sample: Arc<Vec<u8>>,
+    /// Slice NAL units in `sample`, as stored (escaped).
+    slices: Vec<Range<usize>>,
 }
 
 struct Active {
@@ -74,7 +80,7 @@ impl H264Decoder {
 
     /// [`Self::open`] with the file's index read already (`movie` read from `path`).
     pub fn open_movie(path: &Path, movie: &crate::mp4::Movie) -> Result<Self> {
-        let mut file = File::open(path)?;
+        let file = File::open(path)?;
         let track = movie.video().ok_or(Error::Invalid("no video track"))?.clone();
         let Codec::H264 { config } = &track.codec else { return Err(Error::Unsupported("not an H.264 track")) };
         let cfg = nal::avcc(config)?;
@@ -235,9 +241,11 @@ impl H264Decoder {
         self.next_sample += 1;
         let pts = self.track.samples[i].pts;
         self.track.read_sample(&mut self.file, i, &mut self.buf)?;
-        let buf = std::mem::take(&mut self.buf);
-        let r = self.parse_sample(&buf, pts);
-        self.buf = buf;
+        let sample = Arc::new(std::mem::take(&mut self.buf));
+        let r = self.parse_sample(&sample, pts);
+        if let Ok(buf) = Arc::try_unwrap(sample) {
+            self.buf = buf;
+        }
         // a sample is one access unit: its picture is complete
         if let Some(p) = self.building.take() {
             self.queue.push_back(p);
@@ -245,7 +253,7 @@ impl H264Decoder {
         r
     }
 
-    fn parse_sample(&mut self, sample: &[u8], pts: i64) -> Result<()> {
+    fn parse_sample(&mut self, sample: &Arc<Vec<u8>>, pts: i64) -> Result<()> {
         for u in nal::units(sample, self.len_size) {
             let u = u?;
             if u.is_empty() {
@@ -269,7 +277,7 @@ impl H264Decoder {
                     if let Some(p) = &mut self.building {
                         if !h264::is_new_picture(&p.sh, &sh) {
                             p.intra &= sh.is_intra();
-                            p.slices.push(u.to_vec());
+                            p.slices.push(nal::range_of(sample, u));
                             continue;
                         }
                         let done = self.building.take().unwrap();
@@ -278,7 +286,7 @@ impl H264Decoder {
                     let pps = self.pps[sh.pps_id as usize].clone().ok_or(Error::Invalid("missing PPS"))?;
                     let sps = self.sps[pps.sps_id as usize].clone().ok_or(Error::Invalid("missing SPS"))?;
                     let intra = sh.is_intra();
-                    self.building = Some(Pending { sh, sps, pps, pts, intra, slices: vec![u.to_vec()] });
+                    self.building = Some(Pending { sh, sps, pps, pts, intra, sample: sample.clone(), slices: vec![nal::range_of(sample, u)] });
                 }
                 _ => {}
             }
@@ -303,10 +311,16 @@ impl H264Decoder {
         for s in &p.slices {
             slices.push(SliceShort { bs_nal_unit_data_location: bitstream.len() as u32, slice_bytes_in_buffer: s.len() as u32 + 3, bad_slice_chopping: 0 });
             bitstream.extend_from_slice(&[0, 0, 1]);
-            bitstream.extend_from_slice(s);
+            bitstream.extend_from_slice(&p.sample[s.clone()]);
         }
         let a = self.active.as_mut().ok_or(Error::Invalid("no decoder"))?;
         a.hw.decode(&self.gpu, surface, dxva::bytes_of(&pp), Some(dxva::bytes_of(&qm)), &mut slices, &bitstream)?;
-        self.dpb.finish_picture(surface, &started, &p.sh, &p.sps, p.pts)
+        let done = self.dpb.finish_picture(surface, &started, &p.sh, &p.sps, p.pts);
+        if let Ok(buf) = Arc::try_unwrap(p.sample)
+            && buf.capacity() > self.buf.capacity()
+        {
+            self.buf = buf;
+        }
+        done
     }
 }

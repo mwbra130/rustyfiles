@@ -370,30 +370,36 @@ pub fn transfer_news(
 /// The subscriptions; dropping them stops every source.
 pub struct Sources {
     _pipe: Option<pipe::Server>,
-    _notices: Task<()>,
+    _notices: Option<Task<()>>,
     _ops: Option<gpui::Subscription>,
     _audio: Subscription,
     _watch: Subscription,
-    _power: Subscription,
-    _bluetooth: bluetooth::Bluetooth,
-    media: media::Media,
+    _power: Option<Subscription>,
+    _bluetooth: Option<bluetooth::Bluetooth>,
+    media: Option<media::Media>,
     _pump: Task<()>,
 }
 
 impl Sources {
     /// The next program that has a media session.
     pub fn next_source(&self) {
-        self.media.next_source();
+        if let Some(m) = &self.media {
+            m.next_source();
+        }
     }
 
     /// A jump within the track, from the expanded form's bar.
     pub fn seek(&self, ms: u64) {
-        self.media.seek(ms);
+        if let Some(m) = &self.media {
+            m.seek(ms);
+        }
     }
 
     /// Previous, play / pause or next, from the expanded music form.
     pub fn transport(&self, t: Transport) {
-        self.media.transport(t);
+        if let Some(m) = &self.media {
+            m.transport(t);
+        }
     }
 }
 
@@ -403,17 +409,23 @@ pub fn push(a: Activity, cx: &mut App) {
 }
 
 /// Starts the sources; their news reaches `super::apply` on the Dock's thread.
-pub fn start(cx: &mut App) -> Sources {
+/// When `volume_only` is true (shell mode with HyperIsland switched off), only volume changes and volume keys are watched.
+pub fn start(cx: &mut App, volume_only: bool) -> Sources {
     // A slow frame must not leave a backlog of notices or delay the other sources.
-    let (mut post, mut notices) = futures::channel::mpsc::channel(4);
-    let server = pipe::serve(move |request| {
-        let _ = post.try_send(request);
-    });
-    let notices = cx.spawn(async move |cx| {
-        while let Some(request) = notices.next().await {
-            cx.update(|cx| super::refresh_with_notice(Some(request), cx));
-        }
-    });
+    let (server, notices) = if volume_only {
+        (None, None)
+    } else {
+        let (mut post, mut notices) = futures::channel::mpsc::channel(4);
+        let server = pipe::serve(move |request| {
+            let _ = post.try_send(request);
+        });
+        let notices = cx.spawn(async move |cx| {
+            while let Some(request) = notices.next().await {
+                cx.update(|cx| super::refresh_with_notice(Some(request), cx));
+            }
+        });
+        (server, Some(notices))
+    };
     let (tx, mut rx) = unbounded::<Event>();
     let audio_tx: UnboundedSender<Event> = tx.clone();
     // (the first reading is the state at the start, not a change: it is only remembered)
@@ -431,50 +443,56 @@ pub fn start(cx: &mut App) -> Sources {
             let _ = audio_tx.unbounded_send(Event::Push(Activity::Volume { level: snap.volume, muted: snap.muted }));
         }
     });
-    let power_tx = tx.clone();
-    let last_power = std::sync::Mutex::new(None::<BatterySnapshot>);
-    let power_sub = power::subscribe(move |now| {
-        let mut prev = last_power.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(a) = power_alert(*prev, now) {
-            let _ = power_tx.unbounded_send(Event::Push(a));
-        }
-        *prev = Some(now);
-    });
-    let bt_tx = tx.clone();
-    let last_devices = std::sync::Mutex::new(None::<Vec<Device>>);
-    // (issue 3184: this one runs with nothing open, so it is not read every few seconds like the panel's)
-    let bt_sub = bluetooth::subscribe_paced(bluetooth::Pace::Background, move |snap| {
-        let mut prev = last_devices.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(before) = prev.as_ref() {
-            for d in headset_connected(before, &snap.devices) {
-                let _ = bt_tx.unbounded_send(Event::Push(Activity::Headset { name: d.name, battery: d.battery }));
+    let power_sub = (!volume_only).then(|| {
+        let power_tx = tx.clone();
+        let last_power = std::sync::Mutex::new(None::<BatterySnapshot>);
+        power::subscribe(move |now| {
+            let mut prev = last_power.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(a) = power_alert(*prev, now) {
+                let _ = power_tx.unbounded_send(Event::Push(a));
             }
-        }
-        *prev = Some(snap.devices.clone());
+            *prev = Some(now);
+        })
     });
-    let media_tx = tx.clone();
-    let last_track = std::sync::Mutex::new(None::<(String, String, bool)>);
-    let media_watch = media::subscribe(move |snap| {
-        let Some(now) = snap.session.as_ref() else {
-            // (the player is gone: its buttons dim)
-            keep_player(None);
-            let _ = media_tx.unbounded_send(Event::Cover);
-            return;
-        };
-        keep_player(Some(player_of(now, snap)));
-        keep_app_icon(&snap.aumid, &media_tx);
-        // (the cover first: a new track's activity finds it when it is drawn; a cover that comes later draws the island again)
-        if keep_cover(now) {
-            let _ = media_tx.unbounded_send(Event::Cover);
-        }
-        let mut prev = last_track.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(a) = music_alert(prev.as_ref(), now, user_caused(last_key(), clock_ms())) {
-            let _ = media_tx.unbounded_send(Event::Push(a));
-        }
-        *prev = Some((now.title.clone(), now.artist.clone(), now.playing));
-        // (after the news: a pause from the island's own button notes no key and is no news, yet the symbol has to follow it, and
-        // the buttons the player allows may have changed)
-        let _ = media_tx.unbounded_send(Event::Refresh(music_of(now)));
+    let bt_sub = (!volume_only).then(|| {
+        let bt_tx = tx.clone();
+        let last_devices = std::sync::Mutex::new(None::<Vec<Device>>);
+        // (issue 3184: this one runs with nothing open, so it is not read every few seconds like the panel's)
+        bluetooth::subscribe_paced(bluetooth::Pace::Background, move |snap| {
+            let mut prev = last_devices.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(before) = prev.as_ref() {
+                for d in headset_connected(before, &snap.devices) {
+                    let _ = bt_tx.unbounded_send(Event::Push(Activity::Headset { name: d.name, battery: d.battery }));
+                }
+            }
+            *prev = Some(snap.devices.clone());
+        })
+    });
+    let media_watch = (!volume_only).then(|| {
+        let media_tx = tx.clone();
+        let last_track = std::sync::Mutex::new(None::<(String, String, bool)>);
+        media::subscribe(move |snap| {
+            let Some(now) = snap.session.as_ref() else {
+                // (the player is gone: its buttons dim)
+                keep_player(None);
+                let _ = media_tx.unbounded_send(Event::Cover);
+                return;
+            };
+            keep_player(Some(player_of(now, snap)));
+            keep_app_icon(&snap.aumid, &media_tx);
+            // (the cover first: a new track's activity finds it when it is drawn; a cover that comes later draws the island again)
+            if keep_cover(now) {
+                let _ = media_tx.unbounded_send(Event::Cover);
+            }
+            let mut prev = last_track.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(a) = music_alert(prev.as_ref(), now, user_caused(last_key(), clock_ms())) {
+                let _ = media_tx.unbounded_send(Event::Push(a));
+            }
+            *prev = Some((now.title.clone(), now.artist.clone(), now.playing));
+            // (after the news: a pause from the island's own button notes no key and is no news, yet the symbol has to follow it, and
+            // the buttons the player allows may have changed)
+            let _ = media_tx.unbounded_send(Event::Refresh(music_of(now)));
+        })
     });
     let watch_tx = tx;
     // (Windows sends the panel's brightness once when the watch registers, and again with the same value at times: only a real change
@@ -483,11 +501,14 @@ pub fn start(cx: &mut App) -> Sources {
     let watch = hyperwatch::start(move |signal| match signal {
         hyperwatch::Signal::UserKey => note_key(),
         hyperwatch::Signal::LockKey(vk) => {
-            if LOCK_KEYS.load(Ordering::Relaxed) {
+            if !volume_only && LOCK_KEYS.load(Ordering::Relaxed) {
                 tell_lock(vk, watch_tx.clone());
             }
         }
         hyperwatch::Signal::PanelBrightness(v) => {
+            if volume_only {
+                return;
+            }
             let mut prev = last_brightness.lock().unwrap_or_else(|e| e.into_inner());
             if brightness_changed(*prev, v) && brightness_alert(shell_now()) && !user_caused(stored_time(LAST_DOCK_BRIGHTNESS.load(Ordering::Relaxed)), clock_ms()) {
                 let _ = watch_tx.unbounded_send(Event::Push(Activity::Brightness { level: v as f32 / 100.0 }));
@@ -503,15 +524,19 @@ pub fn start(cx: &mut App) -> Sources {
     });
     // the Status Center's operations: it tells of each change (a report, a pause, the end), and once a second while one runs
     let mut transfers = TransferWatch::default();
-    let ops = cx.try_global::<crate::status_center::OpsGlobal>().map(|g| g.0.clone()).map(|ops| {
-        cx.observe(&ops, move |ops, cx| {
-            let o = ops.read(cx);
-            let events = transfer_news(&mut transfers, o.newest_running(), |id| o.summary(id).map(|s| s.1), clock_ms());
-            for e in events {
-                super::apply(e, cx);
-            }
+    let ops = if volume_only {
+        None
+    } else {
+        cx.try_global::<crate::status_center::OpsGlobal>().map(|g| g.0.clone()).map(|ops| {
+            cx.observe(&ops, move |ops, cx| {
+                let o = ops.read(cx);
+                let events = transfer_news(&mut transfers, o.newest_running(), |id| o.summary(id).map(|s| s.1), clock_ms());
+                for e in events {
+                    super::apply(e, cx);
+                }
+            })
         })
-    });
+    };
     Sources { _pipe: server, _notices: notices, _ops: ops, _audio: audio_sub, _watch: watch, _power: power_sub, _bluetooth: bt_sub, media: media_watch, _pump: pump }
 }
 

@@ -342,7 +342,25 @@ impl DiskUsageView {
     /// folder takes the file with it, and its size is counted once.
     fn picked(&self) -> Vec<u32> {
         let Some(t) = &self.tree else { return Vec::new() };
-        self.selected.iter().copied().filter(|&id| !self.selected.iter().any(|&other| other != id && t.lies_in(id, other))).collect()
+        if self.selected.len() <= 32 {
+            return self.selected.iter().copied().filter(|&id| !self.selected.iter().any(|&other| other != id && t.lies_in(id, other))).collect();
+        }
+        // Walk each picked item's parents against a set, instead of checking every picked item against every other.
+        let set: std::collections::HashSet<u32> = self.selected.iter().copied().collect();
+        self.selected
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let mut up = t.parent(id);
+                while let Some(p) = up {
+                    if set.contains(&p) {
+                        return false;
+                    }
+                    up = t.parent(p);
+                }
+                true
+            })
+            .collect()
     }
 
     fn show_in_folder(&mut self, id: u32, cx: &mut Context<Self>) {
@@ -639,6 +657,9 @@ impl Render for DiskUsageView {
         }
 
         // ---- list
+        // One set for the whole frame, instead of a linear scan per row and per cell.
+        let selected: std::collections::HashSet<u32> = self.selected.iter().copied().collect();
+        let is_selected = |id: u32| selected.contains(&id);
         let images = crate::look::LookManager::images(cx);
         let folder = t.path(cur);
         let mut list = v_flex().id("du-list").flex_1().min_h_0().overflow_y_scroll().p_1();
@@ -647,7 +668,7 @@ impl Render for DiskUsageView {
             let frac = w as f32 / total as f32;
             let cat = category_of(t, id);
             let is_dir = t.is_dir(id);
-            let sel = self.selected.contains(&id);
+            let sel = is_selected(id);
             let real = images.update(cx, |c, cx| c.path_icon(folder.join(t.name(id)), cx));
             let hov = self.hover == Some(id);
             list = list.child(
@@ -714,7 +735,7 @@ impl Render for DiskUsageView {
         let picked = self.picked();
         let picked_weight: u64 = picked.iter().map(|&id| t.weight(id, metric)).sum();
         let shown = self.kids.len().min(LIST_MAX);
-        let all = shown > 0 && self.kids.iter().take(LIST_MAX).all(|k| self.selected.contains(k));
+        let all = shown > 0 && self.kids.iter().take(LIST_MAX).all(|&k| is_selected(k));
         let any = !self.selected.is_empty();
         let select_bar = h_flex()
             .px_3()
@@ -755,11 +776,11 @@ impl Render for DiskUsageView {
         // ---- treemap
         let (aw, ah) = (f32::from(self.area.width), f32::from(self.area.height));
         let hover = self.hover;
-        let selected = self.selected.clone();
         let dark = p.dark;
         let folder_bg = if dark { hsla(0., 0., 1., 0.07) } else { hsla(0., 0., 0., 0.06) };
         let folder_head = if dark { hsla(0., 0., 1., 0.12) } else { hsla(0., 0., 0., 0.10) };
         let cells: Vec<(u32, Rect, bool, bool)> = self.layout(aw, ah).iter().map(|c| (c.id, c.rect, c.head, c.nested)).collect();
+        let head_ids: std::collections::HashSet<u32> = cells.iter().filter(|c| c.2).map(|c| c.0).collect();
         let t = self.tree.as_ref().expect("tree");
         let mut map = div().relative().size_full().overflow_hidden();
         // a folder's label is measured as it is drawn, to tell how much of "name  size  share" fits (issue 1217)
@@ -769,7 +790,7 @@ impl Render for DiskUsageView {
         for (i, &(id, r, head, nested)) in cells.iter().enumerate() {
             let is_dir = t.is_dir(id);
             let cat = category_of(t, id);
-            let lit = hover == Some(id) || selected.contains(&id);
+            let lit = hover == Some(id) || is_selected(id);
             let base = if is_dir {
                 if head { folder_head } else { folder_bg }
             } else {
@@ -777,7 +798,7 @@ impl Render for DiskUsageView {
                 c.a = if lit { 1.0 } else { 0.82 };
                 c
             };
-            let mut cell = rf_ui::a11y::list_item(div().id(("du-cell", i)), t.name(id).to_string(), selected.contains(&id))
+            let mut cell = rf_ui::a11y::list_item(div().id(("du-cell", i)), t.name(id).to_string(), is_selected(id))
                 .absolute()
                 .left(px(r.x))
                 .top(px(r.y))
@@ -835,7 +856,7 @@ impl Render for DiskUsageView {
                     .text_color(label_color)
                     .child(div().overflow_hidden().whitespace_nowrap().child(format::size(t.weight(id, metric))))
                     .when(two, |d| d.child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().opacity(0.85).child(t.name(id).to_string())));
-            } else if is_dir && !head && !cells.iter().any(|&(i2, _, h2, _)| h2 && i2 == id) && r.w > 44. && r.h > 20. {
+            } else if is_dir && !head && !head_ids.contains(&id) && r.w > 44. && r.h > 20. {
                 // a folder without room for its children (or one inside another folder): its name, and its size and share when they fit
                 // (issue 1217: a 40 px high folder read just "z")
                 let share = share();
@@ -885,7 +906,7 @@ impl Render for DiskUsageView {
         .size_full();
 
         // ---- footer: what is under the pointer
-        let focus = hover.or(selected.last().copied()).unwrap_or(cur);
+        let focus = hover.or(self.selected.last().copied()).unwrap_or(cur);
         let foot = {
             let path = t.path(focus);
             let mut s = format!("{}  ·  {}", path.to_string_lossy(), crate::rtl::size_after_name(&format::size(t.weight(focus, metric))));

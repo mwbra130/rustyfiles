@@ -62,32 +62,42 @@ impl TrustStore {
         self.devices.iter().any(|d| d.id == id)
     }
 
-    /// Adds (or renames) a device and writes the file.
+    /// Adds (or renames) a device and writes the file. When the write fails the device is not kept either: a pairing
+    /// that looks trusted for the session and is gone next launch is worse than one refused now.
     pub fn add(&mut self, device: TrustedDevice) -> std::io::Result<()> {
-        self.devices.retain(|d| d.fingerprint != device.fingerprint);
-        self.devices.push(device);
-        self.save()
+        let mut devices: Vec<TrustedDevice> = self.devices.iter().filter(|d| d.fingerprint != device.fingerprint).cloned().collect();
+        devices.push(device);
+        self.save(&devices)?;
+        self.devices = devices;
+        Ok(())
     }
 
     /// Keeps the speed seen with a trusted device. Nothing for a device that is not trusted.
     pub fn set_speed(&mut self, id: &str, bps: u64, measured: bool) -> std::io::Result<()> {
-        let Some(d) = self.devices.iter_mut().find(|d| d.id == id) else { return Ok(()) };
-        d.speed_bps = bps;
-        d.speed_measured = measured;
-        self.save()
+        let Some(at) = self.devices.iter().position(|d| d.id == id) else { return Ok(()) };
+        if self.devices[at].speed_bps == bps && self.devices[at].speed_measured == measured {
+            return Ok(());
+        }
+        let mut devices = self.devices.clone();
+        devices[at].speed_bps = bps;
+        devices[at].speed_measured = measured;
+        self.save(&devices)?;
+        self.devices = devices;
+        Ok(())
     }
 
     /// Forgets a device by id. False when it was not there.
     pub fn remove(&mut self, id: &str) -> std::io::Result<bool> {
-        let before = self.devices.len();
-        self.devices.retain(|d| d.id != id);
-        if self.devices.len() == before {
+        let devices: Vec<TrustedDevice> = self.devices.iter().filter(|d| d.id != id).cloned().collect();
+        if devices.len() == self.devices.len() {
             return Ok(false);
         }
-        self.save().map(|_| true)
+        self.save(&devices)?;
+        self.devices = devices;
+        Ok(true)
     }
 
-    fn save(&self) -> std::io::Result<()> {
+    fn save(&self, devices: &[TrustedDevice]) -> std::io::Result<()> {
         if self.unread {
             return Err(std::io::Error::other(format!("{} could not be read, so it is not replaced", self.path.display())));
         }
@@ -95,7 +105,7 @@ impl TrustStore {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.devices)?)?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(devices)?)?;
         std::fs::rename(&tmp, &self.path)
     }
 }
@@ -118,6 +128,22 @@ mod tests {
         std::fs::create_dir(dir.path().join(FILE)).unwrap();
         assert!(TrustStore::load(dir.path()).add(device()).is_err());
         assert!(dir.path().join(FILE).is_dir());
+    }
+
+    #[test]
+    fn a_pairing_that_cannot_be_saved_is_not_kept() {
+        // (a folder in the file's place: the save fails, and memory must match the file, not the attempt)
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(FILE)).unwrap();
+        let device = TrustedDevice { id: "a1".into(), name: "Desk".into(), fingerprint: "ff".into(), ..Default::default() };
+        let mut s = TrustStore { path: dir.path().join(FILE), devices: vec![device.clone()], unread: false };
+        assert!(s.add(TrustedDevice { id: "b2".into(), name: "Laptop".into(), fingerprint: "ee".into(), ..Default::default() }).is_err());
+        assert_eq!(s.devices(), [device.clone()], "the unsaved pairing is not trusted for the session");
+        assert!(s.remove("a1").is_err());
+        assert_eq!(s.devices(), [device], "the unsaved forgetting does not forget until restart either");
+        assert!(s.set_speed("a1", 0, false).is_ok(), "an unchanged speed needs no save");
+        assert!(s.set_speed("a1", 100, true).is_err());
+        assert_eq!(s.devices()[0].speed_bps, 0, "the unsaved speed is not kept");
     }
 
     #[test]

@@ -81,6 +81,9 @@ pub struct DupesView {
     state: State,
     /// Per group, per file: ticked to go to the Recycle Bin.
     ticks: Vec<Vec<bool>>,
+    /// The summary totals (wasted bytes, ticked count, ticked bytes), kept and refreshed only when they can
+    /// change instead of recounting every group on every frame.
+    totals: (u64, usize, u64),
     rows: Vec<Row>,
     scroll: UniformListScrollHandle,
     /// One line on what the last action did ("2 files changed since the search and were left alone").
@@ -96,7 +99,7 @@ impl EventEmitter<DiskEvent> for DupesView {}
 
 impl DupesView {
     pub fn new(parent: WeakEntity<DiskUsageView>) -> Self {
-        Self { parent, state: State::Idle, ticks: Vec::new(), rows: Vec::new(), scroll: UniformListScrollHandle::new(), note: None, checking: false, moved: false, _poll: None }
+        Self { parent, state: State::Idle, ticks: Vec::new(), totals: (0, 0, 0), rows: Vec::new(), scroll: UniformListScrollHandle::new(), note: None, checking: false, moved: false, _poll: None }
     }
 
     fn min_bytes(cx: &App) -> u64 {
@@ -109,6 +112,7 @@ impl DupesView {
         self.note = None;
         self.moved = false;
         self.ticks.clear();
+        self.totals = (0, 0, 0);
         self.rows.clear();
         self._poll = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -127,6 +131,7 @@ impl DupesView {
                         v.ticks = out.groups.iter().map(|g| spare_system(&g.files, keep_newest(&g.files))).collect();
                         v.note = nothing_ticked(&v.ticks).then(|| nothing_ticked_note().to_string());
                         v.state = State::Done { folder, out };
+                        v.refresh_totals();
                         v.rebuild_rows();
                     }
                     cx.notify();
@@ -159,6 +164,22 @@ impl DupesView {
         }
     }
 
+    fn refresh_totals(&mut self) {
+        self.totals = match &self.state {
+            State::Done { out, .. } => {
+                let wasted: u64 = out.groups.iter().map(|g| g.wasted()).sum();
+                let (ticked, ticked_bytes) = out
+                    .groups
+                    .iter()
+                    .zip(&self.ticks)
+                    .flat_map(|(g, t)| ticked_copies(g, t))
+                    .fold((0usize, 0u64), |(n, bytes), (_, frees)| (n + 1, bytes + frees));
+                (wasted, ticked, ticked_bytes)
+            }
+            _ => (0, 0, 0),
+        };
+    }
+
     fn outcome(&self) -> Option<&Outcome> {
         match &self.state {
             State::Done { out, .. } => Some(out),
@@ -175,6 +196,7 @@ impl DupesView {
         } else {
             self.note = Some(t!("Her dosyanın bir kopyası kalır: sonuncusu işaretlenemez.").to_string());
         }
+        self.refresh_totals();
         cx.notify();
     }
 
@@ -186,6 +208,7 @@ impl DupesView {
                 .map(|g| spare_system(&g.files, if newest { keep_newest(&g.files) } else { keep_oldest(&g.files) }))
                 .collect();
             self.note = nothing_ticked(&self.ticks).then(|| nothing_ticked_note().to_string());
+            self.refresh_totals();
             cx.notify();
         }
     }
@@ -199,6 +222,7 @@ impl DupesView {
                 }
             }
             self.note = None;
+            self.refresh_totals();
             cx.notify();
         }
     }
@@ -318,6 +342,7 @@ impl DupesView {
         });
         self.ticks = kept_ticks;
         self.moved = true;
+        self.refresh_totals();
         self.rebuild_rows();
         cx.notify();
     }
@@ -490,10 +515,7 @@ impl DupesView {
 
     fn render_done(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let State::Done { out, folder } = &self.state else { unreachable!() };
-        let wasted: u64 = out.groups.iter().map(|g| g.wasted()).sum();
-        let (ticked, ticked_bytes) = out.groups.iter().zip(&self.ticks)
-            .flat_map(|(g, t)| ticked_copies(g, t))
-            .fold((0usize, 0u64), |(n, bytes), (_, frees)| (n + 1, bytes + frees));
+        let (wasted, ticked, ticked_bytes) = self.totals;
         let mut summary = if out.groups.is_empty() && self.moved {
             t!("Kopyalar Geri Dönüşüm Kutusu'na taşındı.").to_string()
         } else if out.groups.is_empty() {

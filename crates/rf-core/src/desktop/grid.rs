@@ -257,7 +257,12 @@ impl Grid {
     }
     /// The first cell in column-major order that is not in `occupied`.
     pub fn first_free(&self, occupied: &HashSet<Cell>) -> Option<Cell> {
-        (0..self.len()).map(|i| self.at_index(i)).find(|c| !occupied.contains(c))
+        self.first_free_from(occupied, 0).map(|(c, _)| c)
+    }
+    /// The first free cell at or after index `from` in column-major order, with its index: for a caller that only ever adds to
+    /// `occupied`, so every cell before the last one it found is still taken and need not be tested again.
+    pub(crate) fn first_free_from(&self, occupied: &HashSet<Cell>, from: usize) -> Option<(Cell, usize)> {
+        (from..self.len()).map(|i| (self.at_index(i), i)).find(|(c, _)| !occupied.contains(c))
     }
     /// The first free cell after `from` in column-major order, wrapping round to the start; `None` when the grid is full.
     pub fn next_free_after(&self, from: Cell, occupied: &HashSet<Cell>) -> Option<Cell> {
@@ -459,6 +464,10 @@ mod tests {
         let g = grid();
         let occ: HashSet<Cell> = [Cell::new(0, 0), Cell::new(1, 0)].into_iter().collect();
         assert_eq!(g.first_free(&occ), Some(Cell::new(0, 1)));
+        // from an index on: the same search, starting there
+        assert_eq!(g.first_free_from(&occ, 1), Some((Cell::new(0, 1), 1)));
+        assert_eq!(g.first_free_from(&occ, 2), Some((Cell::new(1, 1), 3)));
+        assert_eq!(g.first_free_from(&occ, 6), None);
         // after (1,0): the next in order is (1,1)
         assert_eq!(g.next_free_after(Cell::new(1, 0), &occ), Some(Cell::new(1, 1)));
         // after the last cell: wraps to the first free one

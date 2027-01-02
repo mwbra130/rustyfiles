@@ -42,7 +42,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP, IDataObjectAsyncCapability};
+use windows::Win32::UI::Shell::{HDROP, IDataObjectAsyncCapability};
 use windows::core::{HRESULT, Interface, w};
 
 // ------------------------------------------------------------------ pure: the list, the names, the plan
@@ -203,46 +203,57 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
     // a file in it)
     let mut reserved = HashSet::new();
     let mut written = HashSet::new();
-    let parents: HashSet<String> = items
-        .iter()
-        .filter_map(|i| safe_rel(&i.name))
-        .inspect(|rel| {
-            if clash == Clash::Replace {
-                reserved.insert(rel.to_string_lossy().to_lowercase());
-            }
-        })
-        .flat_map(|rel| rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()).collect::<Vec<_>>())
-        .collect();
+    // each name is made safe once and kept for the loop below, not worked out again per item
+    let rels: Vec<Option<PathBuf>> = items.iter().map(|i| safe_rel(&i.name)).collect();
+    let mut parents: HashSet<String> = HashSet::new();
+    for rel in rels.iter().flatten() {
+        parents.extend(rel.ancestors().skip(1).map(|p| p.to_string_lossy().to_lowercase()));
+    }
     for (index, item) in items.iter().enumerate() {
-        let Some(rel) = safe_rel(&item.name) else { continue };
+        let Some(rel) = &rels[index] else { continue };
+        let mut rel = std::borrow::Cow::Borrowed(rel.as_path());
         let key = rel.to_string_lossy().to_lowercase();
         let is_dir = item.is_dir || parents.contains(&key);
-        let mut parts: Vec<String> = rel.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        // Replace applies to the file on disk, never to another attachment of this paste (as in issue 2190).
-        // Number just the leaf, leaving the folder together and the source's own numbered names free for their files.
+        let nested = rel.iter().nth(1).is_some();
+        // Keep both and Skip choose a name for the top folder, but two files inside it can still have the same name.
+        // As with Replace (#6724), number just the file and leave the source's own numbered names free.
         let mut replace = clash == Clash::Replace;
-        if replace && !is_dir && !written.insert(key) {
-            let leaf = parts.last_mut().expect("safe_rel returned a name");
-            *leaf = free_name(leaf, false, |name| {
+        if !is_dir && (replace || nested) && !written.insert(key) {
+            // The first copy already decided whether to skip this whole folder.
+            if clash == Clash::Skip {
+                let top = rel.iter().next().expect("safe_rel returned a name");
+                if let Some(None) = folders.get(&top.to_string_lossy().to_lowercase()) {
+                    continue;
+                }
+            }
+            if reserved.is_empty() {
+                reserved.extend(rels.iter().flatten().map(|p| p.to_string_lossy().to_lowercase()));
+            }
+            let leaf = rel.file_name().expect("safe_rel returned a name").to_string_lossy();
+            let name = free_name(&leaf, false, |name| {
                 let candidate = rel.with_file_name(name);
                 let key = candidate.to_string_lossy().to_lowercase();
-                !reserved.contains(&key) && !parents.contains(&key) && !taken(&dest.join(candidate))
+                // Only Replace merges into the original folder. Its files do not take names in a new copy.
+                !reserved.contains(&key) && !parents.contains(&key) && (!replace || !taken(&dest.join(candidate)))
             });
-            reserved.insert(rel.with_file_name(&*leaf).to_string_lossy().to_lowercase());
+            rel.to_mut().set_file_name(name);
+            reserved.insert(rel.to_string_lossy().to_lowercase());
             replace = false;
         }
-        let first = parts[0].clone();
-        let folder = is_dir || parts.len() > 1;
-        let known = if folder { folders.get(&first.to_lowercase()).cloned() } else { None };
+        let mut parts = rel.iter();
+        let first = parts.next().expect("safe_rel returned a name").to_string_lossy().into_owned();
+        let first_lower = first.to_lowercase();
+        let folder = is_dir || nested;
+        let known = if folder { folders.get(&first_lower).cloned() } else { None };
         let name = known.unwrap_or_else(|| {
-            let there = !used.contains(&first.to_lowercase()) && taken(&dest.join(&first));
+            let there = !used.contains(&first_lower) && taken(&dest.join(&first));
             let name = match clash {
                 Clash::Skip if there => None,
                 Clash::Replace => Some(first.clone()),
                 _ => Some(free_name(&first, folder, |n| !used.contains(&n.to_lowercase()) && !taken(&dest.join(n)))),
             };
             if folder {
-                folders.insert(first.to_lowercase(), name.clone());
+                folders.insert(first_lower.clone(), name.clone());
             }
             if let Some(n) = &name
                 && used.insert(n.to_lowercase())
@@ -252,10 +263,13 @@ pub fn plan_with(items: &[Item], dest: &Path, taken: &dyn Fn(&Path) -> bool, cla
             name
         });
         let Some(name) = name else { continue };
-        parts[0] = name;
+        let mut path = dest.join(name);
+        if nested {
+            path.push(parts.as_path());
+        }
         out.push(Planned {
             index,
-            path: parts.iter().fold(dest.to_path_buf(), |p, s| p.join(s)),
+            path,
             is_dir,
             size: item.size,
             modified: item.modified,
@@ -373,6 +387,12 @@ fn ask(data: &IDataObject, format: u16, index: i32, tymed: u32) -> windows::core
     unsafe { data.GetData(&f) }.map(Medium)
 }
 
+/// A file the source says has `size` bytes of which not one came is not pasted: it read as a finished, empty file, and took the place
+/// of the one it was to replace. (Only that much: some sources give a size that is only about right, an Outlook mail's for one.)
+fn nothing_came(size: Option<u64>, came: u64) -> Option<String> {
+    size.filter(|&s| s > 0 && came == 0).map(|s| format!("the source gave none of its {s} bytes"))
+}
+
 /// The bytes of a global block, at most `limit` of them (a block is as long as it was allocated, which can be more than was put
 /// into it).
 unsafe fn global_bytes(h: HGLOBAL, limit: Option<u64>) -> Vec<u8> {
@@ -389,8 +409,43 @@ unsafe fn global_bytes(h: HGLOBAL, limit: Option<u64>) -> Vec<u8> {
     }
 }
 
+/// Writes a global block into `file` from the locked block itself, in bounded pieces so progress and cancel are
+/// heard during a large one: the whole block was copied into a new allocation first. `Ok(false)`: cancelled.
+unsafe fn global_write(h: HGLOBAL, limit: Option<u64>, file: &mut std::fs::File, wrote: &mut dyn FnMut(u64), cancel: &AtomicBool) -> anyhow::Result<bool> {
+    unsafe {
+        let len = GlobalSize(h);
+        let len = limit.map_or(len, |l| len.min(usize::try_from(l).unwrap_or(usize::MAX)));
+        let p = GlobalLock(h) as *const u8;
+        if p.is_null() {
+            return Ok(true);
+        }
+        let bytes = std::slice::from_raw_parts(p, len);
+        let mut done = 0usize;
+        let mut result = Ok(true);
+        while done < len {
+            if cancel.load(Ordering::Relaxed) {
+                result = Ok(false);
+                break;
+            }
+            let n = (len - done).min(1 << 20);
+            match file.write_all(&bytes[done..done + n]) {
+                Ok(()) => {
+                    wrote(n as u64);
+                    done += n;
+                }
+                Err(e) => {
+                    result = Err(e.into());
+                    break;
+                }
+            }
+        }
+        let _ = GlobalUnlock(h);
+        result
+    }
+}
+
 /// Pours the contents of item `index` into `file`. `Ok(false)`: cancelled part way.
-fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File, wrote: &mut dyn FnMut(u64), cancel: &AtomicBool) -> anyhow::Result<bool> {
+fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File, buf: &mut Vec<u8>, wrote: &mut dyn FnMut(u64), cancel: &AtomicBool) -> anyhow::Result<bool> {
     let medium = ask(data, contents, p.index as i32, (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_ISTORAGE.0) as u32).context("the source did not hand the file over")?;
     if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
         // SAFETY: the medium says its union holds a stream
@@ -399,26 +454,31 @@ fn pour(data: &IDataObject, contents: u16, p: &Planned, file: &mut std::fs::File
         unsafe {
             let _ = stream.Seek(0, STREAM_SEEK_SET, None);
         }
-        let mut buf = vec![0u8; 1 << 20];
+        // One buffer for the whole drop, filled through its spare capacity: no 1 MiB allocation and zeroing per file,
+        // however small the file. Only the bytes the source reports are written.
+        if buf.capacity() < (1 << 20) {
+            buf.reserve((1 << 20) - buf.len());
+        }
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(false);
             }
+            buf.clear();
             let mut got = 0u32;
-            unsafe { stream.Read(buf.as_mut_ptr() as *mut c_void, buf.len() as u32, Some(&mut got)) }.ok().context("reading from the source")?;
+            // SAFETY: the spare capacity is at least 1 MiB the source may write; the length is set only to the count it reports.
+            unsafe { stream.Read(buf.spare_capacity_mut().as_mut_ptr() as *mut c_void, (1 << 20) as u32, Some(&mut got)) }.ok().context("reading from the source")?;
             if got == 0 {
                 return Ok(true);
             }
-            file.write_all(&buf[..got as usize])?;
+            // SAFETY: the source wrote `got` bytes into the spare capacity (never more than it was offered).
+            unsafe { buf.set_len((got as usize).min(1 << 20)) };
+            file.write_all(buf)?;
             wrote(u64::from(got));
         }
     }
     if medium.0.tymed == TYMED_HGLOBAL.0 as u32 {
         // SAFETY: the medium says its union holds a global block
-        let bytes = unsafe { global_bytes(medium.0.u.hGlobal, p.size) };
-        file.write_all(&bytes)?;
-        wrote(bytes.len() as u64);
-        return Ok(true);
+        return unsafe { global_write(medium.0.u.hGlobal, p.size, file, wrote, cancel) };
     }
     if medium.0.tymed == TYMED_ISTORAGE.0 as u32 {
         // SAFETY: the medium says its union holds a storage
@@ -467,6 +527,7 @@ pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &
     let total: u64 = planned.iter().filter(|p| !p.is_dir).filter_map(|p| p.size).sum();
     let files = planned.iter().filter(|p| !p.is_dir).count();
     let mut out = Pasted { arrived, ..Default::default() };
+    let mut buf: Vec<u8> = Vec::new();
     let (mut done, mut finished) = (0u64, 0usize);
     let fail = |out: &mut Pasted, p: &Planned, why: String| {
         out.failed += 1;
@@ -499,10 +560,14 @@ pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &
             }
         };
         let before = done;
-        let poured = pour(data, contents, p, &mut file, &mut |n| {
+        let poured = pour(data, contents, p, &mut file, &mut buf, &mut |n| {
             done += n;
             progress(Progress { bytes: (done, total), files: (finished, files), current: None });
         }, cancel);
+        let poured = match poured {
+            Ok(true) => nothing_came(p.size, done - before).map_or(Ok(true), |why| Err(anyhow::anyhow!(why))),
+            other => other,
+        };
         match poured {
             Ok(true) => {
                 if let Some(t) = p.modified.and_then(system_time) {
@@ -539,8 +604,7 @@ pub fn write_all_with(data: &IDataObject, dest: &Path, clash: Clash, progress: &
 
 /// The file a replacing write goes to first: beside the one it replaces, a name no one else uses.
 fn part_path(path: &Path) -> PathBuf {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    path.with_file_name(format!("{name}.{}.rfpart", std::process::id()))
+    crate::wide::replacement_part(path, "", &std::process::id().to_string())
 }
 
 /// The top-level names of the clipboard's virtual files that are already in `dest` (what to ask about before a paste). Same thread
@@ -621,10 +685,12 @@ fn take_chunk_buf(free_rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
 
 /// Reads one virtual file item from `data` and streams its bytes to `tx`, stopping early if `stop` is set or `tx` disconnects.
 ///
-/// WHY A SECOND WAY (issue 7131: files copied in a Sunlogin remote desktop did not paste, the first read failed with STG_E_REVERTED;
-/// File Explorer pastes them): when a source fails before its first byte, it is asked once more with the two things done differently
-/// that may upset it. Its stream is not put back to the start, and a source that can work the asynchronous way is told that the
-/// operation begins and ends. A source that gives its file the first time never sees any of this.
+/// WHY THE ASYNCHRONOUS OPERATION IS STARTED FIRST (issue 7131: files copied in Sunlogin pasted only after a long wait):
+/// Sunlogin offers `IDataObjectAsyncCapability` in asynchronous mode. Until `StartOperation` is called, its first `IStream::Read` on
+/// `FileContents` waits 60 seconds and returns `STG_E_REVERTED` (measured: 60,000.8 ms). Calling `StartOperation` first makes the same
+/// read return data at once. The retry below made the file arrive, but a minute late. So the operation is started before the first
+/// byte is asked for. If a source still fails before its first byte, it is asked once more the second way: the stream is not put back
+/// to the start, in case that is what upset it.
 fn stream_item(
     data: &IDataObject,
     contents: u16,
@@ -634,23 +700,49 @@ fn stream_item(
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
     let mut sent = false;
-    let Err(first) = stream_once(data, contents, p, tx, free_rx, stop, true, &mut sent) else { return Ok(()) };
-    if sent || stop.load(Ordering::Acquire) {
-        return Err(first);
+    let first = stream_once(data, contents, p, tx, free_rx, stop, true, &mut sent);
+    match first {
+        Ok(()) => Ok(()),
+        Err(first) if sent || stop.load(Ordering::Acquire) => Err(first),
+        Err(first) => {
+            let second = stream_once(data, contents, p, tx, free_rx, stop, false, &mut sent);
+            let told = match &second {
+                Ok(()) => "read the second way".to_string(),
+                Err(e) => format!("and the second way: {e:#}"),
+            };
+            log::warn!("paste from another program: {first:#}; {told}");
+            second.map_err(|_| first)
+        }
     }
-    // SAFETY: COM calls on the clipboard's live data object
-    let later = data.cast::<IDataObjectAsyncCapability>().ok().filter(|l| unsafe { l.StartOperation(None) }.is_ok());
-    let second = stream_once(data, contents, p, tx, free_rx, stop, false, &mut sent);
-    if let Some(l) = &later {
-        let result = HRESULT(if second.is_ok() { 0 } else { E_FAIL.0 });
-        let _ = unsafe { l.EndOperation(result, None, DROPEFFECT_COPY.0) };
+}
+
+/// The asynchronous operation of a paste (see [`stream_item`]): one for all its files, as File Explorer does. A source may let go of
+/// its files when it is told that the operation ended, so it must not end after the first of several.
+struct AsyncOperation<'a> {
+    source: Option<IDataObjectAsyncCapability>,
+    stop: &'a AtomicBool,
+    failed: bool,
+}
+
+impl<'a> AsyncOperation<'a> {
+    fn start(data: &IDataObject, stop: &'a AtomicBool) -> Self {
+        // SAFETY: COM calls on the clipboard's live data object
+        let source = data
+            .cast::<IDataObjectAsyncCapability>()
+            .ok()
+            .filter(|l| unsafe { l.GetAsyncMode().is_ok_and(|on| on.as_bool()) && l.StartOperation(None).is_ok() });
+        Self { source, stop, failed: false }
     }
-    let told = match &second {
-        Ok(()) => "read the second way".to_string(),
-        Err(e) => format!("and the second way: {e:#}"),
-    };
-    log::warn!("paste from another program: {first:#}; {told} (asynchronous source: {})", later.is_some());
-    second.map_err(|_| first)
+}
+
+impl Drop for AsyncOperation<'_> {
+    fn drop(&mut self) {
+        if let Some(l) = &self.source {
+            let result = HRESULT(if self.failed || self.stop.load(Ordering::Acquire) { E_FAIL.0 } else { 0 });
+            // SAFETY: as in `start`; this runs on the thread that started it
+            let _ = unsafe { l.EndOperation(result, None, DROPEFFECT_COPY.0) };
+        }
+    }
 }
 
 /// One try of [`stream_item`]. `rewind`: the stream is put to its start first. `sent` is set at the first bytes handed on.
@@ -694,10 +786,29 @@ fn stream_once(
         }
     }
     if medium.0.tymed == TYMED_HGLOBAL.0 as u32 {
-        // SAFETY: the medium says its union holds a global block
-        let bytes = unsafe { global_bytes(medium.0.u.hGlobal, p.size) };
-        if !bytes.is_empty() && !stop.load(Ordering::Acquire) {
-            let _ = tx.send(StreamEvent::Chunk(bytes));
+        // SAFETY: the medium says its union holds a global block; it is sent in bounded chunks from the
+        // locked block, not copied whole into one allocation first
+        unsafe {
+            let h = medium.0.u.hGlobal;
+            let len = GlobalSize(h);
+            let len = p.size.map_or(len, |l| len.min(usize::try_from(l).unwrap_or(usize::MAX)));
+            let ptr = GlobalLock(h) as *const u8;
+            if !ptr.is_null() {
+                let bytes = std::slice::from_raw_parts(ptr, len);
+                for part in bytes.chunks(STREAM_CHUNK) {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut buf = take_chunk_buf(free_rx);
+                    buf.clear();
+                    buf.extend_from_slice(part);
+                    *sent = true;
+                    if tx.send(StreamEvent::Chunk(buf)).is_err() {
+                        break;
+                    }
+                }
+                let _ = GlobalUnlock(h);
+            }
         }
         return Ok(());
     }
@@ -743,6 +854,7 @@ fn produce_data_object(
     if tx.send(StreamEvent::Plan { planned: planned.clone(), arrived }).is_err() {
         return;
     }
+    let mut operation = AsyncOperation::start(data, stop);
     for (idx, p) in planned.iter().enumerate() {
         if stop.load(Ordering::Acquire) {
             return;
@@ -763,12 +875,15 @@ fn produce_data_object(
                 }
             }
             Err(e) => {
+                operation.failed = true;
                 if stop.load(Ordering::Acquire) || tx.send(StreamEvent::FailFile(format!("{e:#}"))).is_err() {
                     return;
                 }
             }
         }
     }
+    // (ended before the paste is called done)
+    drop(operation);
     let _ = tx.send(StreamEvent::Done);
 }
 
@@ -927,6 +1042,12 @@ where
             }
             Some(StreamEvent::EndFile) => {
                 if let Some(a) = active.take() {
+                    if let Some(why) = nothing_came(planned[a.idx].size, done - a.before) {
+                        drop(a.file);
+                        let _ = std::fs::remove_file(&a.path);
+                        fail(&mut out, &planned[a.idx], why);
+                        continue;
+                    }
                     if let Some(t) = a.modified.and_then(system_time) {
                         let _ = a.file.set_modified(t);
                     }
@@ -1053,16 +1174,7 @@ fn delayed_paths(data: &IDataObject, later: &IDataObjectAsyncCapability, fetch: 
             log::warn!("a drop of files made at the drop: {e}");
             return None;
         }
-        let got = ask(data, CF_HDROP.0, -1, TYMED_HGLOBAL.0 as u32).map(|m| {
-            let drop = HDROP(m.0.u.hGlobal.0);
-            (0..DragQueryFileW(drop, u32::MAX, None))
-                .map(|i| {
-                    let mut buf = vec![0u16; DragQueryFileW(drop, i, None) as usize + 1];
-                    let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
-                    PathBuf::from(String::from_utf16_lossy(&buf[..len]))
-                })
-                .collect::<Vec<_>>()
-        });
+        let got = ask(data, CF_HDROP.0, -1, TYMED_HGLOBAL.0 as u32).map(|m| crate::clipboard::file_paths(HDROP(m.0.u.hGlobal.0), u32::MAX));
         // (kept before the source hears that all is well: it may take its files away at that word, issue 590)
         let got = got.map(|paths| keep_under(paths, &std::env::temp_dir(), root));
         let result = got.as_ref().map_or_else(|e| e.code(), |_| windows::core::HRESULT(0));
@@ -1662,6 +1774,40 @@ mod tests {
     }
 
     #[test]
+    fn pasting_a_folder_keeps_attachments_that_share_a_name_inside_it() {
+        let dir = scratch("nested-names");
+        std::fs::create_dir_all(dir.join(r"Notes\Inbox")).unwrap();
+        std::fs::write(dir.join(r"Notes\Inbox\report (4).txt"), b"old").unwrap();
+        let told: [Told; 6] = [
+            (r"Notes\Inbox\report.txt", Some(3), false, None),
+            (r"notes\inbox\REPORT.TXT", Some(3), false, None),
+            (r"Notes\Inbox\report (2).txt", Some(3), false, None),
+            (r"Notes\Inbox\report (3).txt\child", Some(3), false, None),
+            (r"Notes\Inbox\report.txt", Some(3), false, None),
+            (r"Notes\Other\report.txt", Some(3), false, None),
+        ];
+        let files = [b"one", b"two", b"tri", b"sub", b"end", b"alt"];
+        let paste = |dest: &Path, clash| {
+            let data = source(&told, files.map(|s| Some(s.to_vec())).into(), true);
+            write_all_with(&data, dest, clash, &mut |_| {}, &AtomicBool::new(false)).unwrap()
+        };
+        let fresh = dir.join("fresh");
+        std::fs::create_dir(&fresh).unwrap();
+        assert!(paste(&dir, Clash::Skip).arrived.is_empty());
+        for (dest, clash, folder) in [(&dir, Clash::KeepBoth, "Notes (2)"), (&fresh, Clash::Skip, "Notes")] {
+            let result = paste(dest, clash);
+            assert_eq!(result.failed, 0, "{:?}", result.first_error);
+            let top = dest.join(folder);
+            assert_eq!(result.arrived, [top.clone()]);
+            for (name, bytes) in [r"Inbox\report.txt", r"Inbox\REPORT (4).TXT", r"Inbox\report (2).txt", r"Inbox\report (3).txt\child", r"Inbox\report (5).txt", r"Other\report.txt"].into_iter().zip(files) {
+                assert_eq!(std::fs::read(top.join(name)).unwrap(), *bytes);
+            }
+        }
+        assert_eq!(std::fs::read(dir.join(r"Notes\Inbox\report (4).txt")).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn replacing_a_file_keeps_both_attachments_of_that_name() {
         let dir = std::env::temp_dir().join(format!("rf-vfiles-attachments-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -1709,6 +1855,28 @@ mod tests {
         assert!(got.arrived.is_empty());
         assert_eq!(std::fs::read(dir.join("test.txt")).unwrap(), b"old");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_a_long_attachment_keeps_its_full_name() {
+        let dir = scratch("long-attachment");
+        let name = format!("{}x.txt", "😀".repeat(125));
+        let target = dir.join(&name);
+        std::fs::write(&target, b"old").unwrap();
+        let told: [Told; 1] = [(&name, Some(3), false, None)];
+        let empty = source(&told, vec![Some(Vec::new())], true);
+        let failed = write_all_with(&empty, &dir, Clash::Replace, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(failed.failed, 1);
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let data = source(&told, vec![Some(b"new".to_vec())], true);
+        let got = write_all_with(&data, &dir, Clash::Replace, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let contents = std::fs::read(&target).unwrap();
+        let count = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(got.failed, 0, "{:?}", got.first_error);
+        assert_eq!(contents, b"new");
+        assert_eq!(count, 1, "no temporary file left");
     }
 
     #[test]
@@ -1786,7 +1954,7 @@ mod tests {
     /// A drag like a web view's: the paths are refused until the target starts the asynchronous operation.
     #[implement(IDataObject, IDataObjectAsyncCapability)]
     struct DelayedSource {
-        path: String,
+        paths: Vec<PathBuf>,
         started: std::sync::Arc<AtomicBool>,
     }
 
@@ -1800,7 +1968,10 @@ mod tests {
             let mut bytes = 20u32.to_le_bytes().to_vec();
             bytes.extend([0u8; 12]);
             bytes.extend(1u32.to_le_bytes());
-            bytes.extend(self.path.encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes));
+            for path in &self.paths {
+                bytes.extend(crate::wide::wide(path).into_iter().flat_map(u16::to_le_bytes));
+            }
+            bytes.extend([0, 0]);
             global_medium(&bytes)
         }
         fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> windows::core::Result<()> {
@@ -1854,12 +2025,22 @@ mod tests {
     #[test]
     fn a_drag_whose_files_are_made_at_the_drop_is_taken_and_asked_for() {
         let started = std::sync::Arc::new(AtomicBool::new(false));
-        let data: IDataObject = DelayedSource { path: r"C:\Temp\chrome_drag1\Teklif.pdf".into(), started: started.clone() }.into();
+        let data: IDataObject = DelayedSource { paths: vec![r"C:\Temp\chrome_drag1\Teklif.pdf".into()], started: started.clone() }.into();
         let root = PathBuf::from(r"C:\Temp\rustyfiles-drop");
         assert_eq!(drag_paths_under(&data, false, &root), Some(vec![root.join("attachment")]));
         assert!(!started.load(Ordering::Relaxed), "nothing is asked for while the drag is only over the window");
         assert_eq!(drag_paths_under(&data, true, &root), Some(vec![PathBuf::from(r"C:\Temp\chrome_drag1\Teklif.pdf")]));
         assert!(!started.load(Ordering::Relaxed), "the operation is ended");
+    }
+
+    #[test]
+    fn dropping_files_keeps_distinct_windows_names_distinct() {
+        use std::os::windows::ffi::OsStringExt;
+        let root = Path::new(r"Z:\example");
+        let path = |units: &[u16]| root.join(std::ffi::OsString::from_wide(units)).with_extension("txt");
+        let paths = vec![path(&[0xd800]), path(&[0xfffd]), path(&[0xdc00]), path(&[0xd83d, 0xde00])];
+        let data: IDataObject = DelayedSource { paths: paths.clone(), started: Default::default() }.into();
+        assert_eq!(drag_paths_under(&data, true, root), Some(paths));
     }
 
     /// An `IStream` that yields `first_chunk` on the first `Read`, then blocks on `gate` until released (simulating a
@@ -1873,11 +2054,19 @@ mod tests {
         /// A `Seek` ends the stream (issue 7131).
         seek_ends_it: bool,
         ended: AtomicBool,
+        /// Whether the data object's asynchronous operation has been started; the stream refuses to read until it has (Sunlogin).
+        operation_started: std::sync::Arc<AtomicBool>,
+        /// Reads attempted before that operation was started.
+        doomed_before_start: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[allow(non_snake_case)]
     impl windows::Win32::System::Com::ISequentialStream_Impl for StallingStream_Impl {
         fn Read(&self, pv: *mut c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
+            if !self.operation_started.load(Ordering::Acquire) {
+                self.doomed_before_start.fetch_add(1, Ordering::Relaxed);
+                return windows::Win32::Foundation::STG_E_REVERTED;
+            }
             if self.ended.load(Ordering::Acquire) {
                 return windows::Win32::Foundation::STG_E_REVERTED;
             }
@@ -1943,7 +2132,7 @@ mod tests {
     }
 
     /// Data object serving normal files plus one item backed by [`StallingStream`].
-    #[implement(IDataObject)]
+    #[implement(IDataObject, IDataObjectAsyncCapability)]
     struct StallingSource {
         formats: (u16, u16),
         group: Vec<u8>,
@@ -1953,6 +2142,29 @@ mod tests {
         stalled: std::sync::Arc<AtomicBool>,
         gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
         seek_ends_it: bool,
+        operation_started: std::sync::Arc<AtomicBool>,
+        doomed_before_start: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[allow(non_snake_case)]
+    impl IDataObjectAsyncCapability_Impl for StallingSource_Impl {
+        fn SetAsyncMode(&self, _: BOOL) -> windows::core::Result<()> {
+            Ok(())
+        }
+        fn GetAsyncMode(&self) -> windows::core::Result<BOOL> {
+            Ok(true.into())
+        }
+        fn StartOperation(&self, _: Ref<windows::Win32::System::Com::IBindCtx>) -> windows::core::Result<()> {
+            self.operation_started.store(true, Ordering::Release);
+            Ok(())
+        }
+        fn InOperation(&self) -> windows::core::Result<BOOL> {
+            Ok(self.operation_started.load(Ordering::Acquire).into())
+        }
+        fn EndOperation(&self, _: HRESULT, _: Ref<windows::Win32::System::Com::IBindCtx>, _: u32) -> windows::core::Result<()> {
+            self.operation_started.store(false, Ordering::Release);
+            Ok(())
+        }
     }
 
     #[allow(non_snake_case)]
@@ -1974,6 +2186,8 @@ mod tests {
                     gate: self.gate.clone(),
                     seek_ends_it: self.seek_ends_it,
                     ended: AtomicBool::new(false),
+                    operation_started: self.operation_started.clone(),
+                    doomed_before_start: self.doomed_before_start.clone(),
                 }
                 .into();
                 return Ok(STGMEDIUM {
@@ -2032,6 +2246,8 @@ mod tests {
                 stalled: Default::default(),
                 gate: std::sync::Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
                 seek_ends_it: true,
+                operation_started: Default::default(),
+                doomed_before_start: Default::default(),
             }
             .into();
             Ok(src)
@@ -2040,6 +2256,40 @@ mod tests {
         assert_eq!((got.failed, got.first_error), (0, None));
         assert_eq!(std::fs::read(dir.join("remote.txt")).unwrap(), b"hello");
         assert_eq!(std::fs::read(dir.join("plain.txt")).unwrap(), b"plain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sunlogin (issue 7131) holds its first read for a minute and fails unless the asynchronous operation has been started.
+    /// It must be started before the first read: a retry afterwards still leaves the paste a minute late.
+    #[test]
+    fn a_source_that_waits_for_the_operation_is_not_read_before_it_starts() {
+        let dir = scratch("async-first");
+        let started: std::sync::Arc<AtomicBool> = Default::default();
+        let doomed: std::sync::Arc<std::sync::atomic::AtomicUsize> = Default::default();
+        let (source_started, source_doomed) = (started.clone(), doomed.clone());
+        let got = paste_from_sta_source(&dir, Clash::KeepBoth, &mut |_| {}, &AtomicBool::new(false), move || {
+            // (the second file: the operation must not have ended after the first)
+            let told: [Told; 2] = [("first.pdf", Some(3), false, None), ("remote.pdf", Some(5), false, None)];
+            let src: IDataObject = StallingSource {
+                formats: formats(),
+                group: group(&told),
+                ready_files: vec![Some(b"one".to_vec()), None],
+                stall_index: 1,
+                stall_chunk: b"hello".to_vec(),
+                stalled: Default::default(),
+                gate: std::sync::Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
+                seek_ends_it: false,
+                operation_started: source_started,
+                doomed_before_start: source_doomed,
+            }
+            .into();
+            Ok(src)
+        })
+        .unwrap();
+        assert_eq!((got.failed, got.first_error), (0, None));
+        assert_eq!(std::fs::read(dir.join("remote.pdf")).unwrap(), b"hello");
+        assert_eq!(doomed.load(Ordering::Relaxed), 0, "a read was tried before the asynchronous operation was started");
+        assert!(!started.load(Ordering::Acquire), "the asynchronous operation was not ended");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2079,6 +2329,8 @@ mod tests {
                 stalled: stalled_src,
                 gate: gate_src,
                 seek_ends_it: false,
+                operation_started: Default::default(),
+                doomed_before_start: Default::default(),
             }
             .into();
             Ok(src)
@@ -2141,6 +2393,8 @@ mod tests {
                 stalled: stalled_src,
                 gate: gate_src,
                 seek_ends_it: false,
+                operation_started: Default::default(),
+                doomed_before_start: Default::default(),
             }
             .into();
             Ok(src)

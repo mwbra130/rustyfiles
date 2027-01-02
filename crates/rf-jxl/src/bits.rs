@@ -47,9 +47,13 @@ impl BitWriter {
         self.buf
     }
 
-    /// Another writer's bits, appended bit by bit (neither needs to be aligned).
+    /// Another writer's bits, appended a word at a time (neither needs to be aligned).
     pub fn append(&mut self, other: &BitWriter) {
-        for &b in &other.buf {
+        let mut chunks = other.buf.chunks_exact(4);
+        for c in &mut chunks {
+            self.put(u32::from_le_bytes(c.try_into().unwrap()) as u64, 32);
+        }
+        for &b in chunks.remainder() {
             self.put(b as u64, 8);
         }
         let mut acc = other.acc;

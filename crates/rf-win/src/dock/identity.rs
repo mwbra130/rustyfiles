@@ -410,7 +410,16 @@ pub(super) fn store_id(exe: &std::path::Path) -> Option<String> {
 /// Resolves a saved Store pin's executable, falling back to the newest installed version of the same package family
 /// when an update replaced the old versioned folder (#6251). Keeps `store_id` strict for live window matching.
 pub(super) fn repair_store_id(exe: &std::path::Path) -> Option<String> {
-    resolve_store_pin_id(
+    // a pin whose app is gone cannot be repaired, and asking again every 20 seconds re-listed the package
+    // family and re-read its manifest for the life of the process: a failure is kept for a minute, so
+    // an app that is being updated or installed again is still picked up soon
+    static FAILED: std::sync::LazyLock<std::sync::Mutex<HashMap<std::path::PathBuf, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+    if let Ok(failed) = FAILED.lock()
+        && failed.get(exe).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(60))
+    {
+        return None;
+    }
+    let found = resolve_store_pin_id(
         exe,
         store_id,
         |family| {
@@ -420,7 +429,18 @@ pub(super) fn repair_store_id(exe: &std::path::Path) -> Option<String> {
             Some((current, dir))
         },
         |dir| std::fs::read_to_string(dir.join("AppxManifest.xml")).ok(),
-    )
+    );
+    if let Ok(mut failed) = FAILED.lock() {
+        if found.is_some() {
+            failed.remove(exe);
+        } else {
+            if failed.len() >= 256 {
+                failed.clear();
+            }
+            failed.insert(exe.to_owned(), std::time::Instant::now());
+        }
+    }
+    found
 }
 
 fn resolve_store_pin_id(
