@@ -121,8 +121,22 @@ pub fn set_blocking(kind: Kind, on: bool) -> Result<(), String> {
     }
     let radio = find(kind).ok_or_else(|| format!("the machine has no such radio ({})", listing()))?;
     let answer = radio.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).and_then(|op| op.join()).map_err(|e| e.to_string())?;
-    allowed(answer, "the switch")
+    allowed(answer, "the switch")?;
+    // Windows can say yes and leave the radio as it was: the control centre's switch then flips and falls back, and the log said
+    // nothing (Wi-Fi that goes off but not on again, seen on 1.3.6-beta.4).
+    let wanted = if on { Power::On } else { Power::Off };
+    for _ in 0..SETTLE_TRIES {
+        if power_of(&radio) == wanted {
+            return Ok(());
+        }
+        std::thread::sleep(SETTLE_WAIT);
+    }
+    Err(format!("Windows said yes, but the radio is still {:?}; {}", power_of(&radio), listing()))
 }
+
+/// How long a switched radio is given to report its new state before the log says that it did not.
+const SETTLE_TRIES: u32 = 12;
+const SETTLE_WAIT: Duration = Duration::from_millis(250);
 
 /// The user pressed a radio's button: switches it on a thread of its own and returns at once.
 pub fn set(kind: Kind, on: bool) {

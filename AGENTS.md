@@ -72,10 +72,10 @@ cargo test -p rf-app -p rf-win -p rf-core
   depend on the machine: if one fails, run it alone before believing it, and never loosen its limit.
 - **A test fails?** Run it on a clean `main` first. If it fails there too it is not yours: say so in
   the pull request, and do not "fix", skip or delete it on the way.
-- **What CI runs on a pull request:** `cargo test --workspace`, a release build
-  (`cargo build --release -p rf-app -p rf-dialog`), and a release build for Windows on ARM with
-  `--locked` (`--target aarch64-pc-windows-msvc`). CI also checks and tests `rf-linux`, checks `rf-app`
-  on Linux (advisory) and runs cargo-deny. The code has to compile for ARM64 too (no
+- **What CI runs on a pull request:** `cargo test --workspace`, a check and the tests of `rf-linux`, a
+  check of `rf-app` on Linux (advisory) and cargo-deny. Your pull requests are tested one at a time.
+  Before a merge the maintainer's run adds the release build (`cargo build --release -p rf-app -p rf-dialog`)
+  and the one for Windows on ARM with `--locked` (`--target aarch64-pc-windows-msvc`), so the code has to compile for ARM64 too (no
   x86-only code without a `cfg`), and `Cargo.lock` has to be committed whenever a dependency changed.
 
 ## Commits and the pull request's text

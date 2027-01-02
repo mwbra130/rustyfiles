@@ -201,15 +201,32 @@ impl State {
         let Some(span) = self.span.as_mut() else { return false };
         // A gap between paragraphs belongs to the nearest edge. In a table
         // the horizontal distance breaks ties between cells on the same row.
-        let Some((block, b, _)) = self.blocks.iter().enumerate().filter_map(|(i, b)| {
-            let r = b.hit.bounds.intersect(&b.hit.content_mask.bounds);
-            (r.size.width > px(0.) && r.size.height > px(0.)).then_some((i, b, distance(r, p)))
-        }).min_by_key(|(_, _, distance)| *distance) else { return false };
+        let Some(block) = nearest_block(self.blocks.iter().map(|b| (b.hit.bounds, b.hit.content_mask.bounds)), p) else { return false };
+        let b = &self.blocks[block];
         let head = End { block, bytes: b.content.unit(p, span.clicks) };
         if head == span.head { return false; }
         span.head = head;
         true
     }
+}
+
+/// The nearest block to `p` by (vertical, horizontal) distance to its visible
+/// part; the first block wins a tie. Scanned in reverse so the block under
+/// the pointer, usually near the end of a drag, sets a best distance early:
+/// a block whose full bounds are already farther than that cannot win, since
+/// its visible part lies inside them, so its intersect is skipped.
+fn nearest_block(rects: impl DoubleEndedIterator<Item = (Bounds<Pixels>, Bounds<Pixels>)> + ExactSizeIterator, p: Point<Pixels>) -> Option<usize> {
+    let mut best: Option<(usize, (Pixels, Pixels))> = None;
+    for (i, (bounds, mask)) in rects.enumerate().rev() {
+        if let Some((_, bd)) = best {
+            if distance(bounds, p) > bd { continue; }
+        }
+        let r = bounds.intersect(&mask);
+        if r.size.width <= px(0.) || r.size.height <= px(0.) { continue; }
+        let d = distance(r, p);
+        if best.is_none_or(|(_, bd)| d <= bd) { best = Some((i, d)); }
+    }
+    best.map(|(i, _)| i)
 }
 
 fn distance(r: Bounds<Pixels>, p: Point<Pixels>) -> (Pixels, Pixels) {
@@ -482,7 +499,7 @@ impl Element for Unseen {
 
 // Only the two active endpoints survive the frame. Keep their identity and
 // text until prepaint finishes so a new page cannot inherit an old range.
-pub struct Previous([(GlobalElementId, Content); 2]);
+pub struct Previous([(GlobalElementId, Content, usize); 2]);
 
 impl Element for Selection {
     type RequestLayoutState = ();
@@ -502,7 +519,7 @@ impl Element for Selection {
         let mut state = self.state.borrow_mut();
         let previous = state.span.as_ref().map(|s| Previous([&s.anchor, &s.head].map(|end| {
             let b = &state.blocks[end.block];
-            (b.id.clone(), b.content.clone())
+            (b.id.clone(), b.content.clone(), end.block)
         })));
         state.blocks.clear();
         previous
@@ -511,8 +528,14 @@ impl Element for Selection {
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), previous: &mut Option<Previous>, window: &mut Window, _: &mut App) {
         let mut state = self.state.borrow_mut();
         if let Some(Previous(old)) = previous.take() {
-            let [anchor, head] = old.map(|(id, content)| {
-                state.blocks.iter().position(|b| b.id == id && b.content.same_text(&content))
+            let [anchor, head] = old.map(|(id, content, hint)| {
+                // The block usually sits where it sat last frame; check there
+                // first, with the full scan kept for when things moved.
+                if state.blocks.get(hint).is_some_and(|b| b.id == id && b.content.same_text(&content)) {
+                    Some(hint)
+                } else {
+                    state.blocks.iter().position(|b| b.id == id && b.content.same_text(&content))
+                }
             });
             if let (Some(a), Some(b), Some(s)) = (anchor, head, state.span.as_mut()) {
                 s.anchor.block = a;
@@ -654,7 +677,7 @@ fn paint_range(layout: &TextLayout, text: &str, range: Range<usize>, color: Hsla
 
 #[cfg(test)]
 mod tests {
-    use super::{Bounds, End, Span, distance, plain_unit, point, px, scroll_delta, tokens};
+    use super::{Bounds, End, Span, distance, nearest_block, plain_unit, point, px, scroll_delta, tokens};
 
     #[test]
     fn a_drag_copies_in_reading_order_even_when_it_goes_backwards() {
@@ -686,6 +709,23 @@ mod tests {
         assert!(distance(rect(14., 0.), p) < distance(rect(22., 0.), p));
         assert!(!tokens::selection::dragged(point(px(-3.), px(3.))));
         assert!(tokens::selection::dragged(point(px(0.), px(-4.))));
+    }
+
+    #[test]
+    fn nearest_block_keeps_the_first_of_a_tie() {
+        let rect = |y: f32| Bounds::from_corners(point(px(0.), px(y)), point(px(100.), px(y + 20.)));
+        let mask = Bounds::from_corners(point(px(0.), px(0.)), point(px(800.), px(1000.)));
+        let blocks = [(rect(0.), mask), (rect(24.), mask), (rect(48.), mask)];
+        // In the gap, both neighbours are 2px away: the first one wins.
+        assert_eq!(nearest_block(blocks.iter().copied(), point(px(50.), px(22.))), Some(0));
+        assert_eq!(nearest_block(blocks.iter().copied(), point(px(50.), px(58.))), Some(2));
+        // Overlapping blocks both holding the pointer: the first one wins.
+        let over = [(rect(0.), mask), (rect(0.), mask)];
+        assert_eq!(nearest_block(over.iter().copied(), point(px(50.), px(10.))), Some(0));
+        // A block the mask cuts out entirely is not a candidate.
+        let cut = Bounds::from_corners(point(px(0.), px(30.)), point(px(800.), px(1000.)));
+        let masked = [(rect(0.), cut), (rect(48.), mask)];
+        assert_eq!(nearest_block(masked.iter().copied(), point(px(50.), px(10.))), Some(1));
     }
 
     #[test]

@@ -144,7 +144,7 @@ fn md_span(s: &Span, before: Option<char>, after: Option<char>) -> String {
         let pad = if core.starts_with('`') || core.ends_with('`') { " " } else { "" };
         format!("{fence}{pad}{}{pad}{fence}", core.replace('\n', " "))
     } else {
-        md_escape(&core).replace('\n', "\\\n")
+        if s.link.is_some() { crate::text::escape_signs(&core) } else { md_escape(&core) }.replace('\n', "\\\n")
     };
     // Stars mark nothing between a letter and a sign: `**Name:**Ada` shows its stars. HTML's own tags do there, and between two
     // marked spans, whose stars would run together.
@@ -1013,6 +1013,13 @@ mod tests {
     fn a_link_with_a_bold_word_gives_its_address_once_in_text() {
         let doc = doc_read::markdown("See [the **new** docs](https://a.com), [**https**://b.com](https://b.com) and [x](https://c.com)[y](https://d.com).", None);
         assert_eq!(txt(&doc, &mut Vec::new()), "See the new docs (https://a.com), https://b.com and x (https://c.com)y (https://d.com).\n");
+    }
+
+    #[test]
+    fn an_address_in_the_words_of_a_link_makes_no_second_link() {
+        let words = Span { link: Some("https://a.com/b_c".into()), ..Span::plain("[https://a.com/b_c]") };
+        let doc = Document { blocks: vec![Block::Para(vec![words])], ..Document::default() };
+        assert_eq!(markdown(&doc, &mut Vec::new()), "[\\[https://a.com/b\\_c\\]](https://a.com/b_c)\n");
     }
 
     #[test]

@@ -102,6 +102,15 @@ impl Question {
             Question::Pair { peer, .. } => format!("pair-{peer}"),
         }
     }
+
+    /// Whether this question is asked in a toast, without making its key string to look it up:
+    /// the window asks this of every question on every frame it draws.
+    fn in_toast(&self, f: &Ferry) -> bool {
+        match self {
+            Question::Offer(o) => f.toast_offers.contains(&o.id),
+            Question::Pair { peer, .. } => f.toast_pairs.contains(peer),
+        }
+    }
 }
 
 /// What it was started with: a change of any of these starts it anew (the crate takes them once).
@@ -123,8 +132,10 @@ pub struct Ferry {
     /// The transfers coming in, with the name of the device they come from (for the toast when they arrive).
     incoming: HashMap<u64, String>,
     questions: Vec<Question>,
-    /// The questions asked in a toast (by key); the others are asked in the window.
-    in_toast: std::collections::HashSet<String>,
+    /// The questions asked in a toast, by offer id and by pairing peer; the others are asked in the window.
+    /// Kept apart so checking one does not remake its key string (see [`Question::in_toast`]).
+    toast_offers: std::collections::HashSet<u64>,
+    toast_pairs: std::collections::HashSet<String>,
     /// The devices this PC's user said no to pairing with: that pairing's end is not a failure to tell them about.
     declined: std::collections::HashSet<String>,
     window: Option<WindowHandle<QuestionView>>,
@@ -216,13 +227,33 @@ fn start(w: Started, cx: &mut App) {
     f.started = Some(w);
     match Nearby::start(config, Arc::new(Listener(tx))) {
         Ok(n) => {
-            f.nearby = Some(n);
+            f.nearby = Some(n.clone());
             f.problem = None;
-            watch_link(cx);
+            watch_link(&n, cx);
         }
         Err(e) => {
             log::warn!("ferry: cannot start: {e}");
             f.problem = Some(e.to_string());
+        }
+    }
+}
+
+impl Ferry {
+    fn toast_insert(&mut self, q: &Question) {
+        match q {
+            Question::Offer(o) => { self.toast_offers.insert(o.id); }
+            Question::Pair { peer, .. } => { self.toast_pairs.insert(peer.clone()); }
+        }
+    }
+
+    /// Takes the question with this key out of the toasts. Whether it was in one.
+    fn toast_remove(&mut self, key: &str) -> bool {
+        if let Some(id) = key.strip_prefix("offer-").and_then(|n| n.parse::<u64>().ok()) {
+            self.toast_offers.remove(&id)
+        } else if let Some(peer) = key.strip_prefix("pair-") {
+            self.toast_pairs.remove(peer)
+        } else {
+            false
         }
     }
 }
@@ -234,8 +265,11 @@ fn stop(cx: &mut App) {
     f.problem = None;
     f.questions.clear();
     f.declined.clear();
-    for key in f.in_toast.drain() {
-        rf_win::toast_post::remove(crate::installer::APP_ID, &key);
+    for id in f.toast_offers.drain() {
+        rf_win::toast_post::remove(crate::installer::APP_ID, &format!("offer-{id}"));
+    }
+    for peer in f.toast_pairs.drain() {
+        rf_win::toast_post::remove(crate::installer::APP_ID, &format!("pair-{peer}"));
     }
     f.incoming.clear();
     f.viewing = None;
@@ -374,6 +408,11 @@ fn track(cx: &mut App, transfer: u64, title: String, dest: Option<PathBuf>) {
         move |tracker| {
             let mut cancelled = false;
             loop {
+                // (looked at every time round: a steady transfer reports more often than the wait below ends, and never got to it)
+                if !cancelled && tracker.cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    nearby.cancel(transfer);
+                }
                 match rx.recv_timeout(Duration::from_millis(150)) {
                     Ok(Step::Progress(done, total)) => {
                         tracker.bytes.set(done, total);
@@ -383,12 +422,7 @@ fn track(cx: &mut App, transfer: u64, title: String, dest: Option<PathBuf>) {
                     Ok(Step::End(r)) if r.ok => return Ok(true),
                     Ok(Step::End(r)) if r.cancelled || cancelled => return Ok(false),
                     Ok(Step::End(r)) => return Err(anyhow::anyhow!("{}", failure_text(r.error.as_deref()))),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if !cancelled && tracker.cancel.load(Ordering::Relaxed) {
-                            cancelled = true;
-                            nearby.cancel(transfer);
-                        }
-                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     // (Ferry stopped meanwhile)
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(false),
                 }
@@ -401,12 +435,17 @@ fn track(cx: &mut App, transfer: u64, title: String, dest: Option<PathBuf>) {
     }
 }
 
+/// The reason of a yes that came after the other device had stopped waiting.
+const OFFER_OVER: &str = "the offer is over";
+
 /// The crate's reasons are English sentences for logs: the ones a user meets get words of the interface.
 fn failure_text(error: Option<&str>) -> String {
     let e = error.unwrap_or_default();
     let has = |s: &str| e.contains(s);
     if has("only takes files from its trusted devices") {
         t!("O cihaz yalnızca güvenilir cihazlarından dosya alıyor. Önce eşleştirin.").to_string()
+    } else if has(OFFER_OVER) {
+        t!("Karşı taraf beklemeyi bıraktı. Dosyaları yeniden göndermesini isteyin.").to_string()
     } else if has("declined") {
         t!("Karşı taraf reddetti.").to_string()
     } else if has("did not answer") || has("no answer") || has("timed out") {
@@ -432,10 +471,10 @@ fn ask(q: Question, cx: &mut App) {
     let toasted = toast_question(&q, cx);
     let f = cx.global_mut::<Ferry>();
     f.questions.retain(|x| x.key() != key);
-    f.questions.push(q);
     if toasted {
-        f.in_toast.insert(key.clone());
+        f.toast_insert(&q);
     }
+    f.questions.push(q);
     f.next_ask += 1;
     let this = f.next_ask;
     f.asked.insert(key.clone(), this);
@@ -458,9 +497,15 @@ fn answer(q: &Question, yes: bool, cx: &mut App) {
     match q {
         Question::Offer(o) if yes => {
             let dest = inbox_of(cx.global::<Settings>());
-            n.accept(o.id, dest.to_string_lossy().into_owned());
-            cx.global_mut::<Ferry>().incoming.insert(o.transfer, o.from_name.clone());
+            let in_time = n.accept_in_time(o.id, dest.to_string_lossy().into_owned());
+            if in_time {
+                cx.global_mut::<Ferry>().incoming.insert(o.transfer, o.from_name.clone());
+            }
             track(cx, o.transfer, format!("{}: {}", t!("Ferry ile alınıyor"), o.from_name), Some(dest));
+            // (no news comes for an offer that is over: its card ends here, it used to wait for ever)
+            if !in_time && let Some(tx) = cx.global_mut::<Ferry>().transfers.remove(&o.transfer) {
+                let _ = tx.send(Step::End(TransferResult { ok: false, cancelled: false, error: Some(OFFER_OVER.into()), paths: Vec::new() }));
+            }
         }
         Question::Offer(o) => n.reject(o.id),
         Question::Pair { peer, .. } => {
@@ -480,7 +525,7 @@ fn forget_question(key: &str, cx: &mut App) {
     let f = cx.global_mut::<Ferry>();
     f.questions.retain(|x| x.key() != key);
     f.asked.remove(key);
-    if f.in_toast.remove(key) {
+    if f.toast_remove(key) {
         rf_win::toast_post::remove(crate::installer::APP_ID, key);
     }
     sync_window(cx);
@@ -561,7 +606,7 @@ fn on_toast(arg: &str, cx: &mut App) {
         }
         // a click on the question's toast itself: it goes away, so the question moves to the window
         "show" => {
-            cx.global_mut::<Ferry>().in_toast.remove(rest);
+            cx.global_mut::<Ferry>().toast_remove(rest);
             sync_window(cx);
         }
         "open" => {
@@ -623,24 +668,26 @@ fn arrived(transfer: u64, from: String, paths: Vec<String>, cx: &mut App) {
 
 /// Marks a received file, or every file in a received folder (links are not followed).
 fn mark_tree(path: &std::path::Path, from: &str) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
-    if meta.is_dir() {
-        if let Ok(rd) = std::fs::read_dir(path) {
-            for e in rd.flatten() {
-                mark_tree(&e.path(), from);
+    // its own stack: a received folder nested thousands deep must not overflow the thread's
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&path) {
+                stack.extend(rd.flatten().map(|e| e.path()));
             }
+        } else if meta.is_file()
+            && let Err(e) = rf_win::fileinfo::mark_downloaded(&path, from)
+        {
+            log::info!("ferry: cannot mark {}: {e}", path.display());
         }
-    } else if meta.is_file()
-        && let Err(e) = rf_win::fileinfo::mark_downloaded(path, from)
-    {
-        log::info!("ferry: cannot mark {}: {e}", path.display());
     }
 }
 
 /// The question window: open while a question is asked in it (not in a toast), closed when none is, redrawn when they change.
 fn sync_window(cx: &mut App) {
     let Some(f) = cx.try_global::<Ferry>() else { return };
-    let empty = f.questions.iter().all(|q| f.in_toast.contains(&q.key()));
+    let empty = f.questions.iter().all(|q| q.in_toast(f));
     let window = f.window;
     // (an answer comes from a click IN the window, while the window is busy and cannot be updated: the update failed, the handle
     // was dropped all the same, and the empty window stayed on the screen with nothing to close it, issue 394; so it is done next)
@@ -735,7 +782,7 @@ impl Render for QuestionView {
         // (the questions asked in a toast are not asked here too)
         let questions: Vec<Question> = cx
             .try_global::<Ferry>()
-            .map(|f| f.questions.iter().filter(|q| !f.in_toast.contains(&q.key())).cloned().collect())
+            .map(|f| f.questions.iter().filter(|q| !q.in_toast(f)).cloned().collect())
             .unwrap_or_default();
         let Some(q) = questions.first().cloned() else {
             // nothing left to ask: the window goes, whatever lost it (it stayed on the screen, empty, issue 394)
@@ -870,7 +917,7 @@ pub(crate) fn peers(cx: &App) -> Vec<Peer> {
 
 pub(crate) fn send(peer: &Peer, paths: Vec<PathBuf>, cx: &mut App) {
     let Some(n) = cx.global::<Ferry>().nearby.clone() else { return };
-    match n.send(peer.id.clone(), paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()) {
+    match n.send(peer.id.clone(), paths) {
         Ok(transfer) => track(cx, transfer, format!("{}: {}", t!("Ferry ile gönderiliyor"), peer.name), None),
         Err(e) => log::warn!("ferry: cannot send to {}: {e}", peer.name),
     }
@@ -1168,12 +1215,19 @@ fn measure(peer_id: String, cx: &mut App) {
 
 /// Tells the crate this PC's network link and keeps telling it while Ferry runs (a Wi-Fi rate drifts; the crate announces a real
 /// change only). Read every 30 seconds, off the UI thread: one routing-table look and one interface row.
-fn watch_link(cx: &mut App) {
+///
+/// It belongs to the service it was started for: after a restart (a new name or inbox) the earlier loop would find the new service and
+/// go on beside that one's own (issue 9437).
+fn watch_link(of: &Arc<Nearby>, cx: &mut App) {
+    let of = Arc::downgrade(of);
     cx.spawn(async move |cx| {
         loop {
             let link = cx.background_executor().spawn(async { rf_win::network::lan_link() }).await;
             let running = cx.update(|cx| {
                 let Some(n) = cx.has_global::<Ferry>().then(|| cx.global::<Ferry>().nearby.clone()).flatten() else { return false };
+                if !std::ptr::eq(Arc::as_ptr(&n), of.as_ptr()) {
+                    return false;
+                }
                 let (kind, mbps) = match link {
                     Some((rf_win::network::LinkType::Wifi, m)) => (LinkKind::Wifi, m),
                     Some((rf_win::network::LinkType::Ethernet, m)) => (LinkKind::Ethernet, m),

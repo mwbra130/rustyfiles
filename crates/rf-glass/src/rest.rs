@@ -101,6 +101,15 @@ pub(super) fn facts_of(own_root: isize, fg_root: isize, under_pointer: isize, la
     (Facts { front, pointer, since: last.map(|t| now.saturating_duration_since(t)), freeze, drawn }, last)
 }
 
+/// Whether a window's glass rests because a game or a film of another program fills `game`, the monitor in front (`None`: there is none).
+/// WHY: some games lose the mouse pointer while any capture session runs, on whichever monitor (`cover::full_screen_in_front`), and a
+/// capture of the second monitor takes frames from the game. So the glass of the OTHER monitors keeps its picture; the pointer or the
+/// focus on it wakes it (`care`). `settled`: the window shows a picture of its present shape, made since it was last shown, and
+/// nothing waits to be drawn. On the game's own monitor nothing changes: what shows there shows over the game.
+pub(super) fn rests_for_game(game: Option<isize>, monitor: Option<isize>, settled: bool) -> bool {
+    settled && game.is_some_and(|g| monitor.is_some_and(|m| m != g))
+}
+
 /// Whether the rate rules are on: `RUSTYFILES_GLASS_BG_FPS=0` turns them off, every seen window is then in front (nothing is slowed or
 /// frozen and the engine's quiet wait is the old one). What a window nobody sees gives back after `TRIM_AFTER`, the scan for glass of
 /// other processes and Desktop Duplication's reading of its dirty rectangles are not part of the rules and stay on.
@@ -256,6 +265,18 @@ mod cost_tests {
 
     const fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn glass_rests_for_a_game_on_another_monitor_only() {
+        assert!(rests_for_game(Some(1), Some(2), true), "the other monitor's glass keeps its picture");
+        assert!(!rests_for_game(Some(1), Some(1), true), "what shows over the game is as it was");
+        assert!(!rests_for_game(Some(1), Some(2), false), "no picture of its present shape yet: it is drawn first");
+        assert!(!rests_for_game(None, Some(2), true), "no game in front");
+        assert!(!rests_for_game(Some(1), None, true), "its place is not known yet");
+        // and the pointer or the focus wakes it
+        let f = Facts { front: false, pointer: true, since: None, freeze: true, drawn: true };
+        assert_eq!(care(&f), Care::Front);
     }
 
     #[test]

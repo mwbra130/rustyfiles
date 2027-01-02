@@ -9,9 +9,12 @@
 //! Both BLOCK (the disk, the shell, COM): the menu calls them from a worker thread, and never waits for [`sections`]: the menu is open
 //! with its fixed part before the sections are asked for, and they appear when they arrive.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
-use rf_win::dock::{DockApp, IconSource};
+use gpui::App;
+use rf_win::dock::{DockApp, IconSource, PinnedApp};
 use rf_win::jumplists::{AppKey, JumpItem, JumpTarget, Which};
 
 use crate::t;
@@ -83,6 +86,7 @@ pub fn sections(app: &JumpApp) -> Vec<Section> {
     if key.is_empty() {
         return Vec::new();
     }
+    let key = with_learned(key, IDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(read_ids));
     let list = rf_win::jumplists::read(&key, PER_PART);
     let mut out: Vec<Section> = Vec::new();
     let mut push = |title: String, items: &[JumpItem]| {
@@ -110,6 +114,78 @@ const PER_PART: usize = 10;
 
 /// Between the fields of an action's text: a character no path, argument string or AppUserModelID holds.
 const SEP: char = '\u{1f}';
+
+/// The file of the ids that pinned programs gave their windows (program, lower case, to AppUserModelID).
+const IDS_FILE: &str = "dock-app-ids.json";
+
+type Ids = BTreeMap<String, String>;
+
+/// The ids read from [`IDS_FILE`]. Worker threads only: the first one to ask waits for the disk.
+static IDS: Mutex<Option<Ids>> = Mutex::new(None);
+
+/// Keeps the id a pinned program's windows have. WHY: some programs (Steam) name their jump list by an id of their own, which only
+/// their window tells. A pin made from the window keeps it (`ownpins::app_id_of`); one taken over from the taskbar, or made from
+/// Start, does not know it, and its menu had no list while the program was closed (issue 9399). The pin itself is left as it is: its
+/// id also decides which windows are its.
+pub fn learn_ids<'a>(pins: impl Iterator<Item = &'a PinnedApp> + Clone, apps: impl Iterator<Item = &'a DockApp>, cx: &App) {
+    /// What this run has passed on already: a refresh of the dock with nothing new costs no more than this look.
+    static TOLD: Mutex<Option<Ids>> = Mutex::new(None);
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let told = told.get_or_insert_default();
+    let new: Ids = seen_ids(pins, apps).filter(|(exe, id)| told.get(exe) != Some(id)).collect();
+    if new.is_empty() {
+        return;
+    }
+    told.extend(new.clone());
+    // (a test has the user's own folder)
+    if cfg!(test) {
+        return;
+    }
+    cx.background_executor().spawn(async move { keep_ids(new) }).detach();
+}
+
+/// The program and the id of each running app whose pin does not know the id.
+fn seen_ids<'a>(pins: impl Iterator<Item = &'a PinnedApp> + Clone, apps: impl Iterator<Item = &'a DockApp>) -> impl Iterator<Item = (String, String)> {
+    apps.filter(|a| a.pinned && a.running()).filter_map(move |a| {
+        let pin = pins.clone().find(|p| a.launch.as_ref() == Some(&p.launch) && p.aumid.is_none())?;
+        let exe = pin.exe.as_deref()?.to_lowercase();
+        let id = rf_win::dock::ownpins::app_id_of(&a.key, &exe)?;
+        Some((exe, id))
+    })
+}
+
+fn ids_path() -> Option<PathBuf> {
+    crate::settings::app_dir().map(|d| d.join(IDS_FILE))
+}
+
+fn read_ids() -> Ids {
+    ids_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn keep_ids(new: Ids) {
+    let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
+    let ids = ids.get_or_insert_with(read_ids);
+    if new.iter().all(|(exe, id)| ids.get(exe) == Some(id)) {
+        return;
+    }
+    ids.extend(new);
+    let Some(path) = ids_path() else { return };
+    let tmp = path.with_extension("json.tmp");
+    let saved = serde_json::to_vec_pretty(ids).map_err(std::io::Error::other).and_then(|b| std::fs::write(&tmp, b)).and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(e) = saved {
+        log::warn!("dock: the ids of the pinned programs were not saved: {e}");
+    }
+}
+
+/// `key` with the id its program's windows had, when it has none itself. The program stays: its own list is the second choice.
+fn with_learned(mut key: AppKey, ids: &Ids) -> AppKey {
+    if key.aumid.is_none()
+        && let Some(exe) = &key.exe
+    {
+        key.aumid = ids.get(&exe.to_string_lossy().to_lowercase()).cloned();
+    }
+    key
+}
 
 /// The dock's identity of the app as the reader wants it: the key is an AppUserModelID unless it is a path (or `pid:..`, which names
 /// nothing a jump list could be found by); the program keeps its own spelling, which the file's name is made of.
@@ -186,6 +262,28 @@ mod tests {
         assert!(sections(&a).is_empty());
         assert!(run(&a, &Action("anything".into())).is_err());
         assert!(run(&a, &Action(String::new())).is_err());
+    }
+
+    #[test]
+    fn a_closed_program_keeps_the_id_its_window_had() {
+        let exe = r"C:\Steam\steam.exe";
+        let launch = Launch::Exe { path: PathBuf::from(exe), args: String::new() };
+        let icon = IconSource::File(PathBuf::from(exe));
+        let pin = PinnedApp { name: "Steam".into(), aumid: None, exe: Some(exe.to_lowercase()), launch: launch.clone(), icon: icon.clone() };
+        let seen = |pin: &PinnedApp, key: &str, windows: Vec<isize>| {
+            let app = DockApp { windows, ..app(key, Some(launch.clone()), icon.clone()) };
+            seen_ids([pin].into_iter(), [&app].into_iter()).collect::<Ids>()
+        };
+        let ids = seen(&pin, "valve.steam.client", vec![7]);
+        assert_eq!(ids.get(r"c:\steam\steam.exe").map(String::as_str), Some("valve.steam.client"));
+        assert!(seen(&pin, "valve.steam.client", vec![]).is_empty(), "no window told it");
+        assert!(seen(&pin, r"c:\steam\steam.exe", vec![7]).is_empty(), "a window without an id of its own");
+        assert!(seen(&PinnedApp { aumid: Some("valve.steam.client".into()), ..pin.clone() }, "valve.steam.client", vec![7]).is_empty(), "the pin knows it");
+        // closed: the key is the program, and the list is looked for under the id first
+        let closed = JumpApp::of(&app(r"c:\steam\steam.exe", Some(launch.clone()), icon.clone()));
+        let key = with_learned(app_key(&closed), &ids);
+        assert_eq!((key.aumid.as_deref(), key.exe), (Some("valve.steam.client"), Some(PathBuf::from(exe))));
+        assert_eq!(with_learned(app_key(&closed), &Ids::new()).aumid, None);
     }
 
     #[test]

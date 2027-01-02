@@ -132,9 +132,10 @@ impl<R: Read + Seek> Src<R> {
         let inside = pos >= self.base && pos + n as u64 <= self.base + self.buf.len() as u64;
         if !inside {
             let want = n.max(32 * 1024).min((self.len - pos) as usize);
-            self.buf.resize(want, 0);
+            self.buf.clear();
             self.r.seek(SeekFrom::Start(pos))?;
-            self.r.read_exact(&mut self.buf)?;
+            self.r.by_ref().take(want as u64).read_to_end(&mut self.buf)?;
+            if self.buf.len() != want { return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()); }
             self.base = pos;
         }
         let o = (pos - self.base) as usize;

@@ -17,12 +17,18 @@ pub const PARTIAL_EXTS: &[&str] = &[
 /// A file that is not finished: a partial download by its extension, or an office / editor lock
 /// file by its name.
 pub fn is_partial_download(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    if lower.starts_with("~$") || lower.starts_with(".~lock.") {
+    // Asked for every file before rule matching, so a plain ASCII name is tested as it
+    // stands instead of lowercased into a new string first. A name with other letters
+    // keeps the old lowercasing, so its answer cannot change.
+    if !name.is_ascii() {
+        let lower = name.to_lowercase();
+        return lower.starts_with("~$") || lower.starts_with(".~lock.") || PARTIAL_EXTS.contains(&ext_of(&lower));
+    }
+    if name.starts_with("~$") || name.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(".~lock.")) {
         return true;
     }
-    let ext = ext_of(&lower);
-    PARTIAL_EXTS.contains(&ext)
+    let ext = ext_of(name);
+    PARTIAL_EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext))
 }
 
 /// A path as text for comparing: backslashes, no `\\?\` prefix, no trailing separator (except
@@ -360,6 +366,11 @@ mod tests {
         for n in ["a.jpg", "tmp.jpg", "part.txt", "rapor.docx", "download", "a.tmpl", ".gitignore"] {
             assert!(!is_partial_download(n), "{n}");
         }
+        // upper-case lock prefix, and names with other letters keep the old answer
+        assert!(is_partial_download(".~LOCK.rapor.odt#"));
+        assert!(is_partial_download("~$İSTANBUL.docx"));
+        assert!(is_partial_download("film.İNDİRME.part"));
+        assert!(!is_partial_download("şeker.txt"));
     }
 
     #[test]

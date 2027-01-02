@@ -88,6 +88,7 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "recent_hidden",
     "recent_removed",
     "window",
+    "archive_window_size",
     // (an update put off on this PC)
     "dismissed_update",
     // (Settings' own memory: what was changed on this PC and where Settings stood, design 6.8)
@@ -217,6 +218,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 *s = new;
                 // this machine's window placement, session and private things
                 s.window = old.window;
+                s.archive_window_size = old.archive_window_size;
                 s.session_tabs = old.session_tabs.clone();
                 s.session_panes = old.session_panes.clone();
                 s.session_tab_marks = old.session_tab_marks.clone();
