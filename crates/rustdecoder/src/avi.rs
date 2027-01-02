@@ -150,6 +150,7 @@ fn parse_strl<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Result<Stream>
 fn chunk_index(b: &[u8], out: &mut Vec<(u64, u32, bool)>) {
     // wLongsPerEntry(2) bIndexSubType(1) bIndexType(1) nEntriesInUse(4) dwChunkId(4) qwBaseOffset(8) reserved(4)
     let n = u32le(b, 4) as usize;
+    out.reserve(n.min(b.len() / 8));
     let base = u64le(b, 12);
     let per = (u16le(b, 0) as usize).max(2) * 4;
     for k in 0..n {
@@ -397,8 +398,8 @@ fn build_video<R: Read + Seek>(r: &mut R, s: &Stream, t: &mut Track) -> Result<(
     let hevc = matches!(&lower, b"hevc" | b"hvc1" | b"h265" | b"x265");
     let step = s.scale as i64;
     let mut slot = 0i64;
-    let mut samples = Vec::new();
-    let mut raw = Vec::new();
+    let mut samples = Vec::with_capacity(s.chunks.len());
+    let mut raw = Vec::with_capacity(s.chunks.len());
     for &(off, size, key) in &s.chunks {
         if size > 0 && samples.len() < SAMPLES_MAX {
             samples.push(Sample { offset: off, size, dts: slot * step, pts: slot * step, key });
