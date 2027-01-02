@@ -293,7 +293,7 @@ pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> V
     let mut idx: Vec<u32> = (0..entries.len() as u32).collect();
     // (a property is never the name: see `set_folders_first_by_name_only`)
     let mixed = crate::sort::folders_first_by_name_only();
-    idx.sort_unstable_by(|&x, &y| {
+    let cmp = |&x: &u32, &y: &u32| {
         let (a, b) = (&entries[x as usize], &entries[y as usize]);
         if spec.dirs_first && !mixed && a.is_dir() != b.is_dir() {
             return if a.is_dir() { Ordering::Less } else { Ordering::Greater };
@@ -302,11 +302,23 @@ pub fn sort_order(entries: &[Entry], values: &[PropValue], spec: &SortSpec) -> V
             return if a.is_dir() { Ordering::Greater } else { Ordering::Less };
         }
         let (va, vb) = (values.get(x as usize).unwrap_or(&empty), values.get(y as usize).unwrap_or(&empty));
-        compare_values(va, vb, spec.dir).then_with(|| {
-            let o = natural_cmp(a.shown(), b.shown());
-            if spec.dir == SortDir::Desc { o.reverse() } else { o }
-        })
-    });
+        compare_values(va, vb, spec.dir)
+            .then_with(|| {
+                let o = natural_cmp(a.shown(), b.shown());
+                if spec.dir == SortDir::Desc { o.reverse() } else { o }
+            })
+            // entries the values and names cannot tell apart stay in listing order, on one
+            // core and on several alike, as the main sort already keeps them
+            .then_with(|| x.cmp(&y))
+    };
+    // A big folder's property sort is spread over the cores like sorting by name is
+    // (the same 10,000-entry threshold sort.rs measured); below it the path is unchanged.
+    if idx.len() >= 10_000 && rayon::current_num_threads() > 1 {
+        use rayon::slice::ParallelSliceMut as _;
+        idx.par_sort_unstable_by(cmp);
+    } else {
+        idx.sort_unstable_by(cmp);
+    }
     idx
 }
 
@@ -323,14 +335,27 @@ pub fn group_keys(cells: &[PropCell], kind: PropKind, month_name: &dyn Fn(u32) -
     let none = (u32::MAX, UNSPECIFIED.to_string());
     if kind == PropKind::DateTime {
         use chrono::{Datelike, TimeZone};
+        // Thousands of files share a month, and its label was formatted again for each of
+        // them: the labels are kept by year and month, the last one first, since files
+        // often arrive sorted by date.
+        let mut labels: std::collections::HashMap<(u32, u32), (u32, String)> = std::collections::HashMap::new();
+        let mut last: Option<((u32, u32), (u32, String))> = None;
         return cells
             .iter()
             .map(|c| match &c.value {
                 // Only 0 is "no time": a negative one is a real date before 1970 (issue 2615).
                 PropValue::Int(ms) if *ms != 0 => match chrono::Local.timestamp_millis_opt(*ms).single() {
                     Some(t) => {
-                        let (y, m) = (t.year().clamp(0, 9999) as u32, t.month());
-                        ((10_000 - y) * 12 + (12 - m), format!("{} {y}", month_name(m)))
+                        let key = (t.year().clamp(0, 9999) as u32, t.month());
+                        if let Some((k, v)) = &last {
+                            if *k == key {
+                                return v.clone();
+                            }
+                        }
+                        let (y, m) = key;
+                        let label = labels.entry(key).or_insert_with(|| ((10_000 - y) * 12 + (12 - m), format!("{} {y}", month_name(m)))).clone();
+                        last = Some((key, label.clone()));
+                        label
                     }
                     None => none.clone(),
                 },
@@ -545,7 +570,7 @@ pub const COMMON: &[(Category, &[&str])] = &[
     ),
     (
         Category::Video,
-        &["System.Media.Duration", "System.Video.FrameWidth", "System.Video.FrameHeight", "System.Video.FrameRate", "System.Video.TotalBitrate"],
+        &["System.Media.Duration", "System.Image.Dimensions", "System.Video.FrameWidth", "System.Video.FrameHeight", "System.Video.FrameRate", "System.Video.TotalBitrate"],
     ),
     (Category::Documents, &["System.Author", "System.Title", "System.Document.PageCount", "System.Document.WordCount"]),
 ];
@@ -562,7 +587,7 @@ pub fn category_of_ext(ext: &str) -> Option<Category> {
         Some(Category::Pictures)
     } else if is(&["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "ape", "alac"]) {
         Some(Category::Music)
-    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "lrf", "flv", "mxf", "m2v", "vob"]) {
+    } else if is(&["mp4", "m4v", "mkv", "mov", "avi", "wmv", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "3gp", "3g2", "lrf", "flv", "mxf", "m2v", "vob"]) {
         Some(Category::Video)
     } else if is(&["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf"]) {
         Some(Category::Documents)
@@ -651,6 +676,8 @@ mod tests {
     fn a_folder_is_of_the_kind_most_of_its_files_are() {
         assert_eq!(category_of_ext("JPG"), Some(Category::Pictures));
         assert_eq!(category_of_ext("ts"), Some(Category::Video));
+        assert_eq!(category_of_ext("3G2"), Some(Category::Video));
+        assert_eq!(category_of_ext("LRF"), Some(Category::Video));
         // the player opens these too, so their folder offers the video properties (issue 2852)
         assert_eq!(category_of_ext("mxf"), Some(Category::Video));
         assert_eq!(category_of_ext("M2V"), Some(Category::Video));
@@ -954,6 +981,17 @@ mod tests {
         assert_eq!(&rows[at + 1..], &[ChooserRow::Item(4)]);
         // the duration shows under music and under video
         assert_eq!(rows.iter().filter(|r| **r == ChooserRow::Item(3)).count(), 2);
+    }
+
+    #[test]
+    fn dimensions_is_offered_for_pictures_and_videos_but_only_once_in_search() {
+        let all = [("System.Image.Dimensions".to_string(), "Dimensions".to_string())];
+        assert_eq!(chooser_rows(&all, ""), [
+            ChooserRow::Heading(Some(Category::Pictures)), ChooserRow::Item(0),
+            ChooserRow::Heading(Some(Category::Video)), ChooserRow::Item(0),
+            ChooserRow::Heading(None),
+        ]);
+        assert_eq!(chooser_rows(&all, "dimensions"), [ChooserRow::Item(0)]);
     }
 
     #[test]

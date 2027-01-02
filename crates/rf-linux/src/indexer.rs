@@ -83,7 +83,7 @@ fn candidates(pattern: &str, under: &Path, hidden: bool, max: usize) -> Option<V
         .arg(limit.to_string()).arg("--").args(words)
         .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     if !output.status.success() { return None; }
-    let excluded = EXCLUDED.read().clone();
+    let excluded = EXCLUDED.read();
     let mut paths = Vec::new();
     for line in output.stdout.split(|b| *b == b'\n') {
         let Ok(name) = std::str::from_utf8(line) else { continue };

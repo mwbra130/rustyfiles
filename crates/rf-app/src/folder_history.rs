@@ -30,6 +30,17 @@ pub struct Visit {
     pub last_ms: i64,
     /// How many times it was visited.
     pub count: u32,
+    /// The path's comparison key ([`key`]), kept beside it so a folder open does not remake every remembered
+    /// folder's key to find one. Not written to the file; filled again when the file is read.
+    #[serde(skip)]
+    pub key: String,
+}
+
+impl Visit {
+    pub fn new(path: PathBuf, last_ms: i64, count: u32) -> Visit {
+        let key = key(&path);
+        Visit { path, last_ms, count, key }
+    }
 }
 
 #[derive(Default)]
@@ -61,7 +72,11 @@ fn now_ms() -> i64 {
 }
 
 fn read_file() -> Vec<Visit> {
-    file().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut visits: Vec<Visit> = file().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    for v in &mut visits {
+        v.key = key(&v.path);
+    }
+    visits
 }
 
 fn loaded(st: &mut Store) -> &mut Vec<Visit> {
@@ -77,8 +92,9 @@ fn take_in(st: &mut Store, on_disk: Vec<Visit>) {
     st.visits = merge(std::mem::take(&mut st.visits), on_disk);
     let Store { visits, forgotten, excluded, .. } = st;
     // (another process's file may still hold a folder left out since)
-    visits.retain(|v| !is_excluded(&v.path, excluded));
-    visits.retain(|v| !forgotten.iter().any(|(k, at)| v.last_ms <= *at && (k.is_empty() || *k == key(&v.path))));
+    let excluded_keys: Vec<String> = excluded.iter().filter(|e| !e.is_empty()).map(|e| key(Path::new(e))).collect();
+    visits.retain(|v| !is_excluded_key(&v.key, &excluded_keys));
+    visits.retain(|v| !forgotten.iter().any(|(k, at)| v.last_ms <= *at && (k.is_empty() || *k == v.key)));
 }
 
 /// The same folder whatever its case or a trailing separator (Windows paths). On Linux "Work" and "work" are two folders.
@@ -114,7 +130,7 @@ pub fn record(loc: &Location) {
 
 fn touch(visits: &mut Vec<Visit>, p: &Path, now: i64) {
     let k = key(p);
-    match visits.iter().position(|v| key(&v.path) == k) {
+    match visits.iter().position(|v| v.key == k) {
         Some(i) => {
             let mut v = visits.remove(i);
             // the folder that is already the latest again (a refresh, a reload) is not another visit
@@ -126,7 +142,7 @@ fn touch(visits: &mut Vec<Visit>, p: &Path, now: i64) {
             visits.insert(0, v);
         }
         None => {
-            visits.insert(0, Visit { path: p.to_path_buf(), last_ms: now, count: 1 });
+            visits.insert(0, Visit { path: p.to_path_buf(), last_ms: now, count: 1, key: k });
             visits.truncate(KEEP);
         }
     }
@@ -134,10 +150,14 @@ fn touch(visits: &mut Vec<Visit>, p: &Path, now: i64) {
 
 /// Whether `p` is one of the `excluded` folders or lies below one.
 fn is_excluded(p: &Path, excluded: &[String]) -> bool {
-    let k = key(p);
-    excluded.iter().filter(|e| !e.is_empty()).any(|e| {
+    let keys: Vec<String> = excluded.iter().filter(|e| !e.is_empty()).map(|e| key(Path::new(e))).collect();
+    is_excluded_key(&key(p), &keys)
+}
+
+fn is_excluded_key(k: &str, excluded_keys: &[String]) -> bool {
+    excluded_keys.iter().any(|e| {
         // whole names only: C:\Foo is not C:\Foobar
-        k.strip_prefix(&key(Path::new(e))).is_some_and(|rest| rest.is_empty() || rest.starts_with(['\\', '/']))
+        k.strip_prefix(e.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(['\\', '/']))
     })
 }
 
@@ -156,7 +176,8 @@ fn exclude_in(st: &mut Store, excluded: &[String]) -> bool {
         return false;
     }
     st.excluded = excluded.to_vec();
-    st.visits.retain(|v| !is_excluded(&v.path, excluded));
+    let keys: Vec<String> = excluded.iter().filter(|e| !e.is_empty()).map(|e| key(Path::new(e))).collect();
+    st.visits.retain(|v| !is_excluded_key(&v.key, &keys));
     true
 }
 
@@ -181,8 +202,7 @@ pub fn leave_out(list: &mut Vec<String>, dir: &Path) {
 fn merge(a: Vec<Visit>, b: Vec<Visit>) -> Vec<Visit> {
     let mut out: Vec<Visit> = Vec::with_capacity(a.len().max(b.len()));
     for v in a.into_iter().chain(b) {
-        let k = key(&v.path);
-        match out.iter_mut().find(|o| key(&o.path) == k) {
+        match out.iter_mut().find(|o| o.key == v.key) {
             Some(o) => {
                 if v.last_ms > o.last_ms {
                     o.last_ms = v.last_ms;
@@ -250,7 +270,7 @@ pub fn is_listed(p: &Path) -> bool {
 pub fn forget(folder: Option<&Path>) {
     let k = folder.map(key).unwrap_or_default();
     let mut st = STORE.lock();
-    st.visits.retain(|v| !k.is_empty() && key(&v.path) != k);
+    st.visits.retain(|v| !k.is_empty() && v.key != k);
     st.forgotten.push((k, now_ms()));
     drop(st);
     std::thread::spawn(save);
@@ -276,8 +296,9 @@ pub fn forget_gone(folders: &[PathBuf]) {
         return;
     }
     let keys: Vec<String> = folders.iter().map(|p| key(p)).collect();
+    let set: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
     let mut st = STORE.lock();
-    st.visits.retain(|v| !keys.contains(&key(&v.path)));
+    st.visits.retain(|v| !set.contains(v.key.as_str()));
     let now = now_ms();
     st.forgotten.extend(keys.into_iter().map(|k| (k, now)));
     drop(st);
@@ -286,15 +307,15 @@ pub fn forget_gone(folders: &[PathBuf]) {
 
 /// The `n` folders visited last: no drive, none of `pins`, and none that was only on the way to one inside it.
 fn latest(visits: &[Visit], n: usize, pins: &[PathBuf]) -> Vec<PathBuf> {
-    let pins: Vec<String> = pins.iter().map(|p| key(p)).collect();
-    let mut after: Option<(String, i64)> = None;
+    let pins: std::collections::HashSet<String> = pins.iter().map(|p| key(p)).collect();
+    let mut after: Option<(&str, i64)> = None;
     visits
         .iter()
         .filter(|v| {
-            let k = key(&v.path);
-            let passed = after.as_ref().is_some_and(|(next, ms)| ms - v.last_ms < PASSING_MS && *next != k && Path::new(next).starts_with(&k));
+            let k = v.key.as_str();
+            let passed = after.is_some_and(|(next, ms)| ms - v.last_ms < PASSING_MS && next != k && Path::new(next).starts_with(k));
             // ("c:", and "" for the root on Linux: those are under Drives)
-            let keep = !passed && !k.is_empty() && !k.ends_with(':') && !pins.contains(&k);
+            let keep = !passed && !k.is_empty() && !k.ends_with(':') && !pins.contains(k);
             after = Some((k, v.last_ms));
             keep
         })
@@ -312,21 +333,28 @@ fn in_place(shown: &[PathBuf], mut latest: Vec<PathBuf>) -> Vec<PathBuf> {
     latest
 }
 
+/// Each visit's name and path in lower case, beside the visits: made once when the palette
+/// opens, so a keystroke does not lowercase up to 500 folders again ([`rank`]).
+pub fn lowered(visits: &[Visit]) -> Vec<(String, String)> {
+    visits.iter().map(|v| (rf_core::history::display_name(&v.path).to_lowercase(), v.path.to_string_lossy().to_lowercase())).collect()
+}
+
 /// The folders matching `q` (any case; empty: all of them), best first, each with how well its name or path matches (comparable
 /// with the command palette's command scores). Among equal matches the more recent and the more visited come first.
-pub fn rank<'a>(visits: &'a [Visit], q: &str) -> Vec<(i32, &'a Visit)> {
+/// `lower` is [`lowered`] of the same visits, in the same order.
+pub fn rank<'a>(visits: &'a [Visit], lower: &[(String, String)], q: &str) -> Vec<(i32, &'a Visit)> {
     let q = q.trim().to_lowercase();
     let mut v: Vec<(i32, i32, usize)> = visits
         .iter()
+        .zip(lower)
         .enumerate()
-        .filter_map(|(i, v)| {
+        .filter_map(|(i, (v, (name, path)))| {
             let matched = if q.is_empty() {
                 0
             } else {
-                let name = rf_core::history::display_name(&v.path);
                 // the folder's own name counts more than a match somewhere in its parents
-                let by_name = crate::command_palette::score(&name, &q).map(|s| s + 20);
-                let by_path = crate::command_palette::score(&v.path.to_string_lossy(), &q);
+                let by_name = crate::command_palette::score_lowered(name, &q).map(|s| s + 20);
+                let by_path = crate::command_palette::score_lowered(path, &q);
                 by_name.max(by_path)?
             };
             let recent = 10 - i.min(10) as i32;
@@ -343,7 +371,7 @@ mod tests {
     use super::*;
 
     fn visit(p: &str, last_ms: i64, count: u32) -> Visit {
-        Visit { path: PathBuf::from(p), last_ms, count }
+        Visit::new(PathBuf::from(p), last_ms, count)
     }
 
     #[test]
@@ -383,7 +411,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rf-history-gone-{}", std::process::id()));
         std::fs::create_dir_all(root.join("a").join("Configs")).unwrap();
         let (old, new) = (root.join("a").join("Configs"), root.join("Configs"));
-        let mut v: Vec<Visit> = [&old, &new, &root].iter().map(|p| Visit { path: p.to_path_buf(), last_ms: 1, count: 1 }).collect();
+        let mut v: Vec<Visit> = [&old, &new, &root].iter().map(|p| Visit::new(p.to_path_buf(), 1, 1)).collect();
         assert_eq!(gone(&v), [new.clone()]);
         std::fs::rename(&old, &new).unwrap();
         assert_eq!(gone(&v), [old]);
@@ -395,6 +423,14 @@ mod tests {
         v = vec![visit(r"\\no-such-server\share\x", 1, 1)];
         assert!(gone(&v).is_empty(), "the network is not asked");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_kept_key_is_not_written_to_the_file() {
+        let json = serde_json::to_string(&[visit(r"C:\a", 5, 1)]).unwrap();
+        assert!(!json.contains("key"), "{json}");
+        let back: Vec<Visit> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back[0].key, "");
     }
 
     #[test]
@@ -451,12 +487,12 @@ mod tests {
     #[test]
     fn the_name_beats_the_parents_and_recency_breaks_ties() {
         let v = [visit(r"C:\Users\me\Downloads\old", 3, 1), visit(r"D:\Downloads", 2, 1), visit(r"E:\x", 1, 1)];
-        let r: Vec<_> = rank(&v, "down").into_iter().map(|(_, v)| v.path.to_string_lossy().into_owned()).collect();
+        let r: Vec<_> = rank(&v, &lowered(&v), "down").into_iter().map(|(_, v)| v.path.to_string_lossy().into_owned()).collect();
         assert_eq!(r, [r"D:\Downloads", r"C:\Users\me\Downloads\old"]);
         // nothing typed: all of them, most recent first
-        let all: Vec<_> = rank(&v, "").into_iter().map(|(_, v)| v.last_ms).collect();
+        let all: Vec<_> = rank(&v, &lowered(&v), "").into_iter().map(|(_, v)| v.last_ms).collect();
         assert_eq!(all, [3, 2, 1]);
-        assert!(rank(&v, "zzz").is_empty());
+        assert!(rank(&v, &lowered(&v), "zzz").is_empty());
     }
 
     fn left_out(list: &[&str]) -> Vec<String> {

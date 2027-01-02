@@ -63,8 +63,9 @@ struct Cid {
     set: usize,
     weights_luma: &'static [u8; 64],
     weights_chroma: &'static [u8; 64],
-    /// The inverse quantisation parameter p of eq. 8.1.
-    p: i64,
+    /// log2(4p) for the inverse quantisation parameter p of eq. 8.1: p is 8 or 32, so the
+    /// division by 4p in `read_block` is a shift by this.
+    shift: u32,
 }
 
 fn cid_params(cid: u32) -> Option<Cid> {
@@ -90,8 +91,8 @@ fn cid_params(cid: u32) -> Option<Cid> {
         1274 => (1, &W2_L, &W2_C),
         _ => return None,
     };
-    let p = if matches!(cid, 1235 | 1241 | 1250) { 8 } else { 32 };
-    Some(Cid { set, weights_luma: wl, weights_chroma: wc, p })
+    let shift = if matches!(cid, 1235 | 1241 | 1250) { 5 } else { 7 };
+    Some(Cid { set, weights_luma: wl, weights_chroma: wc, shift })
 }
 
 /// What a coding unit's header says.
@@ -312,7 +313,7 @@ struct Job {
 
 /// Reads one block into `blk` (dequantised, in raster order).
 #[inline(always)]
-fn read_block(br: &mut Bits, t: &Tables, dc_pred: &mut i32, weights: &[u8; 64], qsf: i64, p: i64, bits: u8, blk: &mut [i32; 64]) -> Result<()> {
+fn read_block(br: &mut Bits, t: &Tables, dc_pred: &mut i32, weights: &[u8; 64], qsf: i64, shift: u32, bits: u8, blk: &mut [i32; 64]) -> Result<()> {
     *blk = [0; 64];
     let n = t.dc.read(br)? as u32;
     let delta = if n == 0 {
@@ -344,7 +345,9 @@ fn read_block(br: &mut Bits, t: &Tables, dc_pred: &mut i32, weights: &[u8; 64], 
         let pos = SCAN[r] as usize;
         let w = weights[pos] as i64;
         let wq = w * qsf;
-        let mag = ((4 * a + 3) * wq + 2 * p) / (4 * p);
+        // eq. 8.1 divides by 4p (32 or 128); a, the weights and qsf are all non-negative, so
+        // the numerator is too and the division is this shift, with 2p as the rounding term
+        let mag = ((4 * a + 3) * wq + (1i64 << (shift - 1))) >> shift;
         blk[pos] = if neg { -mag as i32 } else { mag as i32 };
         r += 1;
         if br.overrun() {
@@ -390,7 +393,7 @@ fn decode_row(c: &Ctx, j: &Job) -> Result<()> {
                 }
             };
             let weights = if comp == 0 || c444 { c.cid.weights_luma } else { c.cid.weights_chroma };
-            read_block(&mut br, c.tables, &mut dc[comp], weights, qsf, c.cid.p, bits, &mut blk)?;
+            read_block(&mut br, c.tables, &mut dc[comp], weights, qsf, c.cid.shift, bits, &mut blk)?;
             idct(&mut blk, idct_bits);
             let mbw_px = if comp == 0 || c444 { 16 } else { 8 };
             let x0 = mb * mbw_px + dx;

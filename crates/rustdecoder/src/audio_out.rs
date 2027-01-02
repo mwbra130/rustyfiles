@@ -122,6 +122,8 @@ struct Ring {
     written: u64,
     /// Silence the render thread wrote for lack of data: (first device frame, frames).
     silence: Vec<(u64, u64)>,
+    /// Frames of that silence already played and folded out of the list.
+    silent_done: f64,
     underruns: u64,
     /// Seconds of non-silent sound played before the last reset (or device change).
     cum: f64,
@@ -138,6 +140,10 @@ struct Converter {
     in_rate: u32,
     in_channels: usize,
     resampler: Option<Resampler>,
+    /// Scratch for one block of mapped and resampled samples, kept between blocks: blocks arrive
+    /// every few milliseconds for as long as a video plays, and each used to allocate both.
+    mapped: Vec<f32>,
+    out: Vec<f32>,
 }
 
 /// What belongs to the device stream in use; replaced as a whole when the device changes.
@@ -197,7 +203,19 @@ impl Inner {
         let d = self.dev.lock().unwrap();
         let s = (self.device_secs(&d, r.running, r.pos_zero + r.last) - r.pos_zero).max(0.0);
         let frames = s * d.rate as f64;
-        let silent: f64 = r.silence.iter().map(|&(a, n)| (frames - a as f64).clamp(0.0, n as f64)).sum();
+        // silence fully played folds into a running total, so this scan stays short
+        let mut keep = 0;
+        for i in 0..r.silence.len() {
+            let (a, n) = r.silence[i];
+            if frames >= a as f64 + n as f64 {
+                r.silent_done += n as f64;
+            } else {
+                r.silence[keep] = (a, n);
+                keep += 1;
+            }
+        }
+        r.silence.truncate(keep);
+        let silent: f64 = r.silent_done + r.silence.iter().map(|&(a, n)| (frames - a as f64).clamp(0.0, n as f64)).sum::<f64>();
         let t = r.cum + (frames - silent) / d.rate as f64;
         let t = t.max(r.last_total());
         r.last = t - r.cum;
@@ -214,8 +232,8 @@ impl Inner {
         let mut d = self.dev.lock().unwrap();
         let secs = (self.device_secs(&d, r.running, r.pos_zero + r.last) - r.pos_zero).max(0.0);
         let frames = secs * d.rate as f64;
-        let silent_total: f64 = r.silence.iter().map(|&(_, n)| n as f64).sum();
-        let silent_played: f64 = r.silence.iter().map(|&(a, n)| (frames - a as f64).clamp(0.0, n as f64)).sum();
+        let silent_total: f64 = r.silent_done + r.silence.iter().map(|&(_, n)| n as f64).sum::<f64>();
+        let silent_played: f64 = r.silent_done + r.silence.iter().map(|&(a, n)| (frames - a as f64).clamp(0.0, n as f64)).sum::<f64>();
         let heard = frames - silent_played;
         let lost = (r.written as f64 - silent_total - heard).max(0.0);
         let played = (r.cum + heard / d.rate as f64).max(r.last_total());
@@ -230,6 +248,7 @@ impl Inner {
         r.cum = played;
         r.last = 0.0;
         r.silence.clear();
+        r.silent_done = 0.0;
         r.written = 0;
         r.running = false;
         let mut p0 = 0u64;
@@ -422,34 +441,40 @@ impl AudioSink for AudioOutput {
     }
 
     fn push(&self, pts: f64, pcm: &[f32]) {
-        let mut mapped = Vec::new();
-        let mut out = Vec::new();
-        {
-            let mut c = self.inner.conv.lock().unwrap();
-            let dev_channels = self.inner.dev.lock().unwrap().channels;
-            map_channels(pcm, c.in_channels, dev_channels, &mut mapped);
-            match c.resampler.as_mut() {
-                Some(r) => r.process(&mapped, &mut out),
-                None => out = mapped,
-            }
-            // still under `conv`: a device change waits for it, so `out` is in the format the
-            // queue holds
-            let mut r = self.inner.ring.lock().unwrap();
-            r.base_media.get_or_insert(pts);
-            r.data.extend(out);
+        let mut c = self.inner.conv.lock().unwrap();
+        let dev_channels = self.inner.dev.lock().unwrap().channels;
+        let mut mapped = std::mem::take(&mut c.mapped);
+        let mut out = std::mem::take(&mut c.out);
+        mapped.clear();
+        out.clear();
+        map_channels(pcm, c.in_channels, dev_channels, &mut mapped);
+        match c.resampler.as_mut() {
+            Some(r) => r.process(&mapped, &mut out),
+            None => std::mem::swap(&mut out, &mut mapped),
         }
+        // still under `conv`: a device change waits for it, so `out` is in the format the
+        // queue holds
+        let mut r = self.inner.ring.lock().unwrap();
+        r.base_media.get_or_insert(pts);
+        r.data.extend(&out);
+        drop(r);
+        c.mapped = mapped;
+        c.out = out;
     }
 
     fn end_of_data(&self) {
         // the resampler holds back the last few input frames: give them out
         let mut c = self.inner.conv.lock().unwrap();
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut c.out);
+        out.clear();
         if let Some(rs) = c.resampler.as_mut() {
             rs.finish(&mut out);
         }
         let mut r = self.inner.ring.lock().unwrap();
-        r.data.extend(out);
+        r.data.extend(&out);
         r.eos = true;
+        drop(r);
+        c.out = out;
     }
 
     fn buffered(&self) -> f64 {
@@ -766,6 +791,7 @@ fn render_thread(
             base_media: None,
             written: 0,
             silence: Vec::new(),
+            silent_done: 0.0,
             underruns: 0,
             cum: 0.0,
             cum_flush: 0.0,
@@ -773,7 +799,7 @@ fn render_thread(
             last: 0.0,
             running: false,
         }),
-        conv: Mutex::new(Converter { in_rate: first.rate, in_channels: first.channels, resampler: None }),
+        conv: Mutex::new(Converter { in_rate: first.rate, in_channels: first.channels, resampler: None, mapped: Vec::new(), out: Vec::new() }),
         dev: Mutex::new(Dev { clock: SendBox(first.clock.clone()), volume: SendBox(first.volume.clone()), freq: first.freq, rate: first.rate, channels: first.channels }),
         gain: AtomicU32::new(opts.volume.clamp(0.0, 1.0).to_bits()),
         muted: AtomicBool::new(opts.muted),
@@ -852,6 +878,7 @@ fn render_thread(
                         r.base_media = None;
                         r.running = false;
                         r.silence.clear();
+                        r.silent_done = 0.0;
                         r.written = 0;
                         r.last = 0.0;
                         running = false;
@@ -935,11 +962,12 @@ fn flush(inner: &Inner, st: &Stream, running: &mut bool) {
         let (freq, rate) = (st.freq, st.rate as f64);
         // sound played so far, with the silence taken out
         let b = (before as f64 / freq - r.pos_zero).max(0.0) * rate;
-        let silent: f64 = r.silence.iter().map(|&(a, n)| (b - a as f64).clamp(0.0, n as f64)).sum();
+        let silent: f64 = r.silent_done + r.silence.iter().map(|&(a, n)| (b - a as f64).clamp(0.0, n as f64)).sum::<f64>();
         r.cum += (b - silent) / rate;
         r.cum_flush = r.cum;
         r.pos_zero = after as f64 / freq;
         r.silence.clear();
+        r.silent_done = 0.0;
         r.written = 0;
         r.last = 0.0;
         r.data.clear();

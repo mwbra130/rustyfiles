@@ -473,8 +473,9 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
     };
     let mut files = Vec::new();
     let mut dirs = Vec::new();
-    // The top folder's names, read once: a taken name is a set lookup, not a metadata call per try
-    // (a link that leads nowhere has its name all the same, and the listing includes it).
+    // The names already at the top, kept while walking: probing the disk for every number tried made many
+    // same-named files cost a metadata call per name already taken. A link that leads nowhere is
+    // in the listing all the same, so its name still counts as taken.
     let name_key = |name: &str| if cfg!(windows) { name.to_lowercase() } else { name.to_string() };
     let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut next_number: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
@@ -483,10 +484,13 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         if stopped() {
             return Ok(false);
         }
-        for e in std::fs::read_dir(exact(&d))?.flatten() {
+        for e in std::fs::read_dir(exact(&d))? {
             if stopped() {
                 return Ok(false);
             }
+            // an entry that cannot be read is not skipped: flattening past it reported
+            // success with that file still in its subfolder
+            let e = e?;
             if d == dir {
                 taken.insert(name_key(&e.file_name().to_string_lossy()));
             }
@@ -507,53 +511,52 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         }
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         (t.on_progress)(total, i as u32, Some(name.clone()));
+        let mut dest = dir.join(&name);
         let (stem, ext) = match name.rfind('.') {
             Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
             _ => (name.clone(), String::new()),
         };
-        let mut candidate = name.clone();
-        if taken.contains(&name_key(&candidate)) {
-            let mut n = *next_number.get(&name_key(&name)).unwrap_or(&2);
-            loop {
-                candidate = format!("{stem} ({n}){ext}");
+        // Many files with one name keep counting from where the last one stopped. Starting
+        // at 2 each time made every new file try every number already used.
+        let mut n = *next_number.get(&name_key(&name)).unwrap_or(&2);
+        let mut dest_name = name.clone();
+        // A name that appeared since the listing was read: the move itself refuses it (asking first left a moment in which
+        // another program's new file was replaced), and the search goes on to the next number.
+        loop {
+            while !taken.insert(name_key(&dest_name)) {
+                dest_name = format!("{stem} ({n}){ext}");
+                dest = dir.join(&dest_name);
                 n += 1;
-                if !taken.contains(&name_key(&candidate)) {
-                    break;
-                }
             }
             next_number.insert(name_key(&name), n);
-        }
-        let mut dest = dir.join(&candidate);
-        // One last check on disk: a file created by someone else during the run is still not replaced.
-        while std::fs::symlink_metadata(exact(&dest)).is_ok() {
-            taken.insert(name_key(&candidate));
-            let mut n = *next_number.get(&name_key(&name)).unwrap_or(&2);
-            loop {
-                candidate = format!("{stem} ({n}){ext}");
-                n += 1;
-                if !taken.contains(&name_key(&candidate)) {
-                    break;
-                }
+            if stopped() {
+                return Ok(false);
             }
-            next_number.insert(name_key(&name), n);
-            dest = dir.join(&candidate);
+            match fileops::rename_no_replace(f, &dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                r => break r?,
+            }
         }
-        taken.insert(name_key(&candidate));
-        if stopped() {
-            return Ok(false);
-        }
-        std::fs::rename(exact(f), exact(&dest))?;
         rec.moves.push((f.clone(), dest));
     }
     // deepest first: a folder is empty once its children are gone
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    let mut left = None;
     for d in dirs {
         if stopped() {
             return Ok(false);
         }
-        if std::fs::remove_dir(exact(&d)).is_ok() {
-            rec.removed.push(d);
+        match std::fs::remove_dir(exact(&d)) {
+            Ok(()) => rec.removed.push(d),
+            // already gone is the state flatten wanted; anything else, a folder that is
+            // not empty above all, is a failure and not a finished flatten (told once the other
+            // emptied folders are gone too)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => left = left.or(Some(e)),
         }
+    }
+    if let Some(e) = left {
+        return Err(e.into());
     }
     (t.on_progress)(total, total, None);
     Ok(true)
@@ -750,6 +753,9 @@ impl FolderView {
         // a cut is drawn faded until it is pasted or the clipboard changes (issue 201); a copy ends an earlier cut's marks
         crate::cut_marks::cutting((kind == Transfer::Move).then_some(paths.as_slice()));
         cx.notify();
+        // (Linux: other programs can paste them too)
+        #[cfg(target_os = "linux")]
+        crate::linux_clipboard::publish(&paths, cx);
         // OpenClipboard can wait on other apps: never on the UI thread.
         rf_win::sta::run_clipboard(move |owner| match rf_win::clipboard::set_files(owner, &paths, kind) {
             Ok(_) => crate::cut_marks::written(&paths),
@@ -965,6 +971,8 @@ impl FolderView {
 
     /// The clipboard's files into the shell folder `dest` (a phone's), then the folder is read again (nothing watches it).
     fn paste_into_shell(&mut self, dest: PathBuf, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        crate::linux_clipboard::pull(cx);
         let (tx, rx) = oneshot::channel();
         rf_win::sta::run_clipboard(move |owner| {
             let _ = tx.send(rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("paste: {e:#}")).ok().flatten());
@@ -1079,6 +1087,8 @@ impl FolderView {
 
     /// Creates shortcuts (.lnk) to the clipboard items in the current folder.
     pub fn paste_shortcuts(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        crate::linux_clipboard::pull(cx);
         if self.shell_read_only(cx) {
             return;
         }
@@ -1126,6 +1136,9 @@ impl FolderView {
     }
 
     fn paste_now(&mut self, dir: PathBuf, origin: AnyWindowHandle, cx: &mut Context<Self>) {
+        // (Linux: files another program copied are what is pasted)
+        #[cfg(target_os = "linux")]
+        crate::linux_clipboard::pull(cx);
         // GetClipboardData can block on a slow source app (delayed rendering).
         let (tx, rx) = oneshot::channel();
         let server = rf_win::ftp::is_remote(&dir);
@@ -3306,6 +3319,28 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn a_flatten_that_leaves_a_folder_behind_reports_failure() {
+        // a file appears in the subfolder while flattening moves the collected ones out:
+        // the folder cannot be removed, and that is not a finished flatten
+        let root = std::env::temp_dir().join(format!("rf-flatten-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a/one.txt"), b"1").unwrap();
+        let sub = root.join("a");
+        let t = fileops::Tracker::new(
+            Box::new(move |_, _, _| {
+                let _ = std::fs::write(sub.join("late.txt"), b"late");
+            }),
+            Default::default(),
+        );
+        let mut rec = Flattened::default();
+        assert!(flatten(&root, &t, &mut rec).is_err(), "the folder left behind is reported");
+        assert_eq!(rec.moves.len(), 1, "what did move is still recorded for undo");
+        assert!(root.join("a/late.txt").is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

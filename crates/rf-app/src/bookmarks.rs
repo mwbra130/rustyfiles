@@ -152,8 +152,7 @@ fn load(path: &Path) -> Bookmarks {
         // Not valid text (a damaged file, not a passing lock): keep it aside like a bad JSON.
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
             log::warn!("bookmarks: {e}");
-            rf_core::backup_corrupt(path);
-            return Bookmarks::default();
+            return Bookmarks { unreadable: !rf_core::backup_corrupt(path), ..Bookmarks::default() };
         }
         Err(e) => {
             log::warn!("bookmarks: {e}");
@@ -167,8 +166,7 @@ fn load(path: &Path) -> Bookmarks {
         Ok(items) => Bookmarks { items: Arc::new(items), unreadable: false },
         Err(e) => {
             log::warn!("bookmarks: {e}");
-            rf_core::backup_corrupt(path);
-            Bookmarks::default()
+            Bookmarks { unreadable: !rf_core::backup_corrupt(path), ..Bookmarks::default() }
         }
     }
 }
@@ -235,36 +233,61 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Vec<Bookmark>) + 'static) {
 /// (old, new) paths of one batch.
 pub fn follow(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
     ensure_loaded(cx);
-    if is_loading(cx) || followed(&mut cx.global::<Bookmarks>().items.to_vec(), pairs) {
+    // A read-only pass first: the tree is cloned only when a bookmark will actually move.
+    if is_loading(cx) || followed(&cx.global::<Bookmarks>().items, pairs) {
         let pairs = pairs.to_vec();
         update(cx, move |items| {
-            followed(items, &pairs);
+            followed_apply(items, &pairs);
         });
     }
 }
 
-/// [`follow`] on the list itself. Whether any did. Every target is looked up once, so two folders may take each other's names. A
+/// The renamed path a bookmark target goes to, if any: the nearest renamed folder above it (or itself).
+fn followed_to(old: &Path, map: &std::collections::HashMap<&Path, &Path>) -> Option<PathBuf> {
+    old.ancestors().find_map(|a| {
+        map.get(a).map(|to| {
+            let rest = old.strip_prefix(a).unwrap_or(Path::new(""));
+            if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) }
+        })
+    })
+}
+
+/// The pairs by their old path: the last of a repeated old path wins, as the longest-match scan had it.
+fn pair_map(pairs: &[(PathBuf, PathBuf)]) -> std::collections::HashMap<&Path, &Path> {
+    pairs.iter().map(|(from, to)| (from.as_path(), to.as_path())).collect()
+}
+
+/// Whether any bookmark would follow `pairs`, without touching the list.
+fn followed(items: &[Bookmark], pairs: &[(PathBuf, PathBuf)]) -> bool {
+    fn walk(items: &[Bookmark], map: &std::collections::HashMap<&Path, &Path>) -> bool {
+        items.iter().any(|item| match item {
+            Bookmark::Folder { children, .. } => walk(children, map),
+            Bookmark::Link { target, .. } => local_path(target).is_some_and(|old| followed_to(&old, map).is_some()),
+        })
+    }
+    walk(items, &pair_map(pairs))
+}
+
+/// [`follow`] on the list itself. Every target is looked up once, so two folders may take each other's names. A
 /// bookmark that has the name of its folder or file gets the new one; a name of the user's own stays.
-fn followed(items: &mut [Bookmark], pairs: &[(PathBuf, PathBuf)]) -> bool {
-    let mut changed = false;
-    for item in items {
-        match item {
-            Bookmark::Folder { children, .. } => changed |= followed(children, pairs),
-            Bookmark::Link { name, target } => {
-                let Some(old) = local_path(target) else { continue };
-                let goes = |(from, to): &(PathBuf, PathBuf)| crate::places::pins_after(std::slice::from_ref(&old), from, Some(to))?.pop();
-                // (the nearest one, when a folder and something in it were both renamed)
-                let nearest = pairs.iter().filter_map(|p| Some((p.0.as_os_str().len(), goes(p)?))).max_by_key(|(len, _)| *len);
-                let Some((_, new)) = nearest else { continue };
-                if *name == Bookmark::for_path(&old).name() {
-                    *name = Bookmark::for_path(&new).name().to_string();
+fn followed_apply(items: &mut [Bookmark], pairs: &[(PathBuf, PathBuf)]) {
+    let map = pair_map(pairs);
+    fn walk(items: &mut [Bookmark], map: &std::collections::HashMap<&Path, &Path>) {
+        for item in items {
+            match item {
+                Bookmark::Folder { children, .. } => walk(children, map),
+                Bookmark::Link { name, target } => {
+                    let Some(old) = local_path(target) else { continue };
+                    let Some(new) = followed_to(&old, map) else { continue };
+                    if *name == Bookmark::for_path(&old).name() {
+                        *name = Bookmark::for_path(&new).name().to_string();
+                    }
+                    *target = new.to_string_lossy().into_owned();
                 }
-                *target = new.to_string_lossy().into_owned();
-                changed = true;
             }
         }
     }
-    changed
+    walk(items, &map);
 }
 
 /// The bookmarks of tag `id` follow it: renamed from `old` to `new`, or deleted (`None`), which takes them off the bar.
@@ -300,19 +323,65 @@ fn tag_followed(items: &mut Vec<Bookmark>, id: u32, old: &str, new: Option<&str>
 // ---- The Netscape bookmark file ("bookmarks.html")
 
 fn unescape(s: &str) -> String {
-    s.trim().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+    // One pass: "&amp;lt;" stays "&lt;", as the chained replaces made it.
+    let s = s.trim();
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let (rep, len) = if tail.starts_with("&lt;") {
+            ("<", 4)
+        } else if tail.starts_with("&gt;") {
+            (">", 4)
+        } else if tail.starts_with("&quot;") {
+            ("\"", 6)
+        } else if tail.starts_with("&#39;") {
+            ("'", 5)
+        } else if tail.starts_with("&amp;") {
+            ("&", 5)
+        } else {
+            ("&", 1)
+        };
+        out.push_str(rep);
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The value of attribute `name` in the text of a tag (`A HREF="…" ADD_DATE="…"`), whatever its case.
+/// The name must start an attribute of its own: a `DATA-HREF` before the real `HREF`, or the words
+/// inside another attribute's value, are not it.
 fn attr(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let at = lower.find(&format!("{name}=\""))? + name.len() + 2;
-    let end = tag[at..].find('"')? + at;
-    Some(tag[at..end].to_string())
+    // Searched in place: a tag can carry a long ICON="data:…" attribute that must not be copied to find HREF.
+    let (bytes, pat) = (tag.as_bytes(), format!("{name}=\""));
+    let mut in_quotes = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if !in_quotes
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && bytes.get(i..i + pat.len()).is_some_and(|w| w.eq_ignore_ascii_case(pat.as_bytes()))
+        {
+            let value = &tag[i + pat.len()..];
+            return Some(value[..value.find('"')?].to_string());
+        }
+        in_quotes ^= b == b'"';
+    }
+    None
 }
 
 pub(crate) fn percent_decode(s: &str) -> String {
@@ -482,9 +551,17 @@ pub fn to_html(items: &[Bookmark]) -> String {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: GPUI's own `test` attribute would come with it and stand for the standard one)
+    use std::path::PathBuf;
     use std::sync::Arc;
 
-    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, load, parse_html, save, to_html};
+    use super::{Bookmark, Bookmarks, PendingEdit, apply_loaded, attr, escape, followed, followed_apply, load, parse_html, save, to_html, unescape};
+
+    #[test]
+    fn an_attribute_is_not_read_out_of_another_name_or_value() {
+        assert_eq!(attr(r#"A DATA-HREF="https://wrong.example" HREF="https://right.example""#, "href").as_deref(), Some("https://right.example"));
+        assert_eq!(attr(r#"A TITLE="href=&quot;https://wrong.example&quot;" HREF="https://right.example""#, "href").as_deref(), Some("https://right.example"));
+        assert_eq!(attr(r#"A HREF="https://right.example""#, "href").as_deref(), Some("https://right.example"));
+    }
 
     const SAMPLE: &str = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
 <META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
@@ -565,6 +642,37 @@ mod tests {
     }
 
     #[test]
+    fn entities_escape_and_unescape_in_one_pass() {
+        assert_eq!(unescape("a &amp;lt; b"), "a &lt; b");
+        assert_eq!(unescape("&lt;tag&gt; &quot;x&quot; &#39;y&#39;"), "<tag> \"x\" 'y'");
+        assert_eq!(unescape("plain & simple"), "plain & simple");
+        assert_eq!(escape("a & b <c> \"d\""), "a &amp; b &lt;c&gt; &quot;d&quot;");
+        let tag = format!("A HREF=\"https://example.com/\" ICON=\"data:image/png;base64,{}\"", "A".repeat(4000));
+        assert_eq!(attr(&tag, "href").as_deref(), Some("https://example.com/"));
+    }
+
+    #[test]
+    fn bookmarks_follow_the_nearest_renamed_folder() {
+        let mut items = vec![
+            Bookmark::Link { name: "file.txt".into(), target: r"C:\Work\App\file.txt".into() },
+            Bookmark::Link { name: "Mine".into(), target: r"C:\Work\notes.txt".into() },
+            Bookmark::Link { name: "Other".into(), target: r"D:\Elsewhere\x.txt".into() },
+        ];
+        let pairs = vec![
+            (PathBuf::from(r"C:\Work"), PathBuf::from(r"C:\Job")),
+            (PathBuf::from(r"C:\Work\App"), PathBuf::from(r"C:\Apps\App2")),
+        ];
+        assert!(followed(&items, &pairs));
+        followed_apply(&mut items, &pairs);
+        let targets: Vec<&str> = items.iter().map(|b| match b { Bookmark::Link { target, .. } => target.as_str(), _ => "" }).collect();
+        assert_eq!(targets, [r"C:\Apps\App2\file.txt", r"C:\Job\notes.txt", r"D:\Elsewhere\x.txt"]);
+        // a swap: each takes the other's name, looked up once
+        let mut items = vec![Bookmark::Link { name: "A".into(), target: r"C:\A".into() }];
+        followed_apply(&mut items, &[(PathBuf::from(r"C:\A"), PathBuf::from(r"C:\B")), (PathBuf::from(r"C:\B"), PathBuf::from(r"C:\A"))]);
+        assert!(matches!(&items[0], Bookmark::Link { target, .. } if target == r"C:\B"));
+    }
+
+    #[test]
     fn writes_what_it_reads_back() {
         let items = parse_html(SAMPLE);
         assert_eq!(parse_html(&to_html(&items)), items);
@@ -639,8 +747,10 @@ mod tests {
         let web = Bookmark::Link { name: "a".into(), target: "https://example.com/a".into() };
         let group = |children| Bookmark::Folder { name: "a".into(), children };
         let mut items = vec![link("a", at("a")), link("Mine", at("b")), web.clone(), group(vec![link("in", at("a/in"))]), link("ab", at("ab"))];
-        assert!(!super::followed(&mut items, &[(at("x"), at("y"))]), "nothing of it is a bookmark");
-        assert!(super::followed(&mut items, &[(at("a"), at("b")), (at("b"), at("a"))]));
+        assert!(!followed(&items, &[(at("x"), at("y"))]), "nothing of it is a bookmark");
+        let swap = [(at("a"), at("b")), (at("b"), at("a"))];
+        assert!(followed(&items, &swap));
+        followed_apply(&mut items, &swap);
         assert_eq!(items, [link("b", at("b")), link("Mine", at("a")), web, group(vec![link("in", at("b/in"))]), link("ab", at("ab"))]);
     }
 

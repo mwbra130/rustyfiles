@@ -1,6 +1,8 @@
 //! `HevcDecoder`: an MP4 / MOV file in, decoded pictures out on the GPU, in display order.
 
 use std::fs::File;
+use std::ops::Range;
+use std::sync::Arc;
 use std::path::Path;
 
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -69,8 +71,11 @@ struct Pending {
     kind: PicKind,
     sh: SliceHeader,
     pts: i64,
-    /// Slice NAL units, as stored (escaped).
-    slices: Vec<Vec<u8>>,
+    /// The sample the slices sit in, kept whole: copying each slice out was a full copy of
+    /// every frame. Its capacity goes back to the read buffer once the picture is decoded.
+    sample: Arc<Vec<u8>>,
+    /// Slice NAL units in `sample`, as stored (escaped).
+    slices: Vec<Range<usize>>,
     started: Option<Started>,
 }
 
@@ -307,13 +312,15 @@ impl HevcDecoder {
         self.next_sample += 1;
         let pts = self.track.samples[i].pts;
         self.track.read_sample(&mut self.file, i, &mut self.buf)?;
-        let buf = std::mem::take(&mut self.buf);
-        let r = self.parse_sample(&buf, pts);
-        self.buf = buf;
+        let sample = Arc::new(std::mem::take(&mut self.buf));
+        let r = self.parse_sample(&sample, pts);
+        if let Ok(buf) = Arc::try_unwrap(sample) {
+            self.buf = buf;
+        }
         r
     }
 
-    fn parse_sample(&mut self, sample: &[u8], pts: i64) -> Result<()> {
+    fn parse_sample(&mut self, sample: &Arc<Vec<u8>>, pts: i64) -> Result<()> {
         for u in nal::units(sample, self.len_size) {
             let u = u?;
             if u.len() < 3 {
@@ -343,9 +350,9 @@ impl HevcDecoder {
                         if self.pending.is_some() {
                             return Err(Error::Invalid("a picture was not decoded before the next one began"));
                         }
-                        self.pending = Some(Pending { kind: PicKind::new(&nh), sh, pts, slices: vec![u.to_vec()], started: None });
+                        self.pending = Some(Pending { kind: PicKind::new(&nh), sh, pts, sample: sample.clone(), slices: vec![nal::range_of(sample, u)], started: None });
                     } else if let Some(p) = &mut self.pending {
-                        p.slices.push(u.to_vec());
+                        p.slices.push(nal::range_of(sample, u));
                     }
                 }
                 _ => {}
@@ -369,13 +376,18 @@ impl HevcDecoder {
         for s in &p.slices {
             slices.push(SliceShort { bs_nal_unit_data_location: bitstream.len() as u32, slice_bytes_in_buffer: s.len() as u32 + 3, bad_slice_chopping: 0 });
             bitstream.extend_from_slice(&[0, 0, 1]);
-            bitstream.extend_from_slice(s);
+            bitstream.extend_from_slice(&p.sample[s.clone()]);
         }
         let a = self.active.as_mut().ok_or(Error::Invalid("no decoder"))?;
         a.hw.decode(&self.gpu, surface, dxva::bytes_of(&pp), qm.as_ref().map(dxva::bytes_of), &mut slices, &bitstream)?;
         // RASL pictures that reach decoding belong to an IRAP picture that decodes normally
         let sps = sps.clone();
         self.dpb.finish_picture(surface, started.poc, p.pts, p.sh.pic_output, &sps);
+        if let Ok(buf) = Arc::try_unwrap(p.sample)
+            && buf.capacity() > self.buf.capacity()
+        {
+            self.buf = buf;
+        }
         Ok(())
     }
 }

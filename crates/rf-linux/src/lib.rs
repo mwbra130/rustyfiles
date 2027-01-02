@@ -53,7 +53,30 @@ pub use platform::listing::{ListError, list_dir, stat_entry};
 
 /// Whether `program` is in a folder of $PATH (the desktop's helpers, such as notify-send, are optional).
 pub(crate) fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+    // Asked again and again for the same helpers (ffmpeg, zenity, ...), each time
+    // statting every folder in PATH. Remember the answer for this PATH; a changed
+    // PATH is a different question and is asked afresh.
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<(std::ffi::OsString, HashMap<String, bool>)>> = Mutex::new(None);
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    if let Ok(mut seen) = SEEN.lock() {
+        let (seen_path, answers) = seen.get_or_insert_with(|| (path.clone(), HashMap::new()));
+        if *seen_path != path {
+            *seen_path = path.clone();
+            answers.clear();
+        }
+        if let Some(&answer) = answers.get(program) {
+            return answer;
+        }
+        let answer = std::env::split_paths(&path).any(|d| d.join(program).is_file());
+        // (only a helper that is there is remembered: one installed while rustyfiles runs is found the next time it is asked for)
+        if answer {
+            answers.insert(program.to_string(), true);
+        }
+        return answer;
+    }
+    std::env::split_paths(&path).any(|d| d.join(program).is_file())
 }
 
 pub fn has_subfolder(dir: &std::path::Path) -> Option<bool> {

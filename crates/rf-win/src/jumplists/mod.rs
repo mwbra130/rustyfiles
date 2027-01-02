@@ -328,10 +328,10 @@ pub fn read_detailed(be: &dyn Backend, app: &AppKey, limit: usize, budget: Durat
     let mut spare_entries: Vec<destlist::DestEntry> = Vec::new();
     let mut spare_blobs: Vec<Vec<u8>> = Vec::new();
     if let Some(b) = &auto_bytes
-        && let Some((dl, mut streams)) = read_destlist(b)
+        && let Some((dl, total, mut streams)) = read_destlist_top(b, limit)
     {
         rep.destlist_version = Some(dl.version);
-        rep.destlist_entries = dl.entries.len();
+        rep.destlist_entries = total;
         let pins: Vec<destlist::DestEntry> = dl.pinned().into_iter().take(limit).cloned().collect();
         let recent: Vec<destlist::DestEntry> = dl.recent().into_iter().take(limit).cloned().collect();
         for e in pins {
@@ -524,7 +524,8 @@ fn automatic_file_looks_torn(bytes: &[u8]) -> bool {
     if s.take(MAX_FILE).read_to_end(&mut raw).is_err() {
         return true;
     }
-    !raw.is_empty() && destlist::parse(&raw).is_none()
+    // the header alone decides this, as it did when the whole stream was parsed for the answer
+    !raw.is_empty() && !destlist::header_ok(&raw)
 }
 
 /// The `DestList` of an automatic-destinations file (a compound file in memory) and a reader of its other streams.
@@ -534,6 +535,15 @@ pub fn read_destlist(bytes: &[u8]) -> Option<(destlist::DestList, Streams<'_>)> 
     cf.open_stream("/DestList").ok()?.take(MAX_FILE).read_to_end(&mut raw).ok()?;
     let dl = destlist::parse(&raw)?;
     Some((dl, Streams { cf }))
+}
+
+/// [`read_destlist`] keeping only the entries a list of `limit` can show (see [`destlist::parse_top`]), with how many there were.
+fn read_destlist_top(bytes: &[u8], limit: usize) -> Option<(destlist::DestList, usize, Streams<'_>)> {
+    let mut cf = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).ok()?;
+    let mut raw = Vec::new();
+    cf.open_stream("/DestList").ok()?.take(MAX_FILE).read_to_end(&mut raw).ok()?;
+    let (dl, total) = destlist::parse_top(&raw, limit)?;
+    Some((dl, total, Streams { cf }))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------

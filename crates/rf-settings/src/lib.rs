@@ -988,6 +988,10 @@ pub struct MenuPrefs {
     /// ordinary rows with their names and keys at the top of the menu instead. Off. A user asked on 2026-12-14 to turn that row off
     /// ("not that useful to me") and for a longer menu.
     pub quick_as_rows: bool,
+    /// Short names under the quick icon buttons at the top of the menu (cut, copy, paste, rename, share, delete, properties). Off by
+    /// default so the compact icon-only row stays as it is; issue 8744 asked for it as an option. Has no effect when
+    /// `quick_as_rows` or `classic_style` replaces the icon row with ordinary menu rows.
+    pub quick_labels: bool,
     /// A program that puts the same command into Windows 11's new menu and into the classic one (NanaZip does) is listed once: with
     /// this on the classic entry is the one kept, else the new one, as Windows' own first menu shows it. A user on Discord,
     /// 2026-11-24: "Only one item should be present, and we need a switch to select the preference (classic vs. modern)".
@@ -1018,6 +1022,8 @@ pub struct MenuPrefs {
     pub open_plain_icon: bool,
     /// Show the "Properties" item in the context menu.
     pub properties: bool,
+    /// Show Share in the context menu (issue 9418); the toolbar's share button has its own switch.
+    pub share: bool,
     /// Show the "Refresh" item in the context menu.
     pub refresh: bool,
     /// Show the "Show hidden items" item in the context menu.
@@ -1062,6 +1068,7 @@ impl Default for MenuPrefs {
             git_menu: true,
             shell_submenu: true,
             quick_as_rows: false,
+            quick_labels: false,
             prefer_classic_commands: false,
             program_commands: ProgramCommands::Both,
             hidden_commands: Vec::new(),
@@ -1073,6 +1080,7 @@ impl Default for MenuPrefs {
             open: true,
             open_plain_icon: false,
             properties: true,
+            share: true,
             refresh: true,
             show_hidden: true,
             layout: true,
@@ -1089,6 +1097,11 @@ impl Default for MenuPrefs {
 impl MenuPrefs {
     pub fn effective_quick_as_rows(&self) -> bool {
         self.quick_as_rows || self.classic_style
+    }
+
+    /// Whether short names show under the quick icon row (issue 8744): off whenever the icon row is turned into ordinary rows.
+    pub fn effective_quick_labels(&self) -> bool {
+        self.quick_labels && !self.effective_quick_as_rows()
     }
 
     pub fn effective_inline_more(&self) -> bool {
@@ -1687,6 +1700,10 @@ pub struct Settings {
     pub window: Option<[f32; 5]>,
     /// Display UUID and the normal window's origin relative to that display.
     pub window_display: Option<(String, [f32; 2])>,
+    /// The size of a window that was opened for an archive, once the user resized one (logical px). Apart from `window`: such a window is
+    /// often made small, to drag files out of it, and folder windows must not open that small after it (issue 8608).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_window_size: Option<[f32; 2]>,
 
     // ---- General
     pub date_format: DatePref,
@@ -1714,6 +1731,8 @@ pub struct Settings {
     pub tab_title_centered: bool,
     /// A double click on a tab closes it (issue 2906). Off: the second click only brings the tab forward, as before.
     pub double_click_closes_tab: bool,
+    /// A middle click on the empty part of the tab bar (or the "+" button) opens a new tab, as in Firefox. Off by default.
+    pub middle_click_opens_tab: bool,
     /// A tab that was not in front for this many hours closes by itself (issue 4045); a pinned one never does. 0, never, by default.
     pub close_unused_tabs_hours: u32,
     /// With the window maximized, the room above the tabs belongs to them: the pointer thrown to the top of the screen lands on a tab
@@ -1758,6 +1777,8 @@ pub struct Settings {
     pub ctrl_9_last_tab: bool,
     /// Settings and the Recycle Bin open in a tab of their own instead of the tab in front, so its folder is not left (issue 386). Off.
     pub pages_in_new_tab: bool,
+    /// Which sections of Settings' own list stand open when Settings is opened (discussion 8375).
+    pub settings_sections: SettingsSections,
     /// The details shown when the pointer rests on an item (size, dates, a picture's size). Issue 264: some find them in the way.
     pub item_hover_details: bool,
     /// A folder opened from outside (Win+E, the desktop, another program) gets a window of its own instead of a tab in the newest
@@ -2234,7 +2255,7 @@ pub struct Settings {
     /// With two files selected (or one in each pane of a split tab) the preview pane offers to show their diff (issue 1915). Off:
     /// the bar would come up for any two files, most of which are not two versions of one file.
     pub preview_compare: bool,
-    /// While browsing JPEGs and PNGs in the preview pane, prepare the adjacent picture in the browsing direction (PR 6369).
+    /// While browsing pictures in the preview pane, prepare the adjacent picture in the browsing direction (PR 6369).
     pub preview_prefetch_jpeg: bool,
     /// The preview pane draws PDF files itself, with the pages of DirectLook, instead of through the preview handler of the installed
     /// PDF program (issue 5047: Adobe's takes a while for every file). Off: that handler may have a search and a toolbar of its own.
@@ -2370,6 +2391,11 @@ pub struct Settings {
     pub sidebar_tree_close_others: bool,
     /// Following a pinned folder reveals it under Folders instead of selecting the shortcut (issue 7670).
     pub sidebar_tree_follow_pins: bool,
+    /// Hides the user profile folder at the top of the Folders tree, leaving only drives (discussions 518, 7601). Off by default.
+    pub sidebar_tree_hide_profile: bool,
+    /// Each tab has its own open folders, selection and scroll position in the tree, as Explorer's tabs do (discussion 8743). Off by
+    /// default: one tree for all the window's tabs.
+    pub sidebar_tree_per_tab: bool,
     /// The pinned folders always show, without their heading, and each has an arrow that opens its subfolders in place. Off by default.
     pub sidebar_pins_tree: bool,
     /// Text typed into the address field that names no place that exists is tried as a program (`cmd`, `wt`, `"C:\Tools\x.exe" /s`) and
@@ -2389,7 +2415,8 @@ pub struct Settings {
     pub mount_disk_images_on_open: bool,
     /// Double-clicking an archive extracts it, as a click on "Çıkar" does (`quick_extract`), whatever `browse_archives` says (issue 3055).
     pub extract_on_open: bool,
-    /// Keep passwords entered for encrypted archives in memory for the current session (on by default, issue 3484).
+    /// Keep passwords entered for encrypted archives in memory for the current session (on by default, issue 3484). Off: while the
+    /// archive is open in a tab or a pane (issue 6365).
     pub archive_remember_passwords: bool,
     /// Where an archive opened like a folder goes (Discord, 2026-11-20: "an option/toggle to make zips open separately from the
     /// normal window").
@@ -2491,6 +2518,8 @@ pub struct Settings {
     /// HyperSearch fills the rows its matching leaves empty with names that are nearly what was typed: a typo, letters left out
     /// (`rf_core::loose`, discussions 2974 and 3172). Off by default.
     pub quick_search_typos: bool,
+    /// HyperSearch stays on the screen after a result was opened from it, until Esc or its shortcut (issue 7283). Off by default.
+    pub quick_search_stay_open: bool,
     /// With nothing typed, HyperSearch lists what was opened lately; off: it shows nothing until something is typed (issue 41:
     /// "Add an option to show/hide recent searches").
     pub quick_search_recent: bool,
@@ -2500,6 +2529,9 @@ pub struct Settings {
     /// Short commands for the folder open in the rustyfiles window HyperSearch is opened from ("mkdir name", "sel *.jpg", "?" for all of
     /// them). Off by default: what is typed is then only looked for.
     pub quick_search_commands: bool,
+    /// Opened from a rustyfiles window, HyperSearch lists what is in the folder shown there, and below it, before everything else
+    /// (discussion 1224: Listary's way). Off by default.
+    pub quick_search_here: bool,
     /// A tap of the Windows key alone opens HyperSearch instead of Start, Windows' or ours (issue 5062). Off by default. It needs
     /// `quick_search`, and works with and without the Dock.
     pub quick_search_win_key: bool,
@@ -2690,6 +2722,8 @@ pub struct Settings {
     /// The Dock's clock is the time alone, one line, without the date under it (off). A user wanted the bar as quiet as a clock
     /// that only says the time; the date stays one hover away in the clock's tooltip and one click away in the calendar.
     pub dock_clock_hide_date: bool,
+    /// Hide the notification bell on the Dock's right island (off; issue 8332).
+    pub dock_hide_bell: bool,
     /// The battery button shows the percentage under its symbol, and both take a colour when it runs low or charges (off). A user
     /// on Discord, 2026-12-05: "I forget to charge my laptop because the icon remains white and with no battery level".
     pub dock_battery_level: bool,
@@ -2755,6 +2789,8 @@ pub struct Settings {
     /// Alt+` (the key above Tab) is left to the program in front and to other shortcuts instead of opening our switcher with only
     /// the front app's windows (off: Alt+` stays the switcher's, as it always was; issue 4712). Alt+Tab is not changed.
     pub dock_switcher_leave_grave: bool,
+    /// Our Alt+Tab switcher lists only the windows on the monitor it opens on, the pointer's (off: every window, as Windows does).
+    pub dock_switcher_this_monitor: bool,
     /// With rustyfiles in Explorer's place: Win+Shift+S is left to another screenshot program instead of starting our snip (off: it
     /// goes with the other Windows-key chords, as it always did; issue 4296).
     pub dock_leave_win_shift_s: bool,
@@ -2833,8 +2869,13 @@ pub struct Settings {
     /// The clipboard history's pinned entries are also kept in an encrypted file, so they are there after a restart (discussion 5037).
     /// Off by default: the history is in memory only.
     pub clip_keep_pins: bool,
+    /// Clicking an entry in the clipboard history copies it without auto-pasting or closing the panel (issue 9375).
+    #[serde(default)]
+    pub clip_copy_only: bool,
     /// The tray icons of the right island stand closer together (18 px a cell instead of 24; off). Issue 34.
     pub dock_tray_compact: bool,
+    /// Wider spacing between tray icons in the Dock (off; issue 7357).
+    pub dock_tray_wide: bool,
     /// The tray icons in two rows at their usual size (off). Issue 34: compact was too small on a wide screen.
     pub dock_tray_two_rows: bool,
     /// The tray overflow arrow (`^`) stands to the left of the pinned tray icons instead of to the right (issue 6354). Off.
@@ -2848,6 +2889,8 @@ pub struct Settings {
     /// With `dock_scroll_volume`, the wheel over a dock app's icon turns the system's overall volume instead of the app's own level,
     /// as the wheel over the volume symbol does (off; issue 3604).
     pub dock_scroll_volume_overall: bool,
+    /// Turning the mouse wheel anywhere over the Dock's middle island turns the system's overall volume (off; issue 3770).
+    pub dock_scroll_volume_anywhere: bool,
     /// How far a notch of the wheel turns a volume on the dock, in hundredths: over the volume symbol and, with `dock_scroll_volume`
     /// or `dock_scroll_volume_overall`, over an app's icon. 0 (the default) keeps each one's own step: 2 for the system's volume, as
     /// over Windows' own symbol, and 5 for an app's.
@@ -2885,6 +2928,9 @@ pub struct Settings {
     /// menu, the one of the empty glass (off). Off: the click goes to what is behind the dock, the desktop's menu on the bare desktop.
     /// On, that room takes every other click too.
     pub dock_gap_menu: bool,
+    /// The rows of the empty glass's menu the user hid (Settings > Dock; discussion 8425): names of `dock::island_menu::Choice`. Empty:
+    /// every row is shown.
+    pub dock_menu_hidden: Vec<String>,
     /// A click in the gap between two of the dock's icons goes to the nearer icon at once (off). Off: it waits a moment for the second
     /// click of a double click, which shows the desktop there. On, that double click is only on the glass round the icons.
     pub dock_gap_click_at_once: bool,
@@ -2969,6 +3015,9 @@ pub struct Settings {
     /// Explorer would have answered (issue 2761). Like the five parts above it is on by default and follows the one dock switch:
     /// with Explorer away these keys are dead without it, and beside Explorer it does nothing either way.
     pub shell_volume_keys: bool,
+    /// In Windows shell mode without Explorer (which draws Windows' own volume bar), show only volume changes above the middle
+    /// island when HyperIsland is off (off by default).
+    pub shell_volume_indicator: bool,
     /// Beside Explorer: Windows' own volume pop-up does not come up for the volume keys, because the keyboard layer takes them and
     /// rustyfiles changes the volume (off; issues 3424, 3785; Discord, 2026-12-26). HyperIsland, when it is on, shows the level.
     pub dock_hide_volume_popup: bool,
@@ -3074,6 +3123,18 @@ impl SameNameNumber {
             Self::Underscore => format!("_{n:02}"),
         }
     }
+}
+
+/// Settings -> Opening: the sections of Settings' own list each time Settings is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SettingsSections {
+    /// As they were left, until rustyfiles closes.
+    #[default]
+    Remember,
+    /// Only the section of the page shown.
+    Collapsed,
+    Expanded,
 }
 
 /// Settings -> General: closing the window's only tab.
@@ -3307,6 +3368,7 @@ impl Default for Settings {
             dialog_windows_off: Vec::new(),
             window: None,
             window_display: None,
+            archive_window_size: None,
             date_format: DatePref::Application,
             startup: StartupPref::Continue,
             startup_pages: Vec::new(),
@@ -3320,6 +3382,7 @@ impl Default for Settings {
             tab_close_buttons: true,
             tab_title_centered: false,
             double_click_closes_tab: false,
+            middle_click_opens_tab: false,
             close_unused_tabs_hours: 0,
             tabs_reach_top: true,
             tab_wheel_switch: false,
@@ -3336,6 +3399,7 @@ impl Default for Settings {
             ctrl_number_tabs: true,
             ctrl_9_last_tab: true,
             pages_in_new_tab: false,
+            settings_sections: SettingsSections::Remember,
             item_hover_details: true,
             launch_in_new_window: false,
             reuse_window_on_launch: false,
@@ -3587,6 +3651,8 @@ impl Default for Settings {
             sidebar_tree_follow: true,
             sidebar_tree_close_others: false,
             sidebar_tree_follow_pins: false,
+            sidebar_tree_hide_profile: false,
+            sidebar_tree_per_tab: false,
             sidebar_pins_tree: false,
             address_commands: true,
             address_real_names: false,
@@ -3634,9 +3700,11 @@ impl Default for Settings {
             quick_search_bookmarks: true,
             quick_search_file_limit: crate::DEFAULT_FILE_RESULT_LIMIT,
             quick_search_typos: false,
+            quick_search_stay_open: false,
             quick_search_recent: true,
             quick_search_preview_keys: String::new(),
             quick_search_commands: false,
+            quick_search_here: false,
             quick_search_win_key: false,
             quick_search_bar: false,
             quick_search_allow_fullscreen: false,
@@ -3705,6 +3773,7 @@ impl Default for Settings {
             hypersnip_snip: true,
             dock_clock_seconds: false,
             dock_clock_hide_date: false,
+            dock_hide_bell: false,
             dock_battery_level: false,
             dock_battery_block: false,
             dock_network_speed: false,
@@ -3728,6 +3797,7 @@ impl Default for Settings {
             dock_recent_apps: false,
             dock_switcher_hover_selects: false,
             dock_switcher_leave_grave: false,
+            dock_switcher_this_monitor: false,
             dock_leave_win_shift_s: false,
             dock_leave_win_v: false,
             dock_leave_digits: false,
@@ -3757,12 +3827,15 @@ impl Default for Settings {
             dock_win_search: false,
             shell_clip_panel: false,
             clip_keep_pins: false,
+            clip_copy_only: false,
             dock_tray_compact: false,
+            dock_tray_wide: false,
             dock_tray_two_rows: false,
             dock_tray_chevron_left: false,
             dock_tray_all_icons: false,
             dock_scroll_volume: true,
             dock_scroll_volume_overall: false,
+            dock_scroll_volume_anywhere: false,
             dock_scroll_volume_step: 0,
             dock_magnify: DockMagnify::Full,
             dock_hover_previews: true,
@@ -3777,6 +3850,7 @@ impl Default for Settings {
             dock_app_menu: true,
             dock_app_menu_hidden: Vec::new(),
             dock_gap_menu: false,
+            dock_menu_hidden: Vec::new(),
             dock_gap_click_at_once: false,
             dock_thin_when_maximized: true,
             dock_keep_thin_on_hover: false,
@@ -3806,6 +3880,7 @@ impl Default for Settings {
             shell_hide_taskbar: true,
             shell_taskbar_fully_hidden: false,
             shell_volume_keys: true,
+            shell_volume_indicator: false,
             dock_hide_volume_popup: false,
             // on by default since 1.3.2 (the user, 2026-12-19: windows should keep their minimize motion; a genie into the Dock comes as a choice)
             dock_minimize_flight: true,
@@ -4348,8 +4423,23 @@ impl Settings {
     /// Only `dismissed_update` and the update channel, for the first thing `main` does (`installer::startup`): it needs those two, and
     /// reading them through [`Settings::load_readonly`] cost a full parse of the file before the second launch even forwarded.
     pub fn update_choices_only() -> (Option<String>, UpdateChannel) {
-        let read = || -> Option<toml::Table> { toml::from_str(rf_core::read_config(&path()?).ok()?.trim_start_matches('\u{feff}')).ok() };
-        Self::update_choices(&read().unwrap_or_default())
+        let read = || Self::update_choices_text(rf_core::read_config(&path()?).ok()?.trim_start_matches('\u{feff}'));
+        read().unwrap_or_default()
+    }
+
+    /// The two choices in a settings file's text, without building a value for every other key in it:
+    /// only these three are taken out of the parse, the rest is read past. A file that is not TOML at
+    /// all gives the defaults, as the whole-table read did.
+    fn update_choices_text(text: &str) -> Option<(Option<String>, UpdateChannel)> {
+        #[derive(Deserialize, Default)]
+        struct Choices {
+            dismissed_update: Option<toml::Value>,
+            beta_updates: Option<toml::Value>,
+            update_channel: Option<toml::Value>,
+        }
+        let choices: Choices = toml::from_str(text).ok()?;
+        let channel = choices.beta_updates.or(choices.update_channel).and_then(|v| v.try_into().ok());
+        Some((choices.dismissed_update.as_ref().and_then(|v| v.as_str()).map(str::to_string), channel.unwrap_or_default()))
     }
 
     /// The two in the settings file's table, under either name the channel has had.
@@ -4561,8 +4651,8 @@ impl Settings {
         fn rescue(base: &mut toml::Table, path: Vec<String>, value: toml::Value) {
             let mut trial = base.clone();
             set_at(&mut trial, &path, value.clone());
-            if Settings::deserialize(toml::Value::Table(trial.clone())).is_ok() {
-                *base = trial;
+            if Settings::deserialize(toml::Value::Table(trial)).is_ok() {
+                set_at(base, &path, value);
                 return;
             }
             // A table is only taken apart where the defaults hold a table too (or hold nothing, because serializing the defaults
@@ -4596,9 +4686,34 @@ impl Settings {
                 }
             }
         }
-        for (k, v) in table {
-            rescue(&mut base, vec![k], v);
+        // The fields are tried in halves first: a half that reads as a whole is kept as a whole, and only a
+        // half that does not is taken apart, down to the one field `rescue` handles (nested tables included).
+        // One bad value among hundreds then costs a handful of whole-table tries instead of one per field,
+        // and the result is the field-by-field one: each half is tried against the base the halves before
+        // it left, so a value that only fails beside an earlier one is still the one dropped.
+        fn rescue_all(base: &mut toml::Table, fields: Vec<(String, toml::Value)>) {
+            if fields.len() <= 1 {
+                for (k, v) in fields {
+                    rescue(base, vec![k], v);
+                }
+                return;
+            }
+            let mut trial = base.clone();
+            for (k, v) in &fields {
+                set_at(&mut trial, std::slice::from_ref(k), v.clone());
+            }
+            if Settings::deserialize(toml::Value::Table(trial)).is_ok() {
+                for (k, v) in fields {
+                    set_at(base, std::slice::from_ref(&k), v);
+                }
+                return;
+            }
+            let mut fields = fields;
+            let right = fields.split_off(fields.len() / 2);
+            rescue_all(base, fields);
+            rescue_all(base, right);
         }
+        rescue_all(&mut base, table.into_iter().collect());
         let mut s = Settings::deserialize(toml::Value::Table(base)).unwrap_or_default();
         s.parts_unnamed_in_old_file = unnamed;
         Ok(s)
@@ -4832,6 +4947,20 @@ mod locked_file_tests {
 }
 
 #[cfg(test)]
+mod update_choices_tests {
+    use super::{Settings, UpdateChannel};
+
+    #[test]
+    fn only_the_two_choices_are_taken_from_the_file() {
+        let text = "dismissed_update = \"1.2.3\"\nbeta_updates = true\nsidebar_width = 311.0\n[session]\ntabs = [\"a\", \"b\"]\n";
+        assert_eq!(Settings::update_choices_text(text), Some((Some("1.2.3".into()), UpdateChannel::Canary)));
+        assert_eq!(Settings::update_choices_text("update_channel = \"nightly\"\ndismissed_update = 3\n"), Some((None, UpdateChannel::Nightly)));
+        assert_eq!(Settings::update_choices_text("beta_updates = 3\nupdate_channel = \"nightly\"\n"), Some((None, UpdateChannel::Stable)));
+        assert_eq!(Settings::update_choices_text("dismissed_update = \"1.2.3\"\nbroken = [\n"), None);
+    }
+}
+
+#[cfg(test)]
 mod thumbnail_tests {
     use super::Settings;
 
@@ -4846,6 +4975,24 @@ mod thumbnail_tests {
         assert!(!s.thumbnails_for(true) && !s.thumbnails_for(false));
         s.hide_folder_thumbnails = false;
         assert!(!s.thumbnails_for(true) && !s.thumbnails_for(false));
+    }
+}
+
+#[cfg(test)]
+mod rescue_tests {
+    use super::Settings;
+
+    #[test]
+    fn one_bad_value_among_many_keeps_the_rest_and_its_nested_neighbours() {
+        let mut text = String::from("sidebar_width = 311.0\nlayout_direction = \"sideways\"\n");
+        for i in 0..200 {
+            text.push_str(&format!("unknown_{i} = {i}\n"));
+        }
+        text.push_str("[columns]\nmodified = true\nsize = \"wide\"\n");
+        let s = Settings::parse_lenient(&text).unwrap();
+        assert_eq!(s.sidebar_width, 311.0);
+        assert_eq!(s.layout_direction, super::LayoutDirection::Auto);
+        assert!(s.columns.modified, "the valid neighbour of a bad nested value is kept");
     }
 }
 
@@ -4932,12 +5079,32 @@ fn closing_the_other_branches_of_the_tree_is_opt_in() {
 
 #[cfg(test)]
 #[test]
+fn a_tree_for_each_tab_is_opt_in() {
+    let mut s = Settings::parse_lenient("sidebar_tree = true").unwrap();
+    assert!(!s.sidebar_tree_per_tab);
+    s.sidebar_tree_per_tab = true;
+    let saved = toml::to_string_pretty(&s).unwrap();
+    assert!(Settings::parse_lenient(&saved).unwrap().sidebar_tree_per_tab);
+}
+
+#[cfg(test)]
+#[test]
 fn following_pinned_folders_is_opt_in() {
     let mut s = Settings::parse_lenient("sidebar_tree = true\nsidebar_tree_follow = true").unwrap();
     assert!(!s.sidebar_tree_follow_pins);
     s.sidebar_tree_follow_pins = true;
     let saved = toml::to_string_pretty(&s).unwrap();
     assert!(Settings::parse_lenient(&saved).unwrap().sidebar_tree_follow_pins);
+}
+
+#[cfg(test)]
+#[test]
+fn hiding_profile_in_folder_tree_is_opt_in() {
+    let mut s = Settings::parse_lenient("sidebar_tree = true").unwrap();
+    assert!(!s.sidebar_tree_hide_profile);
+    s.sidebar_tree_hide_profile = true;
+    let saved = toml::to_string_pretty(&s).unwrap();
+    assert!(Settings::parse_lenient(&saved).unwrap().sidebar_tree_hide_profile);
 }
 
 #[cfg(test)]
@@ -5156,5 +5323,36 @@ mod default_table_tests {
         let mut whole = default_table_clone();
         whole.insert("theme".into(), toml::Value::String("dark".into()));
         assert_eq!(default_table_clone(), fresh, "the copy took the change, the remembered table did not");
+    }
+}
+
+#[cfg(test)]
+mod menu_quick_labels_tests {
+    use super::{MenuPrefs, Settings};
+
+    #[test]
+    fn menu_quick_labels_defaults_off_and_loads_missing_key_as_off() {
+        let d = MenuPrefs::default();
+        assert!(!d.quick_labels, "names under menu icon buttons should be off by default");
+        assert!(!d.effective_quick_labels());
+
+        let old = Settings::parse_lenient("[menu]\nopen = true\n").unwrap();
+        assert!(!old.menu.quick_labels, "old settings without quick_labels should load as off");
+        assert!(!old.menu.effective_quick_labels());
+
+        let on = MenuPrefs { quick_labels: true, ..Default::default() };
+        assert!(on.effective_quick_labels());
+        let saved = toml::to_string_pretty(&Settings { menu: on, ..Default::default() }).unwrap();
+        assert!(saved.contains("quick_labels = true"), "{saved}");
+        assert!(Settings::parse_lenient(&saved).unwrap().menu.quick_labels);
+    }
+
+    #[test]
+    fn menu_quick_labels_has_no_effect_when_quick_buttons_are_rows() {
+        let as_rows = MenuPrefs { quick_labels: true, quick_as_rows: true, ..Default::default() };
+        assert!(!as_rows.effective_quick_labels(), "quick_as_rows removes the icon row");
+
+        let classic = MenuPrefs { quick_labels: true, classic_style: true, ..Default::default() };
+        assert!(!classic.effective_quick_labels(), "classic_style removes the icon row");
     }
 }

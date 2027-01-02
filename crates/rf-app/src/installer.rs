@@ -66,6 +66,10 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
 
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
 pub fn startup() {
+    // Velopack could apply an update downloaded before Scoop took over, even with automatic checks off (discussion 7662).
+    if rf_win::portable::is_scoop() {
+        return;
+    }
     let first = crate::args().nth(1);
     // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
     let (dismissed, channel) = crate::settings::Settings::update_choices_only();
@@ -567,6 +571,9 @@ pub fn is_beta(version: &str) -> bool {
 }
 
 fn manager() -> Option<UpdateManager> {
+    if rf_win::portable::is_scoop() {
+        return None;
+    }
     let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
     UpdateManager::new(ChannelSource { channel }, None, None).ok()
 }
@@ -885,6 +892,9 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
 /// Starts the background checks: soon after start, then every 2 hours (when auto-download is
 /// on; the Check button works either way). Calls `changed` on the UI thread after each.
 pub fn spawn_checks(cx: &mut gpui::App, changed: impl Fn(&mut gpui::App) + 'static) {
+    if rf_win::portable::is_scoop() {
+        return;
+    }
     // test copies don't look for updates, unless they fake one (RUSTYFILES_FAKE_UPDATE)
     let fake = std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some();
     // the Store edition: the Store updates it, the checks below ask the Store (asked first, so that a test copy of the package says

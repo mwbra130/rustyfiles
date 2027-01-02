@@ -1060,7 +1060,7 @@
     {
       "id": "hypergit",
       "name": "HyperGit",
-      "version": "1.1.7",
+      "version": "1.1.9",
       "license": "MIT",
       "by": "community",
       "author": "AS82mr",
@@ -1069,25 +1069,25 @@
       "source": "https://github.com/AS82mr/HyperGit",
       "files": {
         "x64": {
-          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.7/hypergit-1.1.7-x64.zip",
-          "sha256": "8bbea6393c2d1a31502349a1af485187d0e83485201d2dd5028e8c0e0210171c",
-          "size": 13367026
+          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.9/hypergit-1.1.9-x64.zip",
+          "sha256": "ed90f125c008ec56e1e85ee980c1137b0d3a9794cbdc625648b3d35467ae2990",
+          "size": 13454957
         },
         "arm64": {
-          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.7/hypergit-1.1.7-arm64.zip",
-          "sha256": "4622a0aa92458e9bc39201cafca53999e706bdc8c89935501d354a35b1437ca3",
-          "size": 12841351
+          "url": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.9/hypergit-1.1.9-arm64.zip",
+          "sha256": "08812b3f67787e025b7e5e8a55c972cbc1bed172b6408d925a5574f9fa6a14ff",
+          "size": 12942251
         }
       },
-      "icon": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.7/hypergit-256.png",
+      "icon": "https://github.com/AS82mr/HyperGit/releases/download/v1.1.9/hypergit-256.png",
       "summary": "Quick Git source control sidebar that follows the active rustyfiles folder: stage, commit, push, pull, branches, history and diff preview.",
-      "description": "HyperGit sits at the edge of the screen (Top, Left, Right, or floating bubble) and tracks the Git repository open in rustyfiles. You can review changes, stage or discard individual files, write single-line or expandable multi-line commits (piped via git commit -F -), amend, push, pull, switch or create branches, inspect commit history, revert a single file from an older commit, and publish a folder to a new remote repository. Clicking any file opens a centered floating Diff Container with multi-line drag selection, horizontal scrolling for long lines, and hover-to-pin hold preview. The Repositories dropdown sorts repos by dirty/ahead status first, shows pending file counts, auto-closes on hover-out, and lets you ignore or restore unused repos. Git errors surface in expandable toasts with 1-click recovery (Pull & Push, Pull, Publish Branch, Accounts). Available in 10 languages (plus Auto from rustyfiles). It uses Git Credential Manager for account sign-in, disables core.fsmonitor and ext-diff/textconv when reading repositories, and goes online only for explicit Git operations you trigger. Optionally syncs live repo badge and toast notifications with dcIslands over localhost loopback (127.0.0.1, toggleable in Settings). It follows rustyfiles' look.json live (light, dark, black, colors, accent, font, text size, and Solid, Mica, Mica Alt, Acrylic, or HyperGlass via rf-glass), with standalone themes when opened on its own. No telemetry and no self-updater; updates are handled by rustyfiles.",
-      "usage": "Install it, then press Open. Open a Git folder in rustyfiles or pick a repository from the top bar (dirty repos sort first; click the eye-off icon to ignore unused repos). Press Ctrl+Alt+G to toggle from anywhere, Esc to collapse, or drag the pill to snap it to Top, Left, Right, or Float. Click a file row to open the floating Diff Container (drag to select text, Shift+Wheel to scroll long lines, Ctrl+C to copy), or hold the eye icon to peek. Click Body in the commit box for multi-line commit messages, and choose your language in Settings › Language (defaults to Auto). Settings are stored in %APPDATA%\\hypergit\\config.json; optional Start with Windows adds HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative and is removed by --uninstall.",
+      "description": "HyperGit sits at the edge of the screen (Top, Left, Right, or floating bubble) and tracks the Git repository open in rustyfiles. You can review changes, stage or discard individual files, write single-line or expandable multi-line commits (piped via git commit -F -), amend, push, pull, switch or create branches, inspect commit history, revert a single file from an older commit, and publish a folder to a new remote repository. Clicking any file opens a centered floating Diff Container with multi-line drag selection, horizontal scrolling for long lines, and hover-to-pin hold preview. The Repositories dropdown sorts repos by dirty/ahead status first, shows pending file counts, auto-closes on hover-out, and lets you ignore or restore unused repos. Git errors surface in expandable toasts with 1-click recovery (Pull & Push, Pull, Publish Branch, Accounts). Available in 11 languages (plus Auto from rustyfiles). Settings are organized into Appearance, Behavior, and System tabs with live font scaling (80%–150%), panel width/height resizing, custom system fonts, and persistent scroll memory. It uses Git Credential Manager for account sign-in, disables core.fsmonitor and ext-diff/textconv when reading repositories, and goes online only for explicit Git operations you trigger. Optionally syncs live repo badge and toast notifications with dcIslands over localhost loopback (127.0.0.1, toggleable in Settings). It follows rustyfiles' look.json live (light, dark, black, colors, accent, font, text size, and Solid, Mica, Mica Alt, Acrylic, or HyperGlass via rf-glass), with standalone themes when opened on its own. No telemetry and no self-updater; updates are handled by rustyfiles.",
+      "usage": "Install it, then press Open. Open a Git folder in rustyfiles or pick a repository from the top bar (dirty repos sort first; click the eye-off icon to ignore unused repos). Press Ctrl+Alt+G to toggle from anywhere, Esc to collapse, or drag the pill to snap it to Top, Left, Right, or Float. Click a file row to open the floating Diff Container (drag to select text, Shift+Wheel to scroll long lines, Ctrl+C to copy), or hold the eye icon to peek. Click Body in the commit box for multi-line commit messages, and choose your language in Settings › Behavior › Language (defaults to Auto), and adjust font size, panel size, or system font in Settings › Appearance. Settings are stored in %APPDATA%\\hypergit\\config.json; optional Start with Windows adds HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative and is removed by --uninstall.",
       "screenshots": [
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.7/assets/hero-changes.png",
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.7/assets/history-hold-diff.png",
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.7/assets/liquid-glass.png",
-        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.7/assets/publish-and-organizer.png"
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.9/assets/hero-changes.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.9/assets/history-hold-diff.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.9/assets/liquid-glass.png",
+        "https://raw.githubusercontent.com/AS82mr/HyperGit/v1.1.9/assets/publish-and-organizer.png"
       ],
       "locales": {
         "zh-Hans": {
@@ -1097,7 +1097,7 @@
         },
         "fr-FR": {
           "summary": "Barre latérale de contrôle de code source Git qui suit le dossier actif de rustyfiles : indexation, commit, push, pull, branches, historique et aperçu des différences.",
-          "description": "HyperGit se place au bord de l’écran (en haut, à gauche, à droite ou en bulle flottante) et suit le dépôt Git ouvert dans rustyfiles. Vous pouvez examiner les modifications, indexer ou abandonner des fichiers un par un, écrire des commits d’une ligne ou de plusieurs lignes dans un champ extensible (transmis via git commit -F -), modifier le dernier commit (amend), faire un push ou un pull, changer de branche ou en créer, consulter l’historique des commits, rétablir un seul fichier depuis un ancien commit et publier un dossier vers un nouveau dépôt distant. Un clic sur un fichier ouvre au centre un conteneur de différences flottant (Diff Container) avec sélection de plusieurs lignes par glissement, défilement horizontal pour les longues lignes et aperçu par appui maintenu, que le survol permet d’épingler. La liste déroulante « Repositories » classe d’abord les dépôts selon qu’ils ont des modifications en attente ou des commits d’avance, affiche le nombre de fichiers en attente, se ferme automatiquement quand le pointeur la quitte et vous permet d’ignorer ou de restaurer les dépôts inutilisés. Les erreurs Git apparaissent dans des notifications extensibles avec une réparation en 1 clic (« Pull & Push », « Pull », « Publish Branch », « Accounts »). Disponible en 10 langues (plus « Auto », d’après rustyfiles). Il utilise Git Credential Manager pour la connexion aux comptes, désactive core.fsmonitor et ext-diff/textconv lors de la lecture des dépôts et n’accède à Internet que pour les opérations Git explicites que vous déclenchez. Il peut, en option, synchroniser en direct le badge du dépôt et les notifications avec dcIslands via la boucle locale (127.0.0.1, désactivable dans les Paramètres). Il suit en direct le fichier look.json de rustyfiles (clair, sombre, noir, couleurs, couleur d’accentuation, police, taille du texte, et Solid, Mica, Mica Alt, Acrylic ou HyperGlass via rf-glass), avec des thèmes autonomes lorsqu’il est ouvert seul. Aucune télémétrie et aucun système de mise à jour intégré ; les mises à jour sont gérées par rustyfiles.",
+          "description": "HyperGit se place au bord de l’écran (en haut, à gauche, à droite ou en bulle flottante) et suit le dépôt Git ouvert dans rustyfiles. Vous pouvez examiner les modifications, indexer ou abandonner des fichiers un par un, écrire des commits d’une ligne ou de plusieurs lignes dans un champ extensible (transmis via git commit -F -), modifier le dernier commit (amend), faire un push ou un pull, changer de branche ou en créer, consulter l’historique des commits, rétablir un seul fichier depuis un ancien commit et publier un dossier vers un nouveau dépôt distant. Un clic sur un fichier ouvre au centre un conteneur de différences flottant (Diff Container) avec sélection de plusieurs lignes par glissement, défilement horizontal pour les longues lignes et aperçu par appui maintenu, que le survol permet d’épingler. La liste déroulante « Repositories » classe d’abord les dépôts selon qu’ils ont des modifications en attente ou des commits d’avance, affiche le nombre de fichiers en attente, se ferme automatiquement quand le pointeur la quitte et vous permet d’ignorer ou de restaurer les dépôts inutilisés. Les erreurs Git apparaissent dans des notifications extensibles avec une réparation en 1 clic (« Pull & Push », « Pull », « Publish Branch », « Accounts »). Disponible en 11 langues (plus « Auto », d’après rustyfiles). Il utilise Git Credential Manager pour la connexion aux comptes, désactive core.fsmonitor et ext-diff/textconv lors de la lecture des dépôts et n’accède à Internet que pour les opérations Git explicites que vous déclenchez. Il peut, en option, synchroniser en direct le badge du dépôt et les notifications avec dcIslands via la boucle locale (127.0.0.1, désactivable dans les Paramètres). Il suit en direct le fichier look.json de rustyfiles (clair, sombre, noir, couleurs, couleur d’accentuation, police, taille du texte, et Solid, Mica, Mica Alt, Acrylic ou HyperGlass via rf-glass), avec des thèmes autonomes lorsqu’il est ouvert seul. Aucune télémétrie et aucun système de mise à jour intégré ; les mises à jour sont gérées par rustyfiles.",
           "usage": "Installez-le, puis cliquez sur Ouvrir. Ouvrez un dossier Git dans rustyfiles ou choisissez un dépôt dans la barre du haut (les dépôts avec des modifications en attente sont classés en premier ; cliquez sur l’icône d’œil barré pour ignorer les dépôts inutilisés). Appuyez sur Ctrl+Alt+G pour l’afficher ou le masquer depuis n’importe où, sur Échap pour le replier, ou faites glisser la pastille pour l’accrocher en haut, à gauche, à droite ou la laisser flotter (« Top », « Left », « Right » ou « Float »). Cliquez sur la ligne d’un fichier pour ouvrir le volet de différences flottant (faites glisser pour sélectionner du texte, Maj+molette pour faire défiler les longues lignes, Ctrl+C pour copier), ou maintenez l’icône d’œil pour y jeter un coup d’œil. Cliquez sur « Body » dans la zone de commit pour écrire des messages de commit sur plusieurs lignes, et choisissez votre langue dans « Settings › Language » (« Auto » par défaut). Les paramètres sont enregistrés dans %APPDATA%\\hypergit\\config.json ; l’option facultative « Start with Windows » ajoute HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\HyperGitNative, qui est supprimé par --uninstall."
         }
       }
@@ -1277,7 +1277,7 @@
     {
       "id": "cueway",
       "name": "Cueway",
-      "version": "1.7.9",
+      "version": "1.8.0",
       "license": "MIT",
       "by": "community",
       "author": "mr-glemsi",
@@ -1285,20 +1285,20 @@
       "source": "https://github.com/mr-glemsi/Cueway",
       "files": {
         "x64": {
-          "url": "https://github.com/mr-glemsi/Cueway/releases/download/v1.7.9/cueway-1.7.9-x64.zip",
-          "sha256": "46c8fcbc923b48e97ac0f6358a2d199e0de834368069b847b1d5c82741429bcc",
-          "size": 4521330
+          "url": "https://github.com/mr-glemsi/Cueway/releases/download/v1.8.0/cueway-1.8.0-x64.zip",
+          "sha256": "5c8c5f16479fd9821a100b399d8e7deff7f6cbda047f4637c5c8a9782cd24db2",
+          "size": 4551375
         }
       },
       "uninstall": "--uninstall",
-      "icon": "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/packaging/rustyfiles/cueway-256.png",
+      "icon": "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.8.0/packaging/rustyfiles/cueway-256.png",
       "summary": "Route media keys to your preferred player and control audio per app or browser tab.",
       "description": "Cueway lets you set an explicit priority order for Windows media players and individual browser tabs so Play/Pause, Next, and Previous always control the player you expect. It includes per-application and per-tab volume sliders, session locking, smart audio ducking (for competing players or active microphone calls), auto-pause and resume, quick system tray controls, audio output device switching per app, headphone disconnect guard, fullscreen game guard, sleep timer, and customizable global hotkeys. Built with .NET 10 Native AOT for low resource usage.\n\nAppearance: Follows rustyfiles' look.json live (light, dark, and black themes, palette colors, accent, interface font, text size, language across 13 supported locales, and Mica, Mica Alt, Acrylic, Solid, and HyperGlass materials via rf-glass). For HyperGlass, the glass layer reads the live screen behind the window solely for local rendering and never stores or transmits screen data. You can switch to any built-in Cueway preset or Theme Studio palette in Themes (and pick Auto, Solid, Mica, Mica Alt, Acrylic, or HyperGlass window materials) or click the RustyFiles tile to return to live sync.\n\nNetwork: The RustyFiles edition never checks for updates or downloads files on its own—updates are managed exclusively by rustyfiles. It binds a loopback-only WebSocket server on 127.0.0.1:47621 (accepting only browser extension origins) for the optional Cueway Companion browser extension. External browser links are opened only when you click an extension store button in Settings.\n\nBrowser session scanning: To detect open tabs without Cueway Companion, Cueway can read local Chromium (Sessions) and Firefox/Gecko (recovery.jsonlz4) session files, which contain the URLs and titles of open tabs. Only tabs from supported sites (or tabs actively playing audio in Firefox-based browsers) are retained in memory, and no browsing data leaves your computer. Enabled by default and can be turned off anytime in Settings > Scan browser sessions; turning it off stops all session file reads and clears session-scan caches while Cueway Companion continues to work independently.",
       "usage": "Install Cueway, then click Open. Start playback in your media apps and reorder their priority in the main window or by dragging cards in the system tray flyout. Left-click the tray icon for quick controls, double-click to open the full panel, or right-click for lock, sleep timer, and settings. For individual browser tab control, optionally install Cueway Companion from Settings > Browser Extension. Windows startup is off by default and can be enabled in Settings > System & Startup. Settings are stored in %APPDATA%\\Cueway\\cueway_state.json and preserved across updates.",
       "screenshots": [
-        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/Assets/preview.png",
-        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/Assets/preview-apps.png",
-        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.7.9/Assets/preview-themes.png"
+        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.8.0/Assets/preview.png",
+        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.8.0/Assets/preview-apps.png",
+        "https://raw.githubusercontent.com/mr-glemsi/Cueway/v1.8.0/Assets/preview-themes.png"
       ],
       "locales": {
         "tr": {

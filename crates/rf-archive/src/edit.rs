@@ -795,6 +795,11 @@ fn rewrite(
                 let _ = fs::remove_file(&part);
                 return Err(anyhow::Error::new(e).context(crate::tr::tr("Arşiv güncellenemedi: {path}").replace("{path}", &archive.display().to_string())));
             }
+            // (that can take a while on a slow disk: what another program saved meanwhile is not written over)
+            if archive_stamp(archive).ok() != Some(original) {
+                let _ = fs::remove_file(&part);
+                bail!(crate::tr::tr("Arşiv değişti veya okunamıyor. Değişiklikler kaydedilmedi ({path})").replace("{path}", &archive.display().to_string()));
+            }
             if let Err(e) = fs::rename(&part, archive) {
                 let _ = fs::remove_file(&part);
                 return Err(anyhow::Error::new(e).context(crate::tr::tr("Arşiv güncellenemedi: {path}").replace("{path}", &archive.display().to_string())));

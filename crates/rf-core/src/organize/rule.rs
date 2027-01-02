@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::entry::{contains_ignore_case, fold_case, matches_patterns};
+use crate::entry::{contains_folded, contains_ignore_case, fold_case, matches_patterns};
 use crate::rename;
 
 pub const DAY_MS: i64 = 86_400_000;
@@ -251,6 +251,109 @@ impl Condition {
     }
 }
 
+/// A condition with its text already cleaned and folded, made once for a whole plan:
+/// matching a folder against its rules used to clean the extension list and fold the
+/// name text again for every file. The saved [`Condition`] shape does not change.
+pub(crate) enum PreparedCondition {
+    Name { op: NameOp, text: String, folded: String },
+    Extension { list: Vec<String> },
+    Kind { kinds: Vec<FileKind> },
+    Size { cmp: Cmp, bytes: u64 },
+    Age { field: TimeField, cmp: Cmp, days: u32 },
+    /// Left empty: never matches, as [`Condition::is_empty`] says.
+    Empty,
+}
+
+/// A file's name and extension folded once, shared by every rule asked about it.
+pub(crate) struct PreparedFact {
+    name: String,
+    ext: String,
+}
+
+impl PreparedFact {
+    pub(crate) fn new(f: &FileFact) -> Self {
+        Self { name: fold_case(&f.name), ext: fold_case(ext_of(&f.name)) }
+    }
+}
+
+/// A rule's conditions prepared once for a plan (see [`PreparedCondition`]).
+pub(crate) struct PreparedRule {
+    join: Join,
+    conditions: Vec<PreparedCondition>,
+}
+
+impl PreparedRule {
+    /// Whether any condition reads the folded name or extension, so a plan whose rules
+    /// ask only about kind, size and age does not fold every name for nothing.
+    pub(crate) fn needs_folded(&self) -> bool {
+        self.conditions.iter().any(|c| matches!(c, PreparedCondition::Name { .. } | PreparedCondition::Extension { .. }))
+    }
+
+    pub(crate) fn matches(&self, f: &FileFact, folded: Option<&PreparedFact>, now_ms: i64) -> bool {
+        if self.conditions.is_empty() {
+            return true;
+        }
+        let one = |c: &PreparedCondition| match c {
+            PreparedCondition::Empty => false,
+            PreparedCondition::Name { op, text, folded: text_folded } => match op {
+                NameOp::Contains => contains_folded(&f.name, text_folded),
+                NameOp::StartsWith => folded.is_some_and(|p| p.name.starts_with(text_folded.as_str())),
+                NameOp::EndsWith => folded.is_some_and(|p| p.name.ends_with(text_folded.as_str())),
+                NameOp::Wildcard => matches_patterns(text, &f.name),
+            },
+            PreparedCondition::Extension { list } => {
+                let Some(p) = folded else { return false };
+                // (one with a dot of its own, "tar.gz", is the end of the name; the name has to have more than that)
+                let double = |e: &str| e.contains('.') && p.name.strip_suffix(e).and_then(|n| n.strip_suffix('.')).is_some_and(|n| !n.is_empty());
+                !p.ext.is_empty() && list.iter().any(|e| e == &p.ext || double(e))
+            }
+            PreparedCondition::Kind { kinds } => kinds.contains(&f.kind),
+            PreparedCondition::Size { cmp, bytes } => match cmp {
+                Cmp::Greater => f.size > *bytes,
+                Cmp::Less => f.size < *bytes,
+            },
+            PreparedCondition::Age { field, cmp, days } => {
+                let t = match field {
+                    TimeField::Modified => f.modified_ms,
+                    TimeField::Created => f.created_ms,
+                };
+                if t == 0 {
+                    return false;
+                }
+                let age = now_ms - t;
+                let limit = *days as i64 * DAY_MS;
+                match cmp {
+                    Cmp::Greater => age > limit,
+                    Cmp::Less => age < limit,
+                }
+            }
+        };
+        match self.join {
+            Join::All => self.conditions.iter().all(one),
+            Join::Any => self.conditions.iter().any(one),
+        }
+    }
+}
+
+impl Condition {
+    pub(crate) fn prepare(&self) -> PreparedCondition {
+        if self.is_empty() {
+            return PreparedCondition::Empty;
+        }
+        match self {
+            Condition::Name { op, text } => {
+                let text = text.trim().to_string();
+                let folded = fold_case(&text);
+                PreparedCondition::Name { op: *op, text, folded }
+            }
+            Condition::Extension { list } => PreparedCondition::Extension { list: list.iter().map(|e| clean_ext(e)).collect() },
+            Condition::Kind { kinds } => PreparedCondition::Kind { kinds: kinds.clone() },
+            Condition::Size { cmp, bytes } => PreparedCondition::Size { cmp: *cmp, bytes: *bytes },
+            Condition::Age { field, cmp, days } => PreparedCondition::Age { field: *field, cmp: *cmp, days: *days },
+        }
+    }
+}
+
 /// Why a rule cannot be used as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleProblem {
@@ -333,6 +436,10 @@ pub fn check_template(template: &str, path: bool) -> Result<(), RuleProblem> {
 }
 
 impl Rule {
+    pub(crate) fn prepare(&self) -> PreparedRule {
+        PreparedRule { join: self.join, conditions: self.conditions.iter().map(Condition::prepare).collect() }
+    }
+
     /// All conditions (or any, see `join`); a rule without conditions matches every file.
     pub fn matches(&self, f: &FileFact, now_ms: i64) -> bool {
         if self.conditions.is_empty() {
@@ -492,6 +599,32 @@ mod tests {
         f.modified_ms = -143_467_200_000;
         assert!(Condition::Age { field: TimeField::Modified, cmp: Cmp::Greater, days: 30 }.matches(&f, now));
         assert!(!Condition::Age { field: TimeField::Modified, cmp: Cmp::Less, days: 30 }.matches(&f, now));
+    }
+
+    #[test]
+    fn prepared_conditions_answer_like_the_plain_ones() {
+        let conditions = [
+            name(NameOp::Contains, "istanbul"),
+            name(NameOp::Contains, "ILIK"),
+            name(NameOp::StartsWith, "ımg"),
+            name(NameOp::EndsWith, "şeker.txt"),
+            name(NameOp::Wildcard, "*.bak;*.old"),
+            name(NameOp::Contains, "  "),
+            Condition::Extension { list: vec!["tar.gz".into(), "*.TAR.xz".into(), "JPG".into()] },
+            Condition::Extension { list: vec!["".into(), " . ".into()] },
+            Condition::Kind { kinds: vec![FileKind::Image] },
+            Condition::Size { cmp: Cmp::Greater, bytes: 10 },
+            Condition::Age { field: TimeField::Modified, cmp: Cmp::Less, days: 30 },
+        ];
+        for c in &conditions {
+            let r = Rule { conditions: vec![c.clone()], ..Rule::default() };
+            let prepared = r.prepare();
+            for n in ["İSTANBUL gezi.txt", "ılık hava.txt", "IMG_001.jpg", "TATLI ŞEKER.TXT", "x.OLD", "yedek.tar.gz", "tar.gz", "a.JPG", "jpg", "rapor.docx"] {
+                let f = fact(n);
+                let folded = PreparedFact::new(&f);
+                assert_eq!(prepared.matches(&f, Some(&folded), 40 * DAY_MS), r.matches(&f, 40 * DAY_MS), "{c:?} on {n}");
+            }
+        }
     }
 
     #[test]
