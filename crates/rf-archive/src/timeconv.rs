@@ -76,6 +76,21 @@ pub fn filetime_to_systemtime(ft: FILETIME) -> Option<SystemTime> {
 
 /// DOS local time fields -> `SystemTime` (UTC based).
 pub fn dos_local_to_systemtime(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> Option<SystemTime> {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<((u16, u8, u8, u8, u8, u8), Option<SystemTime>)>> = const { std::cell::Cell::new(None) };
+    }
+    let key = (y, mo, d, h, mi, s);
+    if let Some((k, v)) = LAST.with(|c| c.get())
+        && k == key
+    {
+        return v;
+    }
+    let v = dos_local_uncached(y, mo, d, h, mi, s);
+    LAST.with(|c| c.set(Some((key, v))));
+    v
+}
+
+fn dos_local_uncached(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> Option<SystemTime> {
     let local = SYSTEMTIME {
         wYear: y,
         wMonth: mo as u16,
@@ -97,6 +112,20 @@ pub fn dos_local_to_systemtime(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> O
 
 /// `SystemTime` -> local (year, month, day, hour, minute, second).
 pub fn systemtime_to_local_fields(t: SystemTime) -> Option<(u16, u8, u8, u8, u8, u8)> {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(SystemTime, Option<(u16, u8, u8, u8, u8, u8)>)>> = const { std::cell::Cell::new(None) };
+    }
+    if let Some((k, v)) = LAST.with(|c| c.get())
+        && k == t
+    {
+        return v;
+    }
+    let v = local_fields_uncached(t);
+    LAST.with(|c| c.set(Some((t, v))));
+    v
+}
+
+fn local_fields_uncached(t: SystemTime) -> Option<(u16, u8, u8, u8, u8, u8)> {
     let ft = systemtime_to_filetime(t)?;
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
@@ -118,8 +147,19 @@ mod portable {
     /// DOS local time fields -> `SystemTime` (UTC based). In the hour a DST change repeats,
     /// the earlier instant wins, like Windows.
     pub fn dos_local_to_systemtime(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> Option<SystemTime> {
+        thread_local! {
+            static LAST: std::cell::Cell<Option<((u16, u8, u8, u8, u8, u8), Option<SystemTime>)>> = const { std::cell::Cell::new(None) };
+        }
+        let key = (y, mo, d, h, mi, s);
+        if let Some((k, v)) = LAST.with(|c| c.get())
+            && k == key
+        {
+            return v;
+        }
         let naive = NaiveDate::from_ymd_opt(y as i32, mo as u32, d as u32)?.and_hms_opt(h as u32, mi as u32, s as u32)?;
-        settle(naive, |t| Local.from_local_datetime(&t)).map(Into::into)
+        let v = settle(naive, |t| Local.from_local_datetime(&t)).map(Into::into);
+        LAST.with(|c| c.set(Some((key, v))));
+        v
     }
 
     /// The moment `find` gives for a local time. The hour the clocks skip in spring is no time here, but it is one where the archive was
@@ -153,8 +193,38 @@ mod portable {
 
     /// `SystemTime` -> local (year, month, day, hour, minute, second).
     pub fn systemtime_to_local_fields(t: SystemTime) -> Option<(u16, u8, u8, u8, u8, u8)> {
+        thread_local! {
+            static LAST: std::cell::Cell<Option<(SystemTime, Option<(u16, u8, u8, u8, u8, u8)>)>> = const { std::cell::Cell::new(None) };
+        }
+        if let Some((k, v)) = LAST.with(|c| c.get())
+            && k == t
+        {
+            return v;
+        }
         let l: DateTime<Local> = t.into();
-        let y = u16::try_from(l.year()).ok()?;
-        Some((y, l.month() as u8, l.day() as u8, l.hour() as u8, l.minute() as u8, l.second() as u8))
+        let v = u16::try_from(l.year()).ok().map(|y| (y, l.month() as u8, l.day() as u8, l.hour() as u8, l.minute() as u8, l.second() as u8));
+        LAST.with(|c| c.set(Some((t, v))));
+        v
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::{dos_local_to_systemtime, systemtime_to_local_fields};
+
+    #[test]
+    fn the_same_time_twice_and_other_times_in_between() {
+        let a = dos_local_to_systemtime(2026, 1, 2, 3, 4, 6);
+        assert!(a.is_some());
+        assert_eq!(dos_local_to_systemtime(2026, 1, 2, 3, 4, 6), a);
+        let b = dos_local_to_systemtime(2026, 1, 2, 3, 4, 8);
+        assert_ne!(b, a);
+        assert_eq!(dos_local_to_systemtime(2026, 1, 2, 3, 4, 6), a);
+        let t = a.unwrap();
+        let fields = systemtime_to_local_fields(t);
+        assert_eq!(fields, Some((2026, 1, 2, 3, 4, 6)));
+        assert_eq!(systemtime_to_local_fields(t), fields);
+        assert_eq!(systemtime_to_local_fields(b.unwrap()), Some((2026, 1, 2, 3, 4, 8)));
+        assert_eq!(systemtime_to_local_fields(t), fields);
     }
 }

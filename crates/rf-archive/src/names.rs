@@ -281,12 +281,13 @@ impl Names {
 
     /// The entry's name; `fallback` is the reader's own decoding.
     pub(crate) fn name<'a>(&self, raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
+        let codepage = in_codepage(raw, &fallback);
         match &self.0 {
-            Some(d) if in_codepage(raw, &fallback) => match d(raw) {
+            Some(d) if codepage => match d(raw) {
                 Some(s) => Cow::Owned(slashes(&s)),
-                None => entry_name(raw, fallback),
+                None => entry_name_checked(raw, fallback, codepage),
             },
-            _ => entry_name(raw, fallback),
+            _ => entry_name_checked(raw, fallback, codepage),
         }
     }
 
@@ -325,14 +326,21 @@ fn slashes(name: &str) -> String {
 /// Best name for an entry: valid UTF-8 bytes are UTF-8 (flagged or not); a name the reader
 /// already resolved from the Info-ZIP Unicode Path field stays as it is; anything else is the
 /// legacy OEM code page; `fallback` (the reader's own decoding) if that fails too.
+#[cfg(test)]
 fn entry_name<'a>(raw: &[u8], fallback: Cow<'a, str>) -> Cow<'a, str> {
+    let codepage = in_codepage(raw, &fallback);
+    entry_name_checked(raw, fallback, codepage)
+}
+
+/// [`entry_name`] with the code page decision already made by the caller.
+fn entry_name_checked<'a>(raw: &[u8], fallback: Cow<'a, str>, codepage: bool) -> Cow<'a, str> {
     if raw.is_ascii() {
         return fallback;
     }
     if let Ok(s) = std::str::from_utf8(raw) {
         return Cow::Owned(s.to_string());
     }
-    if !in_codepage(raw, &fallback) {
+    if !codepage {
         return fallback;
     }
     match decode_codepage(raw, legacy_oem_codepage()) {

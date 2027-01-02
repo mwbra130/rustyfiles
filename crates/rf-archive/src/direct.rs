@@ -42,7 +42,7 @@ impl Out {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
             let file = OpenOptions::new().write(true).create_new(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path)?;
-            if sector_size(&file).is_some_and(|s| s <= SECTOR as u32) {
+            if sector_size(&file, path).is_some_and(|s| s <= SECTOR as u32) {
                 return Ok(Out::Direct(Direct::new(file, size)));
             }
             // sectors over 4 KB, or unknown: the file we just made, opened again through the cache
@@ -158,18 +158,35 @@ impl Write for Direct {
     }
 }
 
-/// The sector size writes past the cache have to respect, when Windows tells it.
+/// The sector size writes past the cache have to respect, when Windows tells it. The answer is kept by the root of the path, so
+/// extracting many files to one volume asks once. A path with no root asks every time, as before.
 #[cfg(windows)]
-fn sector_size(f: &File) -> Option<u32> {
+fn sector_size(f: &File, path: &Path) -> Option<u32> {
+    use std::collections::HashMap;
     use std::os::windows::io::AsRawHandle;
+    use std::sync::Mutex;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{FILE_STORAGE_INFO, FileStorageInfo, GetFileInformationByHandleEx};
+    static KEPT: Mutex<Option<HashMap<std::ffi::OsString, u32>>> = Mutex::new(None);
+    let root = path.components().next().and_then(|c| match c {
+        std::path::Component::Prefix(p) => Some(p.as_os_str().to_os_string()),
+        _ => None,
+    });
+    if let Some(root) = &root
+        && let Some(size) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(root)).copied()
+    {
+        return Some(size);
+    }
     let mut info = FILE_STORAGE_INFO::default();
     // SAFETY: a correctly sized buffer for the information class asked for
     unsafe {
         GetFileInformationByHandleEx(HANDLE(f.as_raw_handle()), FileStorageInfo, (&raw mut info).cast(), std::mem::size_of::<FILE_STORAGE_INFO>() as u32).ok()?;
     }
-    Some(info.LogicalBytesPerSector.max(info.PhysicalBytesPerSectorForPerformance))
+    let size = info.LogicalBytesPerSector.max(info.PhysicalBytesPerSectorForPerformance);
+    if let Some(root) = root {
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(root, size);
+    }
+    Some(size)
 }
 
 /// Whether files extracted into `dir` are written past the cache: on a local fixed drive that is
