@@ -140,14 +140,22 @@ pub fn next_mode(now: PowerMode) -> PowerMode {
 
 type OverlayCall = unsafe extern "system" fn(*mut GUID) -> u32;
 
-/// One of `powrprof.dll`'s two calls, looked up by name (see the module docs).
+/// One of `powrprof.dll`'s calls, looked up by name once and kept (see the module docs).
+/// Every panel read looked the library and the name up again.
 fn overlay_call(name: windows::core::PCSTR) -> Option<OverlayCall> {
-    unsafe {
+    static KEPT: [std::sync::OnceLock<Option<usize>>; 3] = [std::sync::OnceLock::new(), std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    let slot = match unsafe { std::ffi::CStr::from_ptr(name.0 as *const std::ffi::c_char) }.to_str().ok()? {
+        "PowerGetEffectiveOverlayScheme" => 0,
+        "PowerGetActualOverlayScheme" => 1,
+        "PowerSetActiveOverlayScheme" => 2,
+        _ => return None,
+    };
+    let found = *KEPT[slot].get_or_init(|| unsafe {
         let lib: HMODULE = crate::load_system_dll(w!("powrprof.dll")).ok()?;
-        let f = GetProcAddress(lib, name)?;
-        // SAFETY: both exports take one pointer to a GUID and return a Win32 error code
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, OverlayCall>(f))
-    }
+        GetProcAddress(lib, name).map(|f| f as usize)
+    });
+    // SAFETY: both exports take one pointer to a GUID and return a Win32 error code
+    found.map(|f| unsafe { std::mem::transmute::<usize, OverlayCall>(f) })
 }
 
 /// The mode from the two readings, or `None` where there is none to show. A plan with no overlays does not always answer

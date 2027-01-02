@@ -64,7 +64,7 @@ pub fn read() -> BatterySnapshot {
     }
     let mut b = from_status(s.ACLineStatus, s.BatteryFlag, s.BatteryLifePercent, s.SystemStatusFlag, s.BatteryLifeTime);
     b.saver |= b.present && ENERGY_SAVER.load(Ordering::Relaxed);
-    b.charging |= b.present && b.on_ac && (charging_by_the_battery() || charging_by_winrt());
+    b.charging |= !b.charging && b.present && b.on_ac && (charging_by_the_battery() || charging_by_winrt());
     b
 }
 
