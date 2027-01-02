@@ -15,6 +15,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -200,6 +201,19 @@ fn read_percents(out: impl Read, percents: mpsc::Sender<u64>) {
     }
 }
 
+/// The name `Rar.exe` writes the archive under, in the folder it is for. Under its own name from the start, a file that came there while
+/// the sources were being read was added to, and a cancel deleted it.
+fn working_name(dest: &Path) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let dir = dest.parent().unwrap_or(Path::new(""));
+    loop {
+        let at = dir.join(format!(".rustyfiles-{}-{}.rar", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        if std::fs::symlink_metadata(&at).is_err() {
+            return at;
+        }
+    }
+}
+
 fn run_rar(
     exe: &Path,
     sources: &[PathBuf],
@@ -234,8 +248,9 @@ fn run_rar(
     };
     ctx.emit(true);
 
+    let part = working_name(dest);
     let mut cmd = Command::new(exe);
-    cmd.args(rar_args(sources, dest, level, password)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.args(rar_args(sources, &part, level, password)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd
@@ -251,7 +266,7 @@ fn run_rar(
         if cancelled() {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(dest);
+            let _ = std::fs::remove_file(&part);
             return Err(Cancelled.into());
         }
         match child.try_wait() {
@@ -260,14 +275,14 @@ fn run_rar(
                 // The card stood at nothing until the end because only the start and the end
                 // were reported (issue 4437).
                 percent = percents.try_iter().last().or(percent);
-                let archive_len = std::fs::metadata(dest).map_or(0, |m| m.len());
+                let archive_len = std::fs::metadata(&part).map_or(0, |m| m.len());
                 ctx.done = progress_done(percent, archive_len, total, ctx.done);
                 ctx.emit(false);
                 std::thread::sleep(Duration::from_millis(100));
             }
             Err(e) => {
                 let _ = child.kill();
-                let _ = std::fs::remove_file(dest);
+                let _ = std::fs::remove_file(&part);
                 return Err(anyhow::Error::new(e).context("Rar.exe izlenemedi"));
             }
         }
@@ -275,17 +290,22 @@ fn run_rar(
     let code = status.code().unwrap_or(-1);
     // 0 = success, 1 = warning (e.g. a locked file was skipped; the archive is still valid)
     if code != 0 && code != 1 {
-        let _ = std::fs::remove_file(dest);
+        let _ = std::fs::remove_file(&part);
         bail!("{} (kod {code})", exit_message(code));
     }
+    // (the name may have been taken while the archive was being written: it gets a free one then, as the other kinds do)
+    let path = crate::rename_free(&part, dest, true).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        anyhow::Error::new(e).context(crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &dest.display().to_string()))
+    })?;
     ctx.done = total;
     ctx.emit(true);
     Ok(CompressStats {
-        path: dest.to_path_buf(),
+        archive_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+        path,
         files: items.iter().filter(|i| !i.is_dir).count() as u64,
         dirs: items.iter().filter(|i| i.is_dir).count() as u64,
         bytes: total,
-        archive_bytes: std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0),
     })
 }
 
@@ -354,6 +374,29 @@ mod tests {
         let e = run_rar(Path::new("nonexistent-rar.exe"), &[src], &dest, 3, None, &mut |_| {}, &|| false).unwrap_err();
         assert!(format!("{e:#}").contains("Dosya zaten var"));
         assert_eq!(std::fs::read(&dest).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Another program's file that comes to the archive's name meanwhile stays what it was, whether the packing ends or is cancelled.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_came_to_the_archives_name_is_left_alone() {
+        let d = scratch("meanwhile");
+        let (src, dest, exe) = (d.join("s.txt"), d.join("x.rar"), d.join("fake-rar.cmd"));
+        std::fs::write(&src, b"s").unwrap();
+        // (the eighth argument is the archive: see `args_are_separate_items`)
+        std::fs::write(&exe, format!("@echo off\r\necho theirs>\"{}\"\r\necho packed>%8\r\n", dest.display())).unwrap();
+        let done = run_rar(&exe, &[src.clone()], &dest, 3, None, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs\r\n");
+        assert_eq!(std::fs::read(&done.path).unwrap(), b"packed\r\n");
+        assert_eq!(done.path, d.join("x (2).rar"));
+
+        std::fs::remove_file(&dest).unwrap();
+        let e = run_rar(&exe, &[src], &dest, 3, None, &mut |_| {}, &|| dest.exists()).unwrap_err();
+        assert!(e.is::<Cancelled>());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs\r\n");
+        let left = std::fs::read_dir(&d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".rustyfiles-")).count();
+        assert_eq!(left, 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -112,11 +112,12 @@ pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, threads: u
 
 /// Removes the source of a finished move: exactly the `files` that were verified at the
 /// destination, then `dirs` (parents before children in the list) deepest first, and only when
-/// empty. Something added to the source meanwhile is never touched; its folder then stays.
+/// empty. Something added to the source meanwhile is never touched; its folder then stays. Neither is a file `changed` says is not
+/// the one that was verified any more.
 /// No shell fallback. `true` when everything listed is gone.
 ///
 /// The copy card still owns the move while its originals are being removed: `stopped` is asked between them.
-pub(crate) fn remove_verified_until(files: &[PathBuf], dirs: &[PathBuf], stopped: impl Fn() -> bool + Sync) -> bool {
+pub(crate) fn remove_verified_until(files: &[PathBuf], dirs: &[PathBuf], changed: impl Fn(&Path) -> bool + Sync, stopped: impl Fn() -> bool + Sync) -> bool {
     let next = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let threads = threads_for(dirs.first().map(std::slice::from_ref).unwrap_or(files)).min(files.len().max(1));
@@ -127,7 +128,10 @@ pub(crate) fn remove_verified_until(files: &[PathBuf], dirs: &[PathBuf], stopped
                     if stopped() {
                         return;
                     }
-                    if let Err(e) = remove_file(f) {
+                    if changed(f) {
+                        log::warn!("move: source {} kept, it was changed after it was copied", f.display());
+                        failed.fetch_add(1, Ordering::Relaxed);
+                    } else if let Err(e) = remove_file(f) {
                         log::info!("move: source {} kept ({e})", f.display());
                         failed.fetch_add(1, Ordering::Relaxed);
                     }

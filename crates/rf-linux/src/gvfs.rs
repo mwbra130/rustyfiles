@@ -199,6 +199,7 @@ fn list_with_password(root: &str, password: &str, limit: Duration) -> anyhow::Re
         .spawn()
         .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { anyhow::anyhow!("{NO_GIO}") } else { anyhow::anyhow!("gio: {e}") })?;
     let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else { anyhow::bail!("gio: no pipes") };
+    let stderr = child.stderr.take().map(drain);
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
         let mut buf = [0u8; 512];
@@ -247,10 +248,7 @@ fn list_with_password(root: &str, password: &str, limit: Duration) -> anyhow::Re
             Err(e) => return Err(stop(&mut child, &e.to_string())),
         }
     };
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
-    }
+    let err = stderr.map(|t| String::from_utf8_lossy(&t.join().unwrap_or_default()).into_owned()).unwrap_or_default();
     // (listed whatever the mount said: a server that is already mounted fails to mount)
     if let Ok(listing) = run_gio(&["list", root], limit) {
         return Ok(listing);
@@ -482,6 +480,7 @@ pub fn mount_with_password(uri: &str, password: &str, limit: Duration) -> anyhow
         .spawn()
         .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { anyhow::anyhow!("{uri}: {NO_GIO}") } else { anyhow::anyhow!("gio: {e}") })?;
     let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else { anyhow::bail!("gio: no pipes") };
+    let stderr = child.stderr.take().map(drain);
     // (gio's output on a thread of its own: a read waits, and the limit must not)
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -532,10 +531,7 @@ pub fn mount_with_password(uri: &str, password: &str, limit: Duration) -> anyhow
             Err(e) => return Err(stop(&mut child, &e.to_string())),
         }
     };
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
-    }
+    let err = stderr.map(|t| String::from_utf8_lossy(&t.join().unwrap_or_default()).into_owned()).unwrap_or_default();
     if status.success()
         && let Some(p) = local_path(uri, limit)
     {
@@ -608,6 +604,16 @@ fn gio(args: &[&str]) -> Command {
     gio
 }
 
+/// Reads a pipe to its end on a thread of its own, so a gio that prints more than the pipe
+/// holds is never left blocked writing while this side waits for it to end.
+fn drain<T: Read + Send + 'static>(mut pipe: T) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = pipe.read_to_end(&mut out);
+        out
+    })
+}
+
 /// Runs `gio` with `args`, stdin closed, and returns its output; its error text when it fails or takes over `limit`.
 fn run_gio(args: &[&str], limit: Duration) -> Result<String, String> {
     let mut child = gio(args)
@@ -617,20 +623,21 @@ fn run_gio(args: &[&str], limit: Duration) -> Result<String, String> {
         .spawn()
         // (said whole by why_not: its "No such file or directory" would read as a missing share)
         .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { NO_GIO.to_string() } else { format!("gio: {e}") })?;
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
     let began = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                let text = stdout.map(|t| String::from_utf8_lossy(&t.join().unwrap_or_default()).into_owned()).unwrap_or_default();
                 if status.success() {
                     return Ok(text);
                 }
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let err = stderr.map(|t| String::from_utf8_lossy(&t.join().unwrap_or_default()).trim().to_string()).unwrap_or_default();
                 // (asked for a login, gio prints the question on stdout and says nothing on stderr)
                 return Err(if text.contains("Authentication Required") { ASKS_LOGIN.to_string() } else { err });
             }
-            Ok(None) if began.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) if began.elapsed() < limit => std::thread::sleep(Duration::from_millis(2)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();

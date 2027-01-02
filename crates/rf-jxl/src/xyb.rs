@@ -84,10 +84,9 @@ fn cbrt_fast(t: &[f32], x: f32) -> f32 {
     a + (t[i + 1] - a) * frac
 }
 /// Rows `y0..y1` of the picture in XYB, `pw` floats per row, the columns past `w` repeating the last pixel.
-fn convert_rows(rgba: &[u8], w: usize, pw: usize, y0: usize, y1: usize) -> [Vec<f32>; 3] {
+fn convert_rows(rgba: &[u8], w: usize, pw: usize, y0: usize, y1: usize, planes: [&mut [f32]; 3]) {
     let t = tables();
-    let n = (y1 - y0) * pw;
-    let mut planes = [vec![0f32; n], vec![0f32; n], vec![0f32; n]];
+    let mut planes = planes;
     let [m0, m1, m2, m3, m4, m5, m6, m7, m8] = t.mat;
     let off = t.bias_cbrt.abs();
     let ct = cbrt_table();
@@ -113,23 +112,32 @@ fn convert_rows(rgba: &[u8], w: usize, pw: usize, y0: usize, y1: usize) -> [Vec<
             pb[x] = pb[w - 1];
         }
     }
-    planes
 }
 
 /// The picture as three planes (X, Y, B), `pw` floats per row, the rows past `h` and the columns past `w` filled by
 /// repeating the edge up to `pw` x `ph`. `rgba` has 4 bytes per pixel.
 pub fn to_xyb(rgba: &[u8], w: usize, h: usize, pw: usize, ph: usize, threads: usize) -> [Vec<f32>; 3] {
     const BAND: usize = 32;
-    let bands = crate::par::par_map(h.div_ceil(BAND), threads, |i| convert_rows(rgba, w, pw, i * BAND, ((i + 1) * BAND).min(h)));
-    let mut planes = [Vec::with_capacity(pw * ph), Vec::with_capacity(pw * ph), Vec::with_capacity(pw * ph)];
-    for b in bands {
-        for (p, part) in planes.iter_mut().zip(b) {
-            p.extend_from_slice(&part);
-        }
+    let mut planes = [vec![0f32; pw * ph], vec![0f32; pw * ph], vec![0f32; pw * ph]];
+    if pw > 0 && h > 0 {
+        let bands = h.div_ceil(BAND);
+        let [p0, p1, p2] = &mut planes;
+        let chunks: Vec<[&mut [f32]; 3]> = p0
+            .chunks_mut(BAND * pw)
+            .zip(p1.chunks_mut(BAND * pw))
+            .zip(p2.chunks_mut(BAND * pw))
+            .take(bands)
+            .map(|((a, b), c)| [a, b, c])
+            .collect();
+        crate::par::par_chunks(chunks, threads, |i, chunk| {
+            let (y0, y1) = (i * BAND, ((i + 1) * BAND).min(h).min(ph));
+            let n = (y1 - y0) * pw;
+            let [a, b, c] = chunk;
+            convert_rows(rgba, w, pw, y0, y1, [&mut a[..n], &mut b[..n], &mut c[..n]]);
+        });
     }
     for p in planes.iter_mut() {
-        p.resize(pw * ph, 0.0);
-        for y in h..ph {
+        for y in if h == 0 { ph..ph } else { h..ph } {
             p.copy_within((h - 1) * pw..h * pw, y * pw);
         }
     }

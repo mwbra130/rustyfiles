@@ -306,12 +306,12 @@ pub mod apps {
     /// The entry a `.desktop` file's text holds, when it is one to show: a program with a name and a command, neither hidden
     /// nor `NoDisplay`, and its `TryExec=` (when it has one) really installed.
     fn entry_of(id: &str, text: &str) -> Option<Entry> {
-        entry_named(id, text, &crate::openwith::language(|k| std::env::var(k).ok()))
+        entry_named(id, text, &crate::openwith::name_keys(&crate::openwith::language(|k| std::env::var(k).ok())))
     }
 
-    /// [`entry_of`] with its name in the language `lang` ("tr_TR.UTF-8") when the entry has one, as "Open with" shows it.
-    fn entry_named(id: &str, text: &str, lang: &str) -> Option<Entry> {
-        let name_keys = crate::openwith::name_keys(lang);
+    /// [`entry_of`] with the name keys of one language ("Name[tr_TR]", "Name[tr]", "Name"), worked out once
+    /// for a whole folder of entries instead of once per file.
+    fn entry_named(id: &str, text: &str, name_keys: &[String]) -> Option<Entry> {
         let mut names = vec![String::new(); name_keys.len()];
         let mut section = false;
         let (mut exec, mut icon, mut kind) = (String::new(), String::new(), String::new());
@@ -382,6 +382,7 @@ pub mod apps {
     /// folder, as the XDG spec says), sorted by name.
     fn entries_in(dirs: &[PathBuf]) -> Vec<Entry> {
         // (one that is not to be shown keeps its id too: that is how a user hides an application of the system)
+        let name_keys = crate::openwith::name_keys(&crate::openwith::language(|k| std::env::var(k).ok()));
         let mut by_id: std::collections::BTreeMap<String, Option<Entry>> = std::collections::BTreeMap::new();
         for d in dirs {
             for (id, path) in files_in(d) {
@@ -389,13 +390,28 @@ pub mod apps {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                let entry = entry_of(&id, &text);
+                let entry = entry_named(&id, &text, &name_keys);
                 by_id.insert(id, entry);
             }
         }
         let mut v: Vec<Entry> = by_id.into_values().flatten().collect();
-        v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+        v.sort_by_cached_key(|e| (e.name.to_lowercase(), e.id.clone()));
         v
+    }
+
+    /// The one application `id` names, and its `.desktop` file: the first folder that has the id decides,
+    /// as in [`entries_in`] (a hidden entry there hides the system's), and no other entry is read or parsed.
+    fn entry_for(dirs: &[PathBuf], id: &str) -> Option<(Entry, PathBuf)> {
+        for d in dirs {
+            for (found, path) in files_in(d) {
+                if found != id {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                return entry_of(id, &text).map(|e| (e, path));
+            }
+        }
+        None
     }
 
     /// The installed applications of the desktop: what "All apps" lists and what the default-app chooser offers.
@@ -471,8 +487,7 @@ pub mod apps {
     /// Starts one application of the list.
     pub fn launch(app: &App) -> anyhow::Result<()> {
         let dirs = data_dirs();
-        let entry = entries_in(&dirs).into_iter().find(|e| e.id == app.id).ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
-        let file = dirs.iter().flat_map(|d| files_in(d)).find(|(id, _)| *id == entry.id).map(|(_, p)| p).unwrap_or_default();
+        let (entry, file) = entry_for(&dirs, &app.id).ok_or_else(|| anyhow::anyhow!("{}: no application entry", app.id))?;
         let argv = exec_argv(&entry.exec, &entry.icon, &entry.name, &file.to_string_lossy())
             .ok_or_else(|| anyhow::anyhow!("{}: empty Exec=", entry.id))?;
         spawn(&if entry.terminal { crate::shell::in_terminal(argv)? } else { argv }, &entry.folder)
@@ -583,7 +598,7 @@ pub mod apps {
         #[test]
         fn an_application_is_listed_by_its_name_in_the_users_language() {
             let text = desktop("Files", "files") + "Name[pt]=Ficheiros\nName[pt_BR]=Arquivos\nName[tr]=Dosyalar\n[Desktop Action new]\nName[tr]=Yeni\n";
-            let name = |lang: &str| entry_named("files.desktop", &text, lang).unwrap().name;
+            let name = |lang: &str| entry_named("files.desktop", &text, &crate::openwith::name_keys(lang)).unwrap().name;
             assert_eq!(name("tr_TR.UTF-8"), "Dosyalar");
             assert_eq!((name("pt_BR.UTF-8"), name("pt_PT.UTF-8")), ("Arquivos".into(), "Ficheiros".into()));
             assert_eq!([name("de_DE.UTF-8"), name("C"), name("")], ["Files", "Files", "Files"]);
@@ -671,13 +686,54 @@ pub mod clipboard {
     }
 
     // The files copied or cut are kept in this process, so Copy, Cut and Paste work between rustyfiles' own folders, tabs and
-    // windows. They are not on the desktop's clipboard yet: rf-gpui's Linux clipboard holds text and pictures only (no
-    // text/uri-list), so another program does not see them, nor do they see its files.
+    // windows, a cut included. rf-app also puts them on the desktop's clipboard and takes another program's files from there
+    // (`linux_clipboard`, through GPUI): see `published` and `from_desktop`.
     static FILES: std::sync::Mutex<Option<(Vec<PathBuf>, Transfer)>> = std::sync::Mutex::new(None);
     static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    // The files another program last had on the desktop's clipboard, as `from_desktop` took them: taken once, so a copy made in
+    // rustyfiles since (inside an archive, say) is not replaced by them again.
+    static FOREIGN: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
 
     fn files() -> std::sync::MutexGuard<'static, Option<(Vec<PathBuf>, Transfer)>> {
         FILES.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn foreign() -> std::sync::MutexGuard<'static, Option<Vec<PathBuf>>> {
+        FOREIGN.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// rustyfiles put its own files on the desktop's clipboard (rf-app's `linux_clipboard::publish`): whatever another program
+    /// copies after this is new, even the files it had copied before.
+    pub fn published() {
+        *foreign() = None;
+    }
+
+    /// What another program has on the desktop's clipboard, read by rf-app (`linux_clipboard::pull`): its files (none for text or a
+    /// picture). New files become what a paste takes, as a copy (another file manager's cut is not told apart: the files are
+    /// copied, never lost); when they are gone from the clipboard they are not pasted any more, unless rustyfiles copied something
+    /// since. True when that changed what a paste takes.
+    pub fn from_desktop(paths: &[PathBuf]) -> bool {
+        let mut foreign = foreign();
+        if foreign.as_deref() == Some(paths) || (paths.is_empty() && foreign.is_none()) {
+            return false;
+        }
+        let mut held = files();
+        let changed = if paths.is_empty() {
+            let taken = held.as_ref().is_some_and(|(p, kind)| *kind == Transfer::Copy && Some(p.as_slice()) == foreign.as_deref());
+            if taken {
+                *held = None;
+            }
+            *foreign = None;
+            taken
+        } else {
+            *held = Some((paths.to_vec(), Transfer::Copy));
+            *foreign = Some(paths.to_vec());
+            true
+        };
+        if changed {
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        changed
     }
 
     pub fn clear(_owner: isize) -> anyhow::Result<()> {
@@ -703,8 +759,49 @@ pub mod clipboard {
     mod tests {
         use super::*;
 
+        // (FILES and FOREIGN are process-wide: the tests that change them take turns)
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        fn turn() -> std::sync::MutexGuard<'static, ()> {
+            TURN.lock().unwrap_or_else(|p| p.into_inner())
+        }
+
+        #[test]
+        fn another_programs_files_are_pasted_as_a_copy_until_they_leave_the_clipboard() {
+            let _turn = turn();
+            *foreign() = None;
+            let ours = [PathBuf::from("/ours/a")];
+            set_files(0, &ours, Transfer::Move).unwrap();
+            published();
+            assert!(!from_desktop(&[]), "nothing taken from another program: our cut stays");
+            assert_eq!(get_files(0).unwrap(), Some((ours.to_vec(), Transfer::Move)));
+
+            // another program copies files, even the ones we had cut: they are pasted, as a copy
+            assert!(from_desktop(&ours));
+            assert_eq!(get_files(0).unwrap(), Some((ours.to_vec(), Transfer::Copy)));
+            let theirs = [PathBuf::from("/theirs/b"), PathBuf::from("/theirs/c d")];
+            assert!(from_desktop(&theirs));
+            assert!(!from_desktop(&theirs), "read again, they change nothing");
+
+            // copied in rustyfiles since (inside an archive): that stays, the other program's files are not taken again
+            let extracted = [PathBuf::from("/tmp/x")];
+            set_files(0, &extracted, Transfer::Copy).unwrap();
+            assert!(!from_desktop(&theirs));
+            assert!(!from_desktop(&[]), "their files leaving the clipboard leave ours alone");
+            assert_eq!(get_files(0).unwrap(), Some((extracted.to_vec(), Transfer::Copy)));
+
+            // the other program now copies text: its files are not pasted any more
+            assert!(from_desktop(&theirs));
+            assert!(from_desktop(&[]));
+            assert_eq!(get_files(0).unwrap(), None);
+            assert!(from_desktop(&theirs), "the same files copied there again are new");
+            clear(0).unwrap();
+            *foreign() = None;
+        }
+
         #[test]
         fn files_put_on_the_clipboard_come_back_with_how_they_go() {
+            let _turn = turn();
             let before = sequence();
             set_files(0, &[PathBuf::from("/a"), PathBuf::from("/b c")], Transfer::Move).unwrap();
             assert!(sequence() != before && has_files() && can_paste());
@@ -738,30 +835,44 @@ pub mod complete {
         if !dir.starts_with('/') {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let Ok(entries) = std::fs::read_dir(dir) else { return out };
+        let mut out: Vec<(String, usize, PathBuf)> = Vec::new();
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
             // A typed dot asks for the hidden ones (issue 2909): the rest stay out unless asked for.
             if !include_hidden && name.starts_with('.') && !prefix.starts_with('.') {
                 continue;
             }
-            if !name.to_lowercase().starts_with(&prefix) {
+            // the prefix, already lower-cased, against the name folded a character at a time:
+            // the same answer as lower-casing the whole name, without copying it
+            let mut folded = name.chars().flat_map(|c| c.to_lowercase());
+            if !prefix.chars().all(|p| folded.next() == Some(p)) {
                 continue;
             }
-            // (a link to a folder counts, as it does in the file list)
-            let path = PathBuf::from(dir).join(entry.file_name());
-            if !path.is_dir() {
+            // (a link to a folder counts, as it does in the file list; only a link needs asking)
+            let path = PathBuf::from(dir).join(&file_name);
+            let is_dir = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => true,
+                Ok(kind) if !kind.is_symlink() => false,
+                _ => path.is_dir(),
+            };
+            if !is_dir {
                 continue;
             }
-            out.push(path);
+            let at = out.len();
+            out.push((name.into_owned(), at, path));
         }
-        out.sort_by(|a, b| {
-            rf_core::sort::natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy())
-        });
-        out.truncate(limit);
-        out
+        // only the ones shown are sorted; the read order breaks ties, as the stable sort did
+        let by_name = |a: &(String, usize, PathBuf), b: &(String, usize, PathBuf)| {
+            rf_core::sort::natural_cmp(&a.0, &b.0).then(a.1.cmp(&b.1))
+        };
+        if out.len() > limit {
+            out.select_nth_unstable_by(limit - 1, by_name);
+            out.truncate(limit);
+        }
+        out.sort_by(by_name);
+        out.into_iter().map(|(_, _, path)| path).collect()
     }
 
     /// `~` and `~/...` with the user's folder, as a shell and the address bar read them; any other
@@ -1182,7 +1293,11 @@ pub mod drives {
         let hidden = hidden();
         list_drives().into_iter().filter(|d| letter_bit(d.letter).is_none_or(|b| hidden & b == 0)).collect()
     }
-    pub fn letter_present(letter: char) -> bool { list_drives().iter().any(|d| d.letter.eq_ignore_ascii_case(&letter)) }
+    pub fn letter_present(letter: char) -> bool {
+        // from the drive mask, whose fingerprint already caches the scan: asking per letter
+        // used to scan every drive once per letter, up to 26 full scans per sidebar refresh
+        letter_bit(letter).is_some_and(|bit| drive_mask() & bit != 0)
+    }
 
     /// The mounted and mountable volumes (crate::devices: sysfs, udev and mountinfo).
     pub fn list_drives() -> Vec<Drive> { crate::devices::drives().into_iter().map(|(d, _)| d).collect() }
@@ -2175,6 +2290,22 @@ pub mod fileinfo {
     /// Read-only is the write permission of a file; Hidden, System and Archive cannot be kept here (see `fileattrs`).
     pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> { crate::fileattrs::set(path, set, clear) }
     pub fn set_attrs_tree(dir: &Path, set: u32, clear: u32, cancel: &dyn Fn() -> bool) -> std::io::Result<usize> { crate::fileattrs::set_tree(dir, set, clear, cancel) }
+    /// The two dates Properties can change (issue 1301). `None`: that one is left as it is.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Dates {
+        pub created: Option<std::time::SystemTime>,
+        pub modified: Option<std::time::SystemTime>,
+    }
+    /// Only the modified date: Linux has no call that changes when a file was created.
+    pub fn set_dates(path: &Path, dates: Dates) -> std::io::Result<Dates> {
+        let mut was = Dates::default();
+        if let Some(t) = dates.modified {
+            let file = std::fs::File::open(path)?;
+            was.modified = Some(file.metadata()?.modified()?);
+            file.set_times(std::fs::FileTimes::new().set_modified(t))?;
+        }
+        Ok(was)
+    }
     pub fn set_compressed(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn set_encrypted(_path: &Path, _on: bool) -> std::io::Result<()> { Ok(()) }
     pub fn volume_caps(_path: &Path) -> (bool, bool) { (false, false) }
@@ -2514,7 +2645,7 @@ pub mod fileops {
 }
 
 pub mod foldersize {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::ffi::OsString;
     use std::io::Read;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -2730,6 +2861,8 @@ pub mod foldersize {
     #[derive(Default)]
     struct Inner {
         map: HashMap<PathBuf, CacheEntry>,
+        /// The same entries by insertion order, oldest first, so eviction never scans the map.
+        order: BTreeMap<u64, PathBuf>,
         seq: u64,
     }
 
@@ -2760,9 +2893,27 @@ pub mod foldersize {
             }
         }
 
+        fn put(g: &mut Inner, path: PathBuf, entry: CacheEntry) {
+            let seq = entry.seq;
+            if let Some(old) = g.map.insert(path.clone(), entry) {
+                g.order.remove(&old.seq);
+            }
+            g.order.insert(seq, path);
+        }
+
+        fn remove(g: &mut Inner, path: &Path) -> bool {
+            match g.map.remove(path) {
+                Some(old) => {
+                    g.order.remove(&old.seq);
+                    true
+                }
+                None => false,
+            }
+        }
+
         fn trim(g: &mut Inner, capacity: usize) {
             while g.map.len() > capacity {
-                let Some(oldest) = g.map.iter().min_by_key(|(_, e)| e.seq).map(|(k, _)| k.clone()) else { break };
+                let Some((_, oldest)) = g.order.pop_first() else { break };
                 g.map.remove(&oldest);
             }
         }
@@ -2787,14 +2938,14 @@ pub mod foldersize {
             let Ok(mut g) = self.inner.lock() else { return };
             g.seq += 1;
             let seq = g.seq;
-            g.map.insert(dir.to_path_buf(), CacheEntry { size, seq, provisional: false });
+            Self::put(&mut g, dir.to_path_buf(), CacheEntry { size, seq, provisional: false });
             Self::trim(&mut g, self.capacity);
             drop(g);
             self.mark_dirty();
         }
 
         pub fn invalidate(&self, dir: &Path) {
-            let removed = self.inner.lock().ok().and_then(|mut g| g.map.remove(dir)).is_some();
+            let removed = self.inner.lock().map(|mut g| Self::remove(&mut g, dir)).unwrap_or(false);
             if removed {
                 self.mark_dirty();
             }
@@ -2813,7 +2964,7 @@ pub mod foldersize {
                 let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
                 for dir in dirs {
                     for a in dir.as_ref().ancestors() {
-                        if seen.insert(a) && g.map.remove(a).is_some() {
+                        if seen.insert(a) && Self::remove(&mut g, a) {
                             removed = true;
                         }
                     }
@@ -2828,6 +2979,7 @@ pub mod foldersize {
             if let Ok(mut g) = self.inner.lock() {
                 if !g.map.is_empty() {
                     g.map.clear();
+                    g.order.clear();
                     drop(g);
                     self.mark_dirty();
                 }
@@ -2888,8 +3040,12 @@ pub mod foldersize {
             };
             let Some(n) = take(4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else { return 0 };
             let Ok(mut g) = self.inner.lock() else { return 0 };
+            // the file holds the newest first (see save_to), so the first entry read is the
+            // newest: it takes the highest sequence number, not the lowest
+            let base = g.seq;
+            g.seq += n as u64;
             let mut loaded = 0;
-            for _ in 0..n {
+            for i in 0..n {
                 let Some(num) = take(32) else { break };
                 let word = |i: usize| u64::from_le_bytes(num[i * 8..i * 8 + 8].try_into().unwrap());
                 let size = FolderSize {
@@ -2901,14 +3057,19 @@ pub mod foldersize {
                 let Some(len) = take(4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else { break };
                 let Some(p) = take(len as usize) else { break };
                 let p = PathBuf::from(OsString::from_vec(p.to_vec()));
-                g.seq += 1;
-                let seq = g.seq;
-                g.map.entry(p).and_modify(|e| {
-                    if e.provisional {
-                        e.size = size;
-                        e.seq = seq;
+                let seq = base + (n - i) as u64;
+                match g.map.get(&p).map(|e| (e.seq, e.provisional)) {
+                    Some((old_seq, true)) => {
+                        g.order.remove(&old_seq);
+                        if let Some(e) = g.map.get_mut(&p) {
+                            e.size = size;
+                            e.seq = seq;
+                        }
+                        g.order.insert(seq, p);
                     }
-                }).or_insert(CacheEntry { size, seq, provisional: true });
+                    Some(_) => {}
+                    None => Self::put(&mut g, p, CacheEntry { size, seq, provisional: true }),
+                }
                 loaded += 1;
             }
             Self::trim(&mut g, self.capacity);
@@ -3039,6 +3200,41 @@ pub mod foldersize {
         }
 
         #[test]
+        fn the_cache_evicts_the_oldest_inserted_first() {
+            let c = FolderSizeCache::new(3);
+            for name in ["a", "b", "c", "d"] {
+                c.insert(Path::new(name), FolderSize::default());
+            }
+            assert_eq!(c.last_known(Path::new("a")), None, "the oldest went first");
+            assert!(c.last_known(Path::new("d")).is_some());
+            // measuring b again makes it the newest, so c is next out
+            c.insert(Path::new("b"), FolderSize::default());
+            c.insert(Path::new("e"), FolderSize::default());
+            assert_eq!(c.last_known(Path::new("c")), None);
+            assert!(c.last_known(Path::new("b")).is_some());
+            c.invalidate(Path::new("b"));
+            c.insert(Path::new("f"), FolderSize::default());
+            assert!(c.last_known(Path::new("d")).is_some(), "a forgotten entry leaves no stale order behind");
+        }
+
+        #[test]
+        fn loading_the_cache_keeps_its_order() {
+            let root = tree("loadorder");
+            let file = root.join("foldersizes.bin");
+            let c = FolderSizeCache::new(3);
+            for name in ["a", "b", "c"] {
+                c.insert(&root.join(name), FolderSize::default());
+            }
+            c.save_to(&file, 100).unwrap();
+            let d = FolderSizeCache::new(3);
+            assert_eq!(d.load_from(&file), 3);
+            d.insert(&root.join("d"), FolderSize::default());
+            assert_eq!(d.last_known(&root.join("a")), None, "the oldest remembered size went first");
+            assert!(d.last_known(&root.join("c")).is_some(), "the newest remembered size stayed");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+
+        #[test]
         fn a_batch_populates_and_reuses_shared_cache() {
             let root = tree("batch_cache");
             shared_cache().invalidate(&root);
@@ -3117,13 +3313,16 @@ pub mod git {
                     if a.as_os_str().is_empty() {
                         break;
                     }
-                    dirs.entry(a.to_path_buf())
-                        .and_modify(|cur| {
+                    match dirs.get_mut(a) {
+                        Some(cur) => {
                             if folded.rank() > cur.rank() || (folded.rank() == cur.rank() && folded == FileState::Modified) {
                                 *cur = folded;
                             }
-                        })
-                        .or_insert(folded);
+                        }
+                        None => {
+                            dirs.insert(a.to_path_buf(), folded);
+                        }
+                    }
                 }
             }
             self.dirs = dirs;
@@ -5572,8 +5771,23 @@ pub mod organize {
         pub deferred_by_cap: usize,
         pub cancelled: bool,
     }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct RunOutcome {
+        pub cancelled: bool,
+        pub completed_count: usize,
+        pub deferred_by_cap: usize,
+    }
+
     impl Report {
         pub fn retry_later(&self) -> Vec<PathBuf> { Vec::new() }
+        pub fn outcome(&self) -> RunOutcome {
+            RunOutcome {
+                cancelled: self.cancelled,
+                completed_count: self.record.count(),
+                deferred_by_cap: self.deferred_by_cap,
+            }
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -5649,6 +5863,7 @@ pub mod portable {
     pub fn data_dir_for(_exe: &Path, _is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> { None }
     pub fn data_dir() -> Option<PathBuf> { None }
     pub fn can_go_away() -> bool { false }
+    pub fn is_scoop() -> bool { false }
     pub fn launcher() -> Option<PathBuf> { None }
     pub fn mark_window(_hwnd: isize, _app_id: &str) {}
 }
@@ -5785,13 +6000,18 @@ pub mod recycle {
         }
         let Some(t) = trash else { anyhow::bail!("no trash folder") };
         let known = t.list()?;
+        // indexed by key once: comparing every wanted item against every trash item, with a
+        // fresh key string per comparison, is quadratic in a big bin
+        let mut by_key: std::collections::HashMap<String, &TrashItem> = std::collections::HashMap::new();
+        for k in &known {
+            by_key.entry(parsing_key(&k.trashed_path)).or_insert(k);
+        }
         let wanted: Vec<TrashItem> = items
             .iter()
             .map(|i| {
-                known
-                    .iter()
-                    .find(|k| parsing_key(&k.trashed_path) == i.parsing_path)
-                    .cloned()
+                by_key
+                    .get(&i.parsing_path)
+                    .map(|k| (*k).clone())
                     .ok_or_else(|| anyhow::anyhow!("{} is not in the bin", i.parsing_path))
             })
             .collect::<anyhow::Result<_>>()?;
@@ -5810,10 +6030,11 @@ pub mod recycle {
     fn delete_by_keys_in(trash: Option<&Trash>, keys: &[String]) -> anyhow::Result<()> {
         anyhow::ensure!(!keys.is_empty(), "no items to delete");
         let Some(t) = trash else { anyhow::bail!("no trash folder") };
+        let wanted_keys: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
         let wanted: Vec<TrashItem> = t
             .list()?
             .into_iter()
-            .filter(|k| keys.iter().any(|key| parsing_key(&k.trashed_path) == *key))
+            .filter(|k| wanted_keys.contains(parsing_key(&k.trashed_path).as_str()))
             .collect();
         anyhow::ensure!(!wanted.is_empty(), "no item of the bin has that key");
         t.delete(&wanted)?;
@@ -5945,10 +6166,14 @@ pub mod recycle {
     fn drop_in(trash: Option<&Trash>, dir: &Path, bin_paths: &[PathBuf]) -> anyhow::Result<()> {
         let Some(t) = trash else { anyhow::bail!("there is no trash") };
         let listed = t.list()?;
+        let mut by_path: std::collections::HashMap<&Path, &TrashItem> = std::collections::HashMap::new();
+        for i in &listed {
+            by_path.entry(i.trashed_path.as_path()).or_insert(i);
+        }
         let mut failed = None;
         for bin in bin_paths {
             // (asked for each item: the last one restored can have taken the name)
-            let r = listed.iter().find(|i| i.trashed_path == *bin).map(|i| {
+            let r = by_path.get(bin.as_path()).map(|&i| {
                 let name = i.original_path.file_name().unwrap_or(i.trashed_path.file_name().unwrap_or_default());
                 let free = |p: &PathBuf| std::fs::symlink_metadata(p).is_err();
                 let to = Some(dir.join(name)).filter(free).unwrap_or_else(|| {
@@ -6192,7 +6417,7 @@ pub mod recycle {
 
 pub mod rotate {
     // Turning pictures 90 degrees is rotate_image.rs's.
-    pub use crate::rotate_image::{can_rotate, next_orientation, rotate};
+    pub use crate::rotate_image::{can_rotate, can_rotate_name, next_orientation, rotate};
 
     /// Whether to ask again a little later: only Windows keeps a picture that another program reads from being replaced.
     pub fn is_busy(_: &anyhow::Error) -> bool {

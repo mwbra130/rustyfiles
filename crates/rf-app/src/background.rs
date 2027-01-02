@@ -169,6 +169,7 @@ fn on_tray(e: rf_win::tray::TrayEvent, cx: &mut App) {
                     Some(w) => {
                         let _ = w.update(cx, |_, window, _| window.activate_window());
                     }
+                    None if crate::restart_windows::reopen_session(cx) > 0 => {}
                     None => crate::open_main_window(None, None, None, cx),
                 }
             }

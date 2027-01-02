@@ -14,14 +14,14 @@ use rf_convert::{DocFormat, PictureFormat, PictureOptions};
 use crate::t;
 
 /// The document targets a selection of files gets (`rf_convert::document_targets`): told by the names alone, like the picture ones.
-pub fn doc_targets(items: &[PathBuf]) -> Vec<DocFormat> {
-    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+pub fn doc_targets(exts: &[String]) -> Vec<DocFormat> {
     rf_convert::document_targets(exts.iter().map(String::as_str))
 }
 
-/// Whether every item of the selection is a PDF (they turn into pictures, one a page).
-pub fn all_pdf(items: &[PathBuf]) -> bool {
-    !items.is_empty() && items.iter().all(|p| rf_convert::ext_of(p) == "pdf")
+/// Whether every item of the selection is a PDF (they turn into pictures, one a page),
+/// told by the selection's distinct extensions.
+pub fn all_pdf(exts: &[String]) -> bool {
+    exts.len() == 1 && exts[0] == "pdf"
 }
 
 /// The picture formats the pages of a PDF can be written as.
@@ -262,14 +262,14 @@ mod tests {
 
     #[test]
     fn the_menu_gets_the_targets_that_make_sense() {
-        assert_eq!(doc_targets(&[p("a.md"), p("b.txt")]), [DocFormat::Pdf, DocFormat::Docx]);
-        assert_eq!(doc_targets(&[p("a.DOCX")]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert_eq!(doc_targets(&[p("a.epub"), p("b.odt")]), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
-        assert_eq!(doc_targets(&[p("a.md"), p("b.docx")]), [DocFormat::Pdf], "the one thing both can become");
-        assert!(doc_targets(&[p("a.png")]).is_empty());
+        assert_eq!(doc_targets(&rf_convert::distinct_exts(&[p("a.md"), p("b.txt")])), [DocFormat::Pdf, DocFormat::Docx]);
+        assert_eq!(doc_targets(&rf_convert::distinct_exts(&[p("a.DOCX")])), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(doc_targets(&rf_convert::distinct_exts(&[p("a.epub"), p("b.odt")])), [DocFormat::Pdf, DocFormat::Txt, DocFormat::Md, DocFormat::Html]);
+        assert_eq!(doc_targets(&rf_convert::distinct_exts(&[p("a.md"), p("b.docx")])), [DocFormat::Pdf], "the one thing both can become");
+        assert!(doc_targets(&rf_convert::distinct_exts(&[p("a.png")])).is_empty());
         assert!(doc_targets(&[]).is_empty());
-        assert!(all_pdf(&[p("a.pdf"), p("B.PDF")]));
-        assert!(!all_pdf(&[p("a.pdf"), p("b.txt")]));
+        assert!(all_pdf(&rf_convert::distinct_exts(&[p("a.pdf"), p("B.PDF")])));
+        assert!(!all_pdf(&rf_convert::distinct_exts(&[p("a.pdf"), p("b.txt")])));
         assert!(!all_pdf(&[]));
     }
 

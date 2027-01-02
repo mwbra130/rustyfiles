@@ -281,7 +281,7 @@ fn read_cell(store: &IPropertyStore, key: &PROPERTYKEY) -> PropCell {
     PropCell::new(&text, value)
 }
 
-fn read_on_sta(path: &Path, names: &[Arc<str>], keys: &KeyMap, flags: GETPROPERTYSTOREFLAGS) -> Result<Vec<PropCell>, ReadFail> {
+fn read_on_sta(path: &Path, names: Vec<Arc<str>>, keys: &KeyMap, flags: GETPROPERTYSTOREFLAGS) -> Result<(Vec<Arc<str>>, Vec<PropCell>), ReadFail> {
     // (the parsing name wants backslashes: a path built with a slash somewhere is not found)
     let mut w = wide(path);
     for c in w.iter_mut().filter(|c| **c == u16::from(b'/')) {
@@ -289,13 +289,29 @@ fn read_on_sta(path: &Path, names: &[Arc<str>], keys: &KeyMap, flags: GETPROPERT
     }
     let store: IPropertyStore =
         unsafe { SHGetPropertyStoreFromParsingName(PCWSTR(w.as_ptr()), None, flags) }.map_err(|_| ReadFail::Unavailable)?;
-    Ok(names
-        .iter()
-        .map(|n| match key_of(keys, n) {
-            Some(k) => read_cell(&store, &k),
-            None => PropCell::empty(),
-        })
-        .collect())
+    Ok(read_columns(path, names, |n| match key_of(keys, n) {
+        Some(k) => read_cell(&store, &k),
+        None => PropCell::empty(),
+    }))
+}
+
+/// Windows gives a video's width and height separately (issue 8808). Ask the same store for any missing
+/// columns while it is open, so that Dimensions also works on its own and when sorting a whole folder.
+fn read_columns(path: &Path, mut names: Vec<Arc<str>>, read: impl Fn(&Arc<str>) -> PropCell) -> (Vec<Arc<str>>, Vec<PropCell>) {
+    use rf_core::propcols::{Category, category_of_ext};
+    let mut cells: Vec<_> = names.iter().map(&read).collect();
+    if names.iter().zip(&cells).any(|(n, c)| &**n == IMAGE_DIMENSIONS && cell_is_empty(c))
+        && path.extension().and_then(|e| e.to_str()).and_then(category_of_ext) == Some(Category::Video)
+    {
+        for side in [FRAME_WIDTH, FRAME_HEIGHT] {
+            if !names.iter().any(|n| &**n == side) {
+                let name = Arc::from(side);
+                cells.push(read(&name));
+                names.push(name);
+            }
+        }
+    }
+    (names, cells)
 }
 
 /// What the file's attributes say about reading it: online-only files are never opened (a read would
@@ -529,6 +545,23 @@ pub const IMAGE_DIMENSIONS: &str = "System.Image.Dimensions";
 pub const IMAGE_WIDTH: &str = "System.Image.HorizontalSize";
 pub const IMAGE_HEIGHT: &str = "System.Image.VerticalSize";
 
+// Windows puts these two marks around the dimensions so they read the same way in right-to-left text.
+fn dimensions_cell(w: u32, h: u32) -> PropCell {
+    let text = format!("\u{202a}{w} x {h}\u{202c}");
+    PropCell::new(&text, PropValue::text(&text))
+}
+
+fn fill_video_dimensions(names: &[Arc<str>], cells: &mut [PropCell]) {
+    let Some(i) = names.iter().zip(&*cells).position(|(n, c)| &**n == IMAGE_DIMENSIONS && cell_is_empty(c)) else { return };
+    let pixels = |side: &str| names.iter().zip(&*cells).find_map(|(n, c)| match c.value {
+        PropValue::Int(v) if &**n == side && v > 0 => u32::try_from(v).ok(),
+        _ => None,
+    });
+    if let (Some(w), Some(h)) = (pixels(FRAME_WIDTH), pixels(FRAME_HEIGHT)) {
+        cells[i] = dimensions_cell(w, h);
+    }
+}
+
 /// After a read: fills the size of a WebP or JPEG XL picture that Windows left blank (issue 6403: Windows reads them only with an
 /// optional package) from the file's own header, in Windows' own words, so that it sorts and groups with the other pictures. On
 /// the caller's thread, as [`fill_missing_video_cells`]; the caller has refused online-only files.
@@ -544,11 +577,7 @@ fn fill_missing_image_cells(path: &Path, names: &[Arc<str>], cells: &mut [PropCe
     let [wide_text, high_text] = words.unwrap_or_default();
     for (name, cell) in names.iter().zip(cells.iter_mut()).filter(|(n, c)| ours(n) && cell_is_empty(c)) {
         *cell = match &**name {
-            // (Windows puts these two marks round it, so that it reads the same way in a right-to-left text)
-            IMAGE_DIMENSIONS => {
-                let text = format!("\u{202a}{w} x {h}\u{202c}");
-                PropCell::new(&text, PropValue::text(&text))
-            }
+            IMAGE_DIMENSIONS => dimensions_cell(w, h),
             _ => {
                 let (px, text) = if &**name == IMAGE_WIDTH { (w, &wide_text) } else { (h, &high_text) };
                 int_cell(text.clone().unwrap_or_else(|| px.to_string()), u64::from(px))
@@ -625,9 +654,11 @@ impl PropSource for SystemSource {
                     return Err(ReadFail::Unavailable);
                 }
                 let (p, n, keys, flags) = (path.to_path_buf(), names.to_vec(), self.keys.clone(), self.flags);
-                return match call_timed(QUEUE_WAIT, self.limit, move || read_on_sta(&p, &n, &keys, flags)) {
-                    Some(Ok(mut cells)) => {
-                        fill_missing_video_cells(path, names, &mut cells, file_size);
+                return match call_timed(QUEUE_WAIT, self.limit, move || read_on_sta(&p, n, &keys, flags)) {
+                    Some(Ok((read_names, mut cells))) => {
+                        fill_missing_video_cells(path, &read_names, &mut cells, file_size);
+                        fill_video_dimensions(&read_names, &mut cells);
+                        cells.truncate(names.len());
                         fill_missing_image_cells(path, names, &mut cells, self.limit);
                         Ok(with_link_target(cells, names, target.as_deref()))
                     }
@@ -1100,6 +1131,33 @@ mod tests {
         let mut cells = blank();
         fill_missing_image_cells(&data("a.png"), &wanted, &mut cells, Duration::from_secs(5));
         assert_eq!(cells, blank());
+    }
+
+    #[test]
+    fn video_dimensions_use_the_frame_size_without_changing_the_other_columns() {
+        let path = Path::new("clip.MKV");
+        let (asked, mut cells) = read_columns(path, names(&[IMAGE_DIMENSIONS]), |n| match &**n {
+            FRAME_WIDTH => int_cell("1920 pixels".into(), 1920),
+            FRAME_HEIGHT => int_cell("1080 pixels".into(), 1080),
+            _ => PropCell::empty(),
+        });
+        assert!(!video_probe_wanted(&asked, &cells));
+        fill_video_dimensions(&asked, &mut cells);
+        assert_eq!(cells[0], cell("\u{202a}1920 x 1080\u{202c}"));
+
+        let (asked, mut cells) = read_columns(path, names(&[FRAME_HEIGHT, IMAGE_DIMENSIONS]), |_| PropCell::empty());
+        assert_eq!(asked, names(&[FRAME_HEIGHT, IMAGE_DIMENSIONS, FRAME_WIDTH]));
+        let probe = MediaProbe { width: Some(1280), height: Some(720), ..Default::default() };
+        fill_video_cells(&asked, &mut cells, &probe, 0);
+        fill_video_dimensions(&asked, &mut cells);
+        assert_eq!(cells[0].value, PropValue::Int(720));
+        assert_eq!(cells[1], cell("\u{202a}1280 x 720\u{202c}"));
+
+        let (asked, cells) = read_columns(path, names(&[IMAGE_DIMENSIONS]), |_| cell("native"));
+        assert_eq!(asked.len(), 1);
+        assert_eq!(cells[0], cell("native"));
+        let (asked, _) = read_columns(Path::new("image.webp"), names(&[IMAGE_DIMENSIONS]), |_| PropCell::empty());
+        assert_eq!(asked.len(), 1);
     }
 
     /// Issue 2852: a video whose handler is missing shows blank cells; the header fills them, in

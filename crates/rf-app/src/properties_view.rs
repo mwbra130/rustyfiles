@@ -27,7 +27,7 @@ use gpui::*;
 use rf_core::{Entry, EntryKind, format};
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::compat::Compat;
-use rf_win::fileinfo::{ARCHIVE, COMPRESSED, ENCRYPTED, Info, NOT_INDEXED};
+use rf_win::fileinfo::{ARCHIVE, COMPRESSED, Dates, ENCRYPTED, Info, NOT_INDEXED};
 
 use crate::image_cache::ImageCache;
 use crate::preview::group;
@@ -67,9 +67,12 @@ impl Lock {
     }
 }
 
+type OpenWindow = (Vec<String>, Lock, AnyWindowHandle, WeakEntity<PropsView>);
+
 thread_local! {
-    /// The Properties windows that are open: the items each one shows (see [`same_items`]), how it is locked, its window.
-    static OPEN: std::cell::RefCell<Vec<(Vec<String>, Lock, AnyWindowHandle)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The Properties windows that are open: the items each one shows (see [`same_items`]), how it is locked, its window and what
+    /// is in it.
+    static OPEN: std::cell::RefCell<Vec<OpenWindow>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether the link to Windows' own property sheet is left out: inside an archive Windows has nothing to show, and Linux has no
@@ -87,10 +90,10 @@ fn same_items(paths: &[PathBuf]) -> Vec<String> {
 }
 
 /// The window that already shows exactly these items, if it is still open. Windows that were closed leave the list here.
-fn open_window_for(key: &[String], locked: Lock, cx: &mut App) -> Option<AnyWindowHandle> {
-    let all: Vec<(Vec<String>, Lock, AnyWindowHandle)> = OPEN.with(|o| std::mem::take(&mut *o.borrow_mut()));
-    let alive: Vec<_> = all.into_iter().filter(|(_, _, h)| h.update(cx, |_, _, _| ()).is_ok()).collect();
-    let found = alive.iter().find(|(k, l, _)| k.as_slice() == key && *l == locked).map(|(_, _, h)| *h);
+fn open_window_for(key: &[String], locked: Lock, cx: &mut App) -> Option<(AnyWindowHandle, WeakEntity<PropsView>)> {
+    let all: Vec<OpenWindow> = OPEN.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    let alive: Vec<_> = all.into_iter().filter(|(_, _, h, _)| h.update(cx, |_, _, _| ()).is_ok()).collect();
+    let found = alive.iter().find(|(k, l, ..)| k.as_slice() == key && *l == locked).map(|(_, _, h, v)| (*h, v.clone()));
     OPEN.with(|o| *o.borrow_mut() = alive);
     found
 }
@@ -100,7 +103,7 @@ fn open_window_for(key: &[String], locked: Lock, cx: &mut App) -> Option<AnyWind
 #[cfg(target_os = "linux")]
 pub(crate) fn window_open(cx: &App) -> bool {
     let open = cx.windows();
-    OPEN.with(|o| o.borrow().iter().any(|(_, _, h)| open.iter().any(|w| w.window_id() == h.window_id())))
+    OPEN.with(|o| o.borrow().iter().any(|(_, _, h, _)| open.iter().any(|w| w.window_id() == h.window_id())))
 }
 
 /// Opens a Properties window for `paths`, on the display of the window in front. One window per item (or per set of items): asked
@@ -134,8 +137,9 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
         return;
     }
     let key = same_items(&paths);
-    if let Some(open) = open_window_for(&key, locked, cx) {
+    if let Some((open, view)) = open_window_for(&key, locked, cx) {
         if open.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            let _ = view.update(cx, |v, cx| v.measure_again(cx));
             return;
         }
     }
@@ -182,7 +186,7 @@ fn open_on_display(paths: Vec<PathBuf>, images: Entity<ImageCache>, locked: Lock
             v
         })
     }) {
-        Ok((handle, _)) => OPEN.with(|o| o.borrow_mut().push((key, locked, handle))),
+        Ok((handle, view)) => OPEN.with(|o| o.borrow_mut().push((key, locked, handle, view.downgrade()))),
         Err(e) => log::error!("properties window: {e:#}"),
     }
 }
@@ -196,7 +200,7 @@ pub fn open_hashes(path: PathBuf, images: Entity<ImageCache>, cx: &mut App) {
 /// A Properties window renamed its item: it is that item's window from now on.
 fn items_changed(window: AnyWindowHandle, paths: &[PathBuf]) {
     OPEN.with(|o| {
-        if let Some(entry) = o.borrow_mut().iter_mut().find(|(_, _, h)| *h == window) {
+        if let Some(entry) = o.borrow_mut().iter_mut().find(|(_, _, h, _)| *h == window) {
             entry.0 = same_items(paths);
         }
     });
@@ -312,7 +316,34 @@ struct Totals {
     /// None before the first file; Some(Some(ext)) while every selected file has `ext`
     /// ("" = none); Some(None) once they differ.
     same_ext: Option<Option<String>>,
+    /// When the selected items were created and modified, in the same way: `Some(None)` once they differ.
+    dates: [Option<Option<i64>>; 2],
     done: bool,
+}
+
+/// How a date is typed: the same everywhere, as "01/02" is another day in another country.
+const DATE_TYPED: &str = "%Y-%m-%d %H:%M:%S";
+
+/// A file's date as it is typed. "" for one that is not kept.
+fn date_text(ms: i64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&chrono::Local).format(DATE_TYPED).to_string()).unwrap_or_default()
+}
+
+/// The date typed, in this PC's time zone; the seconds may be left out. `None` for what is no date, an hour the clocks jumped over and
+/// a year Windows cannot keep.
+fn date_typed(text: &str) -> Option<std::time::SystemTime> {
+    use chrono::{Datelike as _, TimeZone as _};
+    let text = text.trim();
+    let at = [DATE_TYPED, "%Y-%m-%d %H:%M"].iter().find_map(|f| chrono::NaiveDateTime::parse_from_str(text, f).ok())?;
+    if !(1602..=9999).contains(&at.year()) {
+        return None;
+    }
+    let at = chrono::Local.from_local_datetime(&at).earliest()?.timestamp();
+    let off = std::time::Duration::from_secs(at.unsigned_abs());
+    if at < 0 { std::time::UNIX_EPOCH.checked_sub(off) } else { std::time::UNIX_EPOCH.checked_add(off) }
 }
 
 /// A checkbox over one attribute bit: None = mixed across the selection; `was` = on load.
@@ -466,6 +497,10 @@ pub struct PropsView {
     media: Vec<(&'static str, String)>,
     name: Option<Entity<InputState>>,
     attrs: Attrs,
+    /// The created and the modified date while they are typed, each with the text it began with.
+    dates: [Option<(Entity<InputState>, String)>; 2],
+    /// The dates this window has given the items: a total still being counted read the ones before.
+    dates_set: Dates,
     /// The volume can compress / encrypt (Advanced attributes shows those only then).
     caps: (bool, bool),
     advanced_open: bool,
@@ -624,6 +659,8 @@ impl PropsView {
             media: Vec::new(),
             name,
             attrs: Attrs::default(),
+            dates: [None, None],
+            dates_set: Dates::default(),
             caps: (false, false),
             advanced_open: false,
             recurse: false,
@@ -682,7 +719,6 @@ impl PropsView {
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cancel = self.cancel.clone();
         if let Some(path) = self.single().map(Path::to_path_buf) {
             let p = path.clone();
             let task = cx.background_spawn(async move { rf_win::fileinfo::keeping_access_time(&p, || load_one(&p)) });
@@ -789,79 +825,107 @@ impl PropsView {
                 })
                 .detach();
             }
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Totals, [Option<bool>; 7], bool)>();
-            std::thread::Builder::new()
-                .name("rf-props".into())
-                .spawn(move || {
-                    let mut t = Totals::default();
-                    let mut acc = [None; 7];
-                    let mut first_file = true;
-                    let mut blocked = false;
-                    for (i, p) in paths.iter().enumerate() {
-                        if cancel.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let Ok(info) = rf_win::fileinfo::info_for_totals(p) else {
-                            t.partial = true;
-                            continue;
-                        };
-                        merge_attrs(&mut acc, info.attrs, i == 0);
-                        if info.is_dir {
-                            t.sel_dirs += 1;
-                            t.dirs += 1;
-                            if let Some((fs, partial)) = folder_totals(p, info.attrs, &|| cancel.load(Ordering::Relaxed)) {
-                                t.bytes += fs.bytes;
-                                t.on_disk += fs.allocated.unwrap_or(fs.bytes);
-                                t.allocation_missing |= cfg!(windows) && fs.allocated.is_none();
-                                t.partial |= partial;
-                                t.files += fs.files;
-                                t.dirs += fs.dirs;
-                            } else {
-                                t.partial = true;
-                            }
+            self.start_totals(true, cx);
+        }
+    }
+
+    /// Counts a selection of several items. `read_attrs`: the attribute boxes are set from it too.
+    fn start_totals(&mut self, read_attrs: bool, cx: &mut Context<Self>) {
+        let paths = self.paths.clone();
+        let cancel = self.cancel.clone();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Totals, [Option<bool>; 7], bool)>();
+        std::thread::Builder::new()
+            .name("rf-props".into())
+            .spawn(move || {
+                let mut t = Totals::default();
+                let mut acc = [None; 7];
+                let mut first_file = true;
+                let mut blocked = false;
+                for (i, p) in paths.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let Ok(info) = rf_win::fileinfo::info_for_totals(p) else {
+                        t.partial = true;
+                        continue;
+                    };
+                    merge_attrs(&mut acc, info.attrs, i == 0);
+                    for (all, ms) in t.dates.iter_mut().zip([info.created_ms, info.modified_ms]) {
+                        *all = Some(all.unwrap_or(Some(ms)).filter(|first| *first == ms));
+                    }
+                    if info.is_dir {
+                        t.sel_dirs += 1;
+                        t.dirs += 1;
+                        if let Some((fs, partial)) = folder_totals(p, info.attrs, &|| cancel.load(Ordering::Relaxed)) {
+                            t.bytes += fs.bytes;
+                            t.on_disk += fs.allocated.unwrap_or(fs.bytes);
+                            t.allocation_missing |= cfg!(windows) && fs.allocated.is_none();
+                            t.partial |= partial;
+                            t.files += fs.files;
+                            t.dirs += fs.dirs;
                         } else {
-                            t.files += 1;
-                            t.bytes += info.size;
-                            t.on_disk += info.size_on_disk.unwrap_or(info.size);
-                            let e = ext_of(p);
-                            t.same_ext = match &t.same_ext {
-                                _ if first_file => Some(Some(e)),
-                                Some(Some(x)) if *x == e => Some(Some(e)),
-                                _ => Some(None),
-                            };
-                            first_file = false;
-                            if !blocked && rf_win::fileinfo::zone_blocked(p) {
-                                blocked = true;
-                            }
+                            t.partial = true;
                         }
-                        let _ = tx.unbounded_send((t.clone(), acc, blocked));
+                    } else {
+                        t.files += 1;
+                        t.bytes += info.size;
+                        t.on_disk += info.size_on_disk.unwrap_or(info.size);
+                        let e = ext_of(p);
+                        t.same_ext = match &t.same_ext {
+                            _ if first_file => Some(Some(e)),
+                            Some(Some(x)) if *x == e => Some(Some(e)),
+                            _ => Some(None),
+                        };
+                        first_file = false;
+                        if !blocked && rf_win::fileinfo::zone_blocked(p) {
+                            blocked = true;
+                        }
                     }
-                    t.done = true;
-                    let _ = tx.unbounded_send((t, acc, blocked));
-                })
-                .ok();
-            cx.spawn(async move |this, cx| {
-                use futures::StreamExt;
-                let mut first = true;
-                while let Some((t, acc, blocked)) = rx.next().await {
-                    let done = t.done;
-                    let ok = this
-                        .update(cx, |v, cx| {
-                            v.totals = Some(t);
-                            v.blocked = blocked;
-                            if first || done {
-                                v.attrs = attrs_from(acc);
-                            }
-                            cx.notify();
-                        })
-                        .is_ok();
-                    first = false;
-                    if !ok {
-                        break;
-                    }
+                    let _ = tx.unbounded_send((t.clone(), acc, blocked));
                 }
+                t.done = true;
+                let _ = tx.unbounded_send((t, acc, blocked));
             })
-            .detach();
+            .ok();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            let mut first = true;
+            while let Some((t, acc, blocked)) = rx.next().await {
+                let done = t.done;
+                let ok = this
+                    .update(cx, |v, cx| {
+                        v.totals = Some(t);
+                        v.show_dates_set();
+                        v.blocked = blocked;
+                        if read_attrs && (first || done) {
+                            v.attrs = attrs_from(acc);
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                first = false;
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The window was asked for again while it was open: its sizes are counted anew, as files may have come or gone since (#9365).
+    /// The attribute boxes and the other fields keep what was changed in them. A count that still runs goes on.
+    fn measure_again(&mut self, cx: &mut Context<Self>) {
+        if self.single().is_some() {
+            let running = matches!(self.folder, Some(None));
+            if let Some(Ok(i)) = self.info.as_ref().filter(|_| !running && self.drive.is_none()) {
+                if i.is_dir {
+                    let attrs = i.attrs;
+                    self.start_details(true, attrs, cx);
+                    cx.notify();
+                }
+            }
+        } else if self.totals.as_ref().is_some_and(|t| t.done) {
+            self.start_totals(false, cx);
         }
     }
 
@@ -990,10 +1054,84 @@ impl PropsView {
         }
     }
 
+    /// Characters Windows does not allow are tidied in the box when the setting is on, as in the file list's rename (issue 370).
+    fn tidy_name_box(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !cx.global::<crate::settings::Settings>().fix_name_characters {
+            return;
+        }
+        if let (Some(name), Some(path)) = (&self.name, self.single())
+            && let Some(tidied) = tidied_name(&file_name(path), &name.read(cx).value())
+        {
+            name.update(cx, |name, cx| name.set_value(tidied, window, cx));
+        }
+    }
+
+    /// The dates typed, when different from the ones there were. An error: one of them is no date.
+    fn dates_now(&self, cx: &App) -> Result<Dates, ()> {
+        let typed = |ix: usize| -> Result<Option<std::time::SystemTime>, ()> {
+            let Some((input, was)) = &self.dates[ix] else { return Ok(None) };
+            let text = input.read(cx).value();
+            let text = text.trim();
+            if text.is_empty() || text == was { Ok(None) } else { date_typed(text).map(Some).ok_or(()) }
+        };
+        Ok(Dates { created: typed(0)?, modified: typed(1)? })
+    }
+
+    /// A date's "Change…": the row becomes a text box.
+    fn edit_date(&mut self, ix: usize, ms: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let text = date_text(ms);
+        let input = cx.new(|cx| {
+            let mut i = InputState::new(window, cx).placeholder("2026-12-31 14:30");
+            i.set_value(text.clone(), window, cx);
+            i
+        });
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.dates[ix] = Some((input, text));
+        cx.notify();
+    }
+
+    /// The created, modified and accessed dates; the first two can be changed (issue 1301).
+    fn render_dates(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // (an archive keeps some of the three times or none, and a Linux file system may keep no creation time: the ones that
+        // are not kept are left out, not shown empty; only 0 is "no time", a negative one is before 1970)
+        let kept = |ms: i64| (ms != 0).then_some(Some(ms));
+        let [created, modified, accessed] = match (&self.info, &self.totals) {
+            (Some(Ok(i)), _) => [i.created_ms, i.modified_ms, i.accessed_ms].map(kept),
+            // (several items: the date they share, or that they have several)
+            (None, Some(t)) => [t.dates[0], t.dates[1], None],
+            _ => return None,
+        };
+        let in_archive = self.in_archive();
+        // (nothing changes a file inside an archive in its place, and Linux has no call for the created date)
+        let dated = |ix: usize, id: &'static str, label: &'static str, ms: Option<Option<i64>>| {
+            if let Some((input, _)) = &self.dates[ix] {
+                return Some(field_row(p, label, input));
+            }
+            let ms = ms?;
+            let text = ms.map_or_else(|| t!("Birden çok tarih").to_string(), format::datetime_full);
+            if in_archive || (ix == 0 && cfg!(target_os = "linux")) {
+                return Some(row(p, label, text));
+            }
+            let change = link_button(p, id, L::CalendarClock, t!("Değiştir…")).on_click(cx.listener(move |v, _, window, cx| v.edit_date(ix, ms.unwrap_or(0), window, cx)));
+            Some(row_with(p, label, text, change.into_any_element()))
+        };
+        let rows: Vec<AnyElement> = [
+            dated(0, "change-created", t!("Oluşturulma"), created),
+            dated(1, "change-modified", t!("Değiştirilme"), modified),
+            accessed.flatten().map(|ms| row(p, t!("Erişim"), format::datetime_full(ms))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!rows.is_empty()).then(|| card(p, rows))
+    }
+
     /// An edit that writes the file itself or something stored in it.
     fn file_dirty(&self, cx: &App) -> bool {
         self.renamed_to(cx).is_some()
             || self.attrs.changed()
+            || self.dates_now(cx) != Ok(Dates::default())
             || (self.blocked && self.unblock)
             || self.link_now(cx) != self.link_loaded
             || self.url_now(cx).is_some()
@@ -1014,6 +1152,7 @@ impl PropsView {
         if self.busy {
             return;
         }
+        self.tidy_name_box(window, cx);
         if !self.dirty(cx) {
             if close {
                 window.remove_window();
@@ -1034,6 +1173,11 @@ impl PropsView {
                 return;
             }
         }
+        let Ok(dates) = self.dates_now(cx) else {
+            self.error = Some(t!("Tarihi şöyle yazın: 2026-12-31 14:30").into());
+            cx.notify();
+            return;
+        };
         // attribute bits to set / clear, compression and encryption to switch
         let a = self.attrs;
         let (mut set, mut clear) = (0u32, 0u32);
@@ -1174,6 +1318,20 @@ impl PropsView {
             if let Some((_, tags)) = &folder_tags_edit {
                 rf_win::folder_custom::set_folder_tags(&paths[0], tags).map_err(|e| named(&paths[0], &format!("{e:#}")))?;
             }
+            // (after everything that writes into the file and gives it a new modified date)
+            if dates != Dates::default() {
+                let mut done = Vec::new();
+                let set = paths.iter().try_for_each(|p| {
+                    let was = rf_win::fileinfo::set_dates(p, dates).map_err(|e| named(p, &e))?;
+                    done.push((p.clone(), was, dates));
+                    Ok::<_, String>(())
+                });
+                // (also when one of them failed: the ones before it have their new dates)
+                if !done.is_empty() {
+                    crate::undo::push(crate::undo::UndoOp::Dated { items: done });
+                }
+                set?;
+            }
             let mut renamed = None;
             if let Some(n) = new_name {
                 let from = paths[0].clone();
@@ -1213,6 +1371,9 @@ impl PropsView {
                         }
                         v.paths = paths;
                         v.attrs.commit();
+                        v.dates = [None, None];
+                        v.dates_set = Dates { created: dates.created.or(v.dates_set.created), modified: dates.modified.or(v.dates_set.modified) };
+                        v.show_dates_set();
                         v.recurse = false;
                         if v.unblock {
                             (v.blocked, v.unblock) = (false, false);
@@ -1248,6 +1409,19 @@ impl PropsView {
             });
         })
         .detach();
+    }
+
+    fn show_dates_set(&mut self) {
+        for (ix, at) in [self.dates_set.created, self.dates_set.modified].into_iter().enumerate() {
+            let Some(at) = at else { continue };
+            let ms = chrono::DateTime::<chrono::Utc>::from(at).timestamp_millis();
+            if let Some(Ok(i)) = &mut self.info {
+                *(if ix == 0 { &mut i.created_ms } else { &mut i.modified_ms }) = ms;
+            }
+            if let Some(t) = &mut self.totals {
+                t.dates[ix] = Some(Some(ms));
+            }
+        }
     }
 
     /// Items inside an archive: Windows has no file to show (issue 1271), so its Properties link is not offered.
@@ -1497,18 +1671,7 @@ impl PropsView {
         }
         out.push(card(p, card1));
 
-        if let Some(Ok(i)) = &self.info {
-            // (an archive keeps some of the three times or none, and a Linux file system may keep no creation time: the ones that
-            // are not kept are left out, not shown empty; only 0 is "no time", a negative one is before 1970)
-            let times: Vec<AnyElement> = [(t!("Oluşturulma"), i.created_ms), (t!("Değiştirilme"), i.modified_ms), (t!("Erişim"), i.accessed_ms)]
-                .into_iter()
-                .filter(|(_, ms)| *ms != 0)
-                .map(|(label, ms)| row(p, label, format::datetime_full(ms)))
-                .collect();
-            if !times.is_empty() {
-                out.push(card(p, times));
-            }
-        }
+        out.extend(self.render_dates(p, cx));
 
         // (the attributes of an item inside an archive cannot be set: there is no file to set them on)
         if !self.in_archive() {
@@ -2531,6 +2694,19 @@ fn row_with(p: &Palette, k: &'static str, v: String, action: AnyElement) -> AnyE
         .into_any_element()
 }
 
+/// A row whose value is a text box.
+fn field_row(p: &Palette, k: &'static str, input: &Entity<InputState>) -> AnyElement {
+    h_flex()
+        .w_full()
+        .gap_3()
+        .items_center()
+        .py(px(4.))
+        .text_sm()
+        .child(div().w(px(130.)).flex_shrink_0().text_color(p.text_secondary).child(k))
+        .child(text_field(p, input))
+        .into_any_element()
+}
+
 fn section(p: &Palette, title: &'static str) -> AnyElement {
     div().pt_1().pb(px(2.)).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child(title).into_any_element()
 }
@@ -2854,12 +3030,36 @@ impl Render for PropsView {
     }
 }
 
+/// What the name box should say instead of `typed`, if anything. A name that was not changed stays, also one `tidy_name` would write
+/// otherwise: OK must not rename the item. With nothing left of it ("???") it stays too, and the message says what is wrong.
+fn tidied_name(old: &str, typed: &str) -> Option<String> {
+    let trimmed = typed.trim();
+    if typed == old || trimmed == old {
+        return None;
+    }
+    let name = rf_core::rename::tidy_name(trimmed);
+    (!name.is_empty() && name != trimmed).then_some(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ARCHIVE, AtomicBool, Lock, NOT_INDEXED, Path, READONLY, admin_box, admin_click, attrs_from, breakable, is_pe, is_root, merge_attrs, signable,
-        title_bar_content_width, unbreakable, walk,
+        ARCHIVE, AtomicBool, Lock, NOT_INDEXED, Path, READONLY, admin_box, admin_click, attrs_from, breakable, date_text, date_typed, is_pe, is_root,
+        merge_attrs, signable, title_bar_content_width, unbreakable, walk,
     };
+
+    #[test]
+    fn a_date_reads_back_as_it_was_typed_and_nonsense_is_no_date() {
+        let ms = |text: &str| date_typed(text).map(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp_millis());
+        for text in ["2026-12-31 14:30:05", "1965-07-02 08:00:00"] {
+            assert_eq!(date_text(ms(text).unwrap()), text);
+        }
+        assert_eq!(date_text(ms(" 2026-12-31 14:30 ").unwrap()), "2026-12-31 14:30:00");
+        assert_eq!(date_text(0), "", "a date that is not kept");
+        for text in ["", "2026-12-31", "31.12.2026 14:30", "2026-02-30 10:00", "2026-12-31 25:00", "1500-01-01 00:00", "26-01-01 00:00", "tomorrow"] {
+            assert_eq!(date_typed(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn a_copied_location_keeps_the_text_a_terminal_can_open() {
@@ -2871,6 +3071,18 @@ mod tests {
         assert_eq!(unbreakable("3,53 MB (3.699.550 bayt)"), "3,53 MB (3.699.550 bayt)");
         assert_eq!(unbreakable(&breakable("a\u{200B}b.txt")), "a\u{200B}b.txt");
         assert_eq!(unbreakable(r"C:\a\ b"), r"C:\a\ b");
+    }
+
+    #[test]
+    fn a_name_with_characters_windows_does_not_allow_is_tidied_in_the_box() {
+        let tidied = |typed: &str| super::tidied_name("a.txt", typed);
+        assert_eq!(tidied("Notes: Q4?.txt").as_deref(), Some("Notes - Q4.txt"));
+        assert_eq!(tidied("a?.txt").as_deref(), Some("a.txt"), "the old name again: nothing is renamed");
+        assert_eq!(tidied("b.txt"), None, "a good name stays as it is");
+        assert_eq!(tidied("???"), None, "nothing would be left: the box keeps it and the message says why");
+        for old in ["doc2   .docx", " doc2   .docx"] {
+            assert_eq!(super::tidied_name(old, old), None, "a name that was not changed is not tidied");
+        }
     }
 
     #[test]

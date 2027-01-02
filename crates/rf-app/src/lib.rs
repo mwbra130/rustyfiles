@@ -8,6 +8,8 @@ pub(crate) use rf_i18n::t;
 #[path = "shell/desktop/typeahead.rs"]
 pub mod desktop_typeahead;
 #[cfg(target_os = "linux")]
+mod linux_clipboard;
+#[cfg(target_os = "linux")]
 mod linux_stubs;
 #[cfg(target_os = "linux")]
 mod xwayland;
@@ -233,13 +235,16 @@ use crate::workspace::Workspace;
 /// Restores the window on its original display, even when displays use different scales.
 fn restored_bounds(cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
     let prefs = cx.global::<settings::Settings>();
-    saved_bounds(prefs.window?, prefs.window_display.as_ref(), cx)
+    saved_bounds(prefs.window?, prefs.window_display.as_ref(), FOLDER_WINDOW_KEPT, cx)
 }
 
-/// Where a window saved at `values` (x, y, width, height, maximized) on `display` opens.
-fn saved_bounds(values: [f32; 5], display: Option<&(String, [f32; 2])>, cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
+/// A folder window smaller than this is not opened again at its size. An archive's window may be as small as a window can be made.
+const FOLDER_WINDOW_KEPT: (f32, f32) = (500., 350.);
+
+/// Where a window saved at `values` (x, y, width, height, maximized) on `display` opens, when it is not smaller than `least`.
+fn saved_bounds(values: [f32; 5], display: Option<&(String, [f32; 2])>, least: (f32, f32), cx: &App) -> Option<(WindowBounds, Option<DisplayId>)> {
     let [x, y, w, h, max] = values;
-    if !values.iter().all(|v| v.is_finite()) || w < 500. || h < 350. {
+    if !values.iter().all(|v| v.is_finite()) || w < least.0 || h < least.1 {
         return None;
     }
     let mut b = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
@@ -275,7 +280,8 @@ fn on_primary(want: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
 /// Where a new main window goes while others are open: on the display of the active one (else the last one opened), maximized when
 /// it is, else at its size one step down and right, as Explorer does. Issue 2339: it opened at 1280 x 800 on the main display.
 fn like_open_window(cx: &mut App) -> Option<(WindowBounds, Option<DisplayId>)> {
-    let mains = workspace::main_windows(cx);
+    // (not one that was opened for an archive: its size is its own, issue 8608)
+    let mains: Vec<_> = workspace::main_windows(cx).into_iter().filter(|w| !workspace::is_archive_window(w.window_id(), cx)).collect();
     let from = cx.active_window().filter(|w| mains.iter().any(|m| m.window_id() == w.window_id())).or_else(|| mains.last().copied())?;
     let (bounds, display) = from.update(cx, |_, window, cx| (window.window_bounds(), window.display(cx))).ok()?;
     let area = display.as_ref().map(|d| d.visible_bounds());
@@ -303,6 +309,20 @@ fn next_window_bounds(of: WindowBounds, area: Option<Bounds<Pixels>>) -> WindowB
     }
 }
 
+/// A saved window size, when it is one a window can have.
+pub(crate) fn usable_size([w, h]: [f32; 2]) -> Option<Size<Pixels>> {
+    (w.is_finite() && h.is_finite() && w >= MAIN_WINDOW_MIN_SIZE.0 && h >= MAIN_WINDOW_MIN_SIZE.1).then(|| size(px(w), px(h)))
+}
+
+/// A window of `want` size with its corner at `at`, moved back into `area` as far as it reaches out of it on the right or below, and
+/// made smaller when the area is smaller.
+pub(crate) fn sized_bounds(at: Point<Pixels>, want: Size<Pixels>, area: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
+    let Some(a) = area else { return Bounds::new(at, want) };
+    let want = size(want.width.min(a.size.width), want.height.min(a.size.height));
+    let back = |at: Pixels, start: Pixels, room: Pixels| at.min(start + room).max(start);
+    Bounds::new(point(back(at.x, a.origin.x, a.size.width - want.width), back(at.y, a.origin.y, a.size.height - want.height)), want)
+}
+
 fn fit_window_bounds(size: Size<Pixels>, origin: Option<Point<Pixels>>, area: Bounds<Pixels>) -> Bounds<Pixels> {
     let size = gpui::size(size.width.min(area.size.width), size.height.min(area.size.height));
     let center = area.center() - point(size.width / 2., size.height / 2.);
@@ -312,8 +332,24 @@ fn fit_window_bounds(size: Size<Pixels>, origin: Option<Point<Pixels>>, area: Bo
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{fit_window_bounds, next_window_bounds};
+    use super::{fit_window_bounds, next_window_bounds, sized_bounds, usable_size};
     use gpui::{Bounds, WindowBounds, point, px, size};
+
+    #[test]
+    fn a_saved_window_size_is_used_only_when_a_window_can_have_it() {
+        assert_eq!(usable_size([1420., 900.]), Some(size(px(1420.), px(900.))));
+        assert_eq!(usable_size([f32::NAN, 900.]), None);
+        assert_eq!(usable_size([1420., 20.]), None);
+    }
+
+    #[test]
+    fn a_window_with_its_own_size_opens_inside_the_screen() {
+        let area = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1040.)));
+        let small = size(px(420.), px(300.));
+        assert_eq!(sized_bounds(point(px(-1800.), px(90.)), small, Some(area)), Bounds::new(point(px(-1800.), px(90.)), small));
+        assert_eq!(sized_bounds(point(px(-100.), px(900.)), small, Some(area)), Bounds::new(point(px(-420.), px(740.)), small));
+        assert_eq!(sized_bounds(point(px(-1800.), px(90.)), size(px(2500.), px(1400.)), Some(area)), area, "no larger than the screen");
+    }
 
     #[test]
     fn a_new_window_takes_the_open_ones_state_one_step_down() {
@@ -909,6 +945,12 @@ fn open_main_window_handle(
     #[cfg(target_os = "linux")]
     let again = ipc.is_none().then(|| (start.clone(), bounds));
     let no_session = matches!(start, workspace::WindowStart::WithoutSession);
+    // (by the name alone: nothing is read on the interface thread)
+    let archive = match &start {
+        workspace::WindowStart::At(Location::Path(p)) => archive_view::is_browsable_path_by_name(p),
+        workspace::WindowStart::Saved(w) => w.archive,
+        _ => false,
+    };
     // (the glass's graphics device is made while the window is: it is most of what a window with the glass waits for)
     if settings::glass_available() && cx.global::<settings::Settings>().backdrop_in_use() == settings::BackdropPref::Glass {
         rf_win::glass::warm();
@@ -927,12 +969,22 @@ fn open_main_window_handle(
         None => {
             // (a window from before a restart goes back to its own place, also beside the ones that are back already)
             let own = match &start {
-                workspace::WindowStart::Saved(w) => w.bounds.and_then(|b| saved_bounds(b, w.display.as_ref(), cx)),
+                workspace::WindowStart::Saved(w) => w.bounds.and_then(|b| saved_bounds(b, w.display.as_ref(), if w.archive { MAIN_WINDOW_MIN_SIZE } else { FOLDER_WINDOW_KEPT }, cx)),
                 _ => None,
             };
             let placed = own.or_else(|| if workspace::any_main_window(cx) { like_open_window(cx) } else { restored_bounds(cx) });
             placed.unwrap_or_else(|| (WindowBounds::Windowed(on_primary(size(px(1280.), px(800.)), cx)), None))
         }
+    };
+    // (an archive's window is as large as the user left the last one, issue 8608; one from before a restart has its own place already)
+    let kept = if archive && !matches!(start, workspace::WindowStart::Saved(_)) { cx.global::<settings::Settings>().archive_window_size } else { None };
+    let bounds = match kept.and_then(usable_size) {
+        Some(want) => {
+            let at = bounds.get_bounds().origin;
+            let area = cx.displays().into_iter().find(|d| d.bounds().contains(&at)).or_else(|| cx.primary_display()).map(|d| d.visible_bounds());
+            WindowBounds::Windowed(sized_bounds(at, want, area))
+        }
+        None => bounds,
     };
     let options = gpui::WindowOptions {
         window_bounds: Some(bounds),
@@ -947,6 +999,9 @@ fn open_main_window_handle(
         // Pickers also create a Workspace, but only a main window can answer the Dock's File Explorer button (6700).
         #[cfg(windows)]
         rf_win::window::mark_file_manager(look::window::hwnd_of(window));
+        if archive {
+            workspace::mark_archive_window(window, cx);
+        }
         cx.new(|cx| Workspace::new(start, ipc, window, cx))
     }) {
         Ok((handle, ws)) => {
@@ -1791,6 +1846,12 @@ pub fn main() {
     if snip::is_arg(args().nth(1).as_deref()) && snip::hand_over() {
         return;
     }
+    // `--start`: the running dock opens or closes its Start and this process ends (issue 8438). With no dock there is no Start to
+    // open: no window comes up instead, and the exit code 1 tells the script.
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == dock::control::START_ARG)  {
+        std::process::exit(if dock::control::hand_over_start() { 0 } else { 1 });
+    }
     // A folder opened while rustyfiles already runs: handed over before anything else of the start is done (see `early_handover`)
     if early_handover() {
         return;
@@ -1833,6 +1894,12 @@ pub fn main() {
     // Not for a test copy that runs beside the real app.
     if args().nth(1).as_deref() == Some(background::START_ARG) && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() {
         let age = rf_win::process_age_ms();
+        // (Explorer first: started before its desktop was there, the Dock left some PCs without Explorer's desktop, Win+R and the
+        // user's start-up programs, see `wait_for_explorers_desktop`)
+        #[cfg(windows)]
+        if let Some(waited) = rf_win::shell_switch::wait_for_explorers_desktop(std::time::Duration::from_secs(30)) {
+            log::info!(target: "rustyfiles::start", "sign-in start: waited {} ms for Explorer's desktop", waited.as_millis());
+        }
         let started = dock::control::start_early(&settings::Settings::load());
         let after_explorer = rf_win::explorer_age_ms().map(|e| e.saturating_sub(rf_win::process_age_ms()));
         log::info!(
@@ -2639,6 +2706,15 @@ pub fn main() {
         cx.set_quit_mode(QuitMode::Explicit);
         #[cfg(windows)]
         cx.on_app_quit(|cx| cx.background_spawn(async { hyperdrive::shutdown() })).detach();
+        // Windows shutting down or signing out ends the program here, without `background::quit_all`: only the tabs saved while running
+        // were left, one window's (issue 8382). After a quit of ours the windows are gone and what it wrote down stays.
+        cx.on_app_quit(|cx| {
+            if workspace::has_browser_window(cx) {
+                workspace::save_all_sessions(cx);
+            }
+            async {}
+        })
+        .detach();
         cx.on_window_closed(move |cx, id| {
             workspace::save_closed_placement(id, cx);
             last_window::settle(cx, switcher_preview);

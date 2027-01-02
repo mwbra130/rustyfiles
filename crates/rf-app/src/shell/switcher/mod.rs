@@ -14,7 +14,8 @@
 //! info level as "switcher: opened in ..."), lists the windows once, and registers one DWM picture per live card; [`close`] removes
 //! all of it. Only a few dozen small icon bitmaps are kept in memory between two openings (`view::forget_icons` lets go of them).
 //!
-//! WHERE IT OPENS. On the monitor under the pointer, centred in its work area, sized by `rf_win::switcher::layout` for the number of
+//! WHERE IT OPENS. On the monitor under the pointer (with `dock_switcher_this_monitor` on, it lists only that monitor's windows),
+//! centred in its work area, sized by `rf_win::switcher::layout` for the number of
 //! windows (up to about 12 at full size, more scale the cards down). It takes the foreground (the click or the chord that opened
 //! it was ours), so choosing a window can bring that window forward by the ordinary rules; Escape and losing the foreground give
 //! the window that was in front before its place back.
@@ -115,7 +116,11 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
         log::warn!("switcher: no monitor under the pointer");
         return false;
     };
-    let listing = rf_win::switcher::list(ComRoute::OwnThread, Options::default());
+    let mut listing = rf_win::switcher::list(ComRoute::OwnThread, Options::default());
+    // (only the windows of the monitor the switcher opens on; Alt+` keeps all of the front app's windows)
+    if req.scope == Scope::AllWindows && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_switcher_this_monitor) {
+        listing.keep_monitor(mon.handle, rf_win::dock::monitors::monitor_of_window);
+    }
     let listed_at = started.elapsed();
     let previous = rf_win::dock::foreground_root();
     let mut session = Session::open_from(listing.items, req.scope, req.backwards, listing.front_listed);
@@ -144,7 +149,14 @@ pub fn open(req: OpenRequest, cx: &mut App) -> bool {
     let hooked = req.hooked;
     // (read before the switcher's own window is there)
     let take_front = !hooked || rf_win::switcher::pointer_is_held();
-    let opened = cx.open_window_sync(opts, move |window, cx| cx.new(|cx| SwitcherView::new(session, plan, mon.work, previous, dark, hooked, window, cx)));
+    let only_monitor = (req.scope == Scope::AllWindows && cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_switcher_this_monitor)).then_some(mon.handle);
+    let opened = cx.open_window_sync(opts, move |window, cx| {
+        cx.new(|cx| {
+            let mut view = SwitcherView::new(session, plan, mon.work, previous, dark, hooked, window, cx);
+            view.only_monitor = only_monitor;
+            view
+        })
+    });
     let handle = match opened {
         Ok(h) => h,
         Err(e) => {

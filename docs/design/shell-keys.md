@@ -70,6 +70,9 @@ no glass to sit above) `dock::toggle_start` answers false, the host logs `start:
 asked for` and sends the dock's own "start menu" tap (`rf_win::dock::triggers::start_menu`, an injected Windows key, which the layer
 ignores), so the tap is not lost. This is the one send besides the mask key, and it is the dock's existing helper, not new code.
 
+A Windows key from a remote desktop program or the on-screen keyboard is an injected event too, so it opens Windows' Start. Those
+programs can run `rustyfiles.exe --start` instead (`dock::control::hand_over_start`, issue 8438).
+
 Not seen: a MOUSE action between the press and the release (Win+click, Win+wheel). The keyboard hook does not get mouse events, so a
 Win+wheel that ends in a lone release counts as a tap. Rare; a live check item.
 

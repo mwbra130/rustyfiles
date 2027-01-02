@@ -1,5 +1,5 @@
 // The display name is for the properties row only. Never use it to decide whether to convert pixels.
-fn number(data: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn number(data: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_be_bytes(data.get(at..)?.get(..4)?.try_into().ok()?) as usize)
 }
 
@@ -33,14 +33,14 @@ pub(super) fn icc_name(data: &[u8]) -> Option<String> {
 
 // Only walk complete boxes. Searching for a colr byte sequence could label a photo with
 // its thumbnail's profile or even a string from XMP. Skip unsupported box layouts.
-fn next_box<'a>(data: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+pub(crate) fn next_box<'a>(data: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
     let len = number(data, 0)?;
     let (item, rest) = data.split_at_checked(len)?;
     *data = rest;
     Some((item.get(4..8)?, item.get(8..)?))
 }
 
-fn child<'a>(mut data: &'a [u8], kind: &[u8]) -> Option<&'a [u8]> {
+pub(crate) fn child<'a>(mut data: &'a [u8], kind: &[u8]) -> Option<&'a [u8]> {
     while let Some((name, payload)) = next_box(&mut data) {
         if name == kind {
             return Some(payload);
@@ -49,15 +49,10 @@ fn child<'a>(mut data: &'a [u8], kind: &[u8]) -> Option<&'a [u8]> {
     None
 }
 
-// For still AVIF / HEIF, follow the primary item's property indices (one-based).
-pub(super) fn primary_colour(data: &[u8]) -> Option<String> {
-    let meta = child(data, b"meta")?.get(4..)?;
+// For still AVIF / HEIF, follow the primary item's property indices (one-based). Gives the item's
+// number and its properties in the order of the file.
+pub(crate) fn primary_properties(meta: &[u8]) -> Option<(usize, Vec<(&[u8], &[u8])>)> {
     let pitm = child(meta, b"pitm")?;
-    let item_id = |bytes: &[u8], version| match version {
-        0 => Some(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?) as usize),
-        1 => number(bytes, 0),
-        _ => None,
-    };
     let id = item_id(pitm.get(4..)?, *pitm.first()?)?;
     let iprp = child(meta, b"iprp")?;
     let mut props = child(iprp, b"ipco")?;
@@ -76,40 +71,58 @@ pub(super) fn primary_colour(data: &[u8]) -> Option<String> {
         if item != id {
             continue;
         }
-        let mut colour = None;
         let mut linked = indices.chunks_exact(width).map(|n| match n {
             [v] => u16::from(v & 127),
             [hi, lo] => u16::from_be_bytes([hi & 127, *lo]),
             _ => 0,
         }).collect::<Vec<_>>();
         linked.sort_unstable();
+        let mut found = Vec::new();
         for index in 1..=linked.last().copied()? {
             if props.is_empty() {
                 break;
             }
-            let (kind, value) = next_box(&mut props)?;
-            if kind != b"colr" || linked.binary_search(&index).is_err() {
-                continue;
-            }
-            match value.get(..4)? {
-                b"prof" | b"rICC" => return icc_name(&value[4..]),
-                b"nclx" if value.len() >= 11 => {
-                    let p = u16::from_be_bytes([value[4], value[5]]);
-                    let t = u16::from_be_bytes([value[6], value[7]]);
-                    colour = Some(match (p, t) {
-                        (12, 13) => "Display P3 (CICP)".to_owned(),
-                        (1, 13) => "sRGB (CICP)".to_owned(),
-                        (9, 16) => "BT.2020 / PQ (CICP)".to_owned(),
-                        (9, 18) => "BT.2020 / HLG (CICP)".to_owned(),
-                        _ => format!("CICP {p} / {t} / {}", u16::from_be_bytes([value[8], value[9]])),
-                    });
-                }
-                _ => {}
+            let property = next_box(&mut props)?;
+            if linked.binary_search(&index).is_ok() {
+                found.push(property);
             }
         }
-        return colour;
+        return Some((id, found));
     }
     None
+}
+
+pub(crate) fn item_id(bytes: &[u8], version: u8) -> Option<usize> {
+    match version {
+        0 => Some(u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?) as usize),
+        1 => number(bytes, 0),
+        _ => None,
+    }
+}
+
+pub(super) fn primary_colour(data: &[u8]) -> Option<String> {
+    let mut colour = None;
+    for (kind, value) in primary_properties(child(data, b"meta")?.get(4..)?)?.1 {
+        if kind != b"colr" {
+            continue;
+        }
+        match value.get(..4)? {
+            b"prof" | b"rICC" => return icc_name(&value[4..]),
+            b"nclx" if value.len() >= 11 => {
+                let p = u16::from_be_bytes([value[4], value[5]]);
+                let t = u16::from_be_bytes([value[6], value[7]]);
+                colour = Some(match (p, t) {
+                    (12, 13) => "Display P3 (CICP)".to_owned(),
+                    (1, 13) => "sRGB (CICP)".to_owned(),
+                    (9, 16) => "BT.2020 / PQ (CICP)".to_owned(),
+                    (9, 18) => "BT.2020 / HLG (CICP)".to_owned(),
+                    _ => format!("CICP {p} / {t} / {}", u16::from_be_bytes([value[8], value[9]])),
+                });
+            }
+            _ => {}
+        }
+    }
+    colour
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@
 //! folder are one rename when exactly one of each has the same kind, size, modification time and attributes (a rename changes none of
 //! them); with two candidates for one fingerprint nothing is guessed and they stay a removal and an addition.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +33,10 @@ impl ItemId {
     }
     pub fn virtual_item(k: VirtualKind) -> Self {
         ItemId(k.parsing_name())
+    }
+    /// The id for a name already lower-cased, as the model's maps keep it.
+    fn from_key(origin: FolderOrigin, key: &str) -> Self {
+        ItemId(format!("{}:{key}", match origin { FolderOrigin::User => "u", FolderOrigin::Public => "p" }))
     }
     pub fn file(origin: FolderOrigin, name: &str) -> Self {
         match origin {
@@ -93,6 +97,7 @@ impl DesktopFile {
     pub fn from_entry(e: &Entry) -> Self {
         DesktopFile { name: e.name.to_string(), is_dir: e.is_dir(), size: e.size, modified_ms: e.modified_ms, attrs: e.attrs }
     }
+    #[cfg(test)]
     fn to_entry(&self) -> Entry {
         Entry::new(&self.name, if self.is_dir { EntryKind::Dir } else { EntryKind::File }, self.size, self.modified_ms, 0, self.attrs)
     }
@@ -110,8 +115,14 @@ pub struct Visibility {
 }
 
 impl Visibility {
+    /// The file lists' filter with these settings, made once for a whole listing: making it per file cloned the hide-by-name list
+    /// every time, and testing a file built a whole entry for it.
+    fn filter(&self) -> Filter {
+        Filter { show_hidden: self.show_hidden, show_system: self.show_system, dot_hidden: self.dot_hidden, hide_names: self.hide_names.clone(), ..Default::default() }
+    }
+    #[cfg(test)]
     fn accepts(&self, f: &DesktopFile) -> bool {
-        Filter { show_hidden: self.show_hidden, show_system: self.show_system, dot_hidden: self.dot_hidden, hide_names: self.hide_names.clone(), ..Default::default() }.accepts(&f.to_entry())
+        self.filter().accepts_fields(&f.name, f.is_dir, f.attrs)
     }
 }
 
@@ -193,22 +204,32 @@ impl DesktopModel {
     /// "show hidden" rules, virtual items that are off, everything when the desktop is switched off), and whether both folders have
     /// been listed. Pass this to `Store::resolve`, never `items()` alone: the list of what is drawn says nothing about what is gone.
     pub fn listing(&self) -> OwnedListing {
-        let shown: Vec<ItemId> = self.items().into_iter().map(|i| i.id).collect();
-        let on: std::collections::BTreeSet<&ItemId> = shown.iter().collect();
+        // The ids only, worked out directly: this used to build the full sorted item list just to take the ids from it, then
+        // recompute every file's id to find the ones that were not shown. It is asked on every refresh, beside `items()` itself.
+        // The order is the one `items()` gives: virtual items first, then each folder's shown files in natural name order with
+        // folders first; kept items in the order they were listed in before.
+        let mut shown: Vec<ItemId> = Vec::new();
         let mut kept: Vec<ItemId> = Vec::new();
         for k in VirtualKind::ALL {
             let id = ItemId::virtual_item(k);
-            if !on.contains(&id) {
+            if !self.virt.disabled && self.virt.shown.contains(&k) {
+                shown.push(id);
+            } else {
                 kept.push(id);
             }
         }
+        let filter = self.vis.filter();
         for (origin, files) in [(FolderOrigin::User, &self.user), (FolderOrigin::Public, &self.public)] {
-            for f in files.values() {
-                let id = ItemId::file(origin, &f.name);
-                if !on.contains(&id) {
-                    kept.push(id);
+            let mut shown_files: Vec<(&String, &DesktopFile)> = Vec::new();
+            for (key, f) in files {
+                if !self.virt.disabled && filter.accepts_fields(&f.name, f.is_dir, f.attrs) {
+                    shown_files.push((key, f));
+                } else {
+                    kept.push(ItemId::from_key(origin, key));
                 }
             }
+            shown_files.sort_by(|a, b| b.1.is_dir.cmp(&a.1.is_dir).then_with(|| natural_cmp(&a.1.name, &b.1.name)));
+            shown.extend(shown_files.into_iter().map(|(key, _)| ItemId::from_key(origin, key)));
         }
         OwnedListing { shown, kept, complete: self.listed.0 && self.listed.1 }
     }
@@ -244,12 +265,14 @@ impl DesktopModel {
                 });
             }
         }
+        let filter = self.vis.filter();
         for (origin, files, other) in [(FolderOrigin::User, &self.user, &self.public), (FolderOrigin::Public, &self.public, &self.user)] {
-            let mut shown: Vec<&DesktopFile> = files.values().filter(|f| self.vis.accepts(f)).collect();
-            shown.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_cmp(&a.name, &b.name)));
-            for f in shown {
+            // the map key is the name lower-cased already: the id and the other folder's lookup use it as it is
+            let mut shown: Vec<(&String, &DesktopFile)> = files.iter().filter(|(_, f)| filter.accepts_fields(&f.name, f.is_dir, f.attrs)).collect();
+            shown.sort_by(|a, b| b.1.is_dir.cmp(&a.1.is_dir).then_with(|| natural_cmp(&a.1.name, &b.1.name)));
+            for (key, f) in shown {
                 out.push(DesktopItem {
-                    id: ItemId::file(origin, &f.name),
+                    id: ItemId::from_key(origin, key),
                     origin: match origin {
                         FolderOrigin::User => Origin::User,
                         FolderOrigin::Public => Origin::Public,
@@ -260,7 +283,7 @@ impl DesktopModel {
                     modified_ms: f.modified_ms,
                     attrs: f.attrs,
                     dimmed: f.attrs & attrs::HIDDEN != 0,
-                    same_name_elsewhere: other.contains_key(&f.name.to_lowercase()),
+                    same_name_elsewhere: other.contains_key(key.as_str()),
                     cloud_placeholder: f.attrs & (attrs::OFFLINE | attrs::RECALL_ON_OPEN | attrs::RECALL_ON_DATA_ACCESS) != 0,
                     recycle_full: None,
                 });
@@ -339,23 +362,33 @@ pub fn diff(before: &[DesktopItem], after: &[DesktopItem]) -> Vec<ItemChange> {
     let changed: Vec<ItemChange> = a.iter().filter(|(id, i)| b.get(*id).is_some_and(|old| old != *i)).map(|(id, _)| ItemChange::Changed((*id).clone())).collect();
 
     let mut out = Vec::new();
-    // pair renames: same folder, a fingerprint that exactly one removed and exactly one added item have
-    let mut paired_from = Vec::new();
+    // pair renames: same folder, a fingerprint that exactly one removed and exactly one added item have. Counted in one pass over
+    // each side, grouped by folder and fingerprint: counting by scanning both lists for every removed item is quadratic when a
+    // visibility toggle or a full listing swap removes and adds the whole desktop at once.
+    let mut groups: HashMap<(Origin, (bool, u64, i64, u32)), (usize, usize, Option<&DesktopItem>)> = HashMap::new();
+    for r in removed.iter().filter(|r| !r.is_virtual()) {
+        groups.entry((r.origin, r.fingerprint())).or_default().0 += 1;
+    }
+    for x in added.iter().filter(|x| !x.is_virtual()) {
+        let e = groups.entry((x.origin, x.fingerprint())).or_default();
+        e.1 += 1;
+        e.2 = Some(x);
+    }
+    let mut paired_from: HashSet<&ItemId> = HashSet::new();
+    let mut paired_to: HashSet<&ItemId> = HashSet::new();
     for r in &removed {
         if r.is_virtual() {
             continue;
         }
-        let same_r = removed.iter().filter(|x| x.origin == r.origin && x.fingerprint() == r.fingerprint()).count();
-        let cands: Vec<&&DesktopItem> = added.iter().filter(|x| x.origin == r.origin && x.fingerprint() == r.fingerprint()).collect();
-        if same_r == 1 && cands.len() == 1 {
-            let to = cands[0].id.clone();
-            // the added item must not be wanted by another removed one: guaranteed by same_r == 1 and equal fingerprints
-            out.push(ItemChange::Renamed { from: r.id.clone(), to: to.clone() });
-            paired_from.push((r.id.clone(), to));
+        if let Some((1, 1, Some(to))) = groups.get(&(r.origin, r.fingerprint())) {
+            // the added item must not be wanted by another removed one: guaranteed by the counts and equal fingerprints
+            out.push(ItemChange::Renamed { from: r.id.clone(), to: to.id.clone() });
+            paired_from.insert(&r.id);
+            paired_to.insert(&to.id);
         }
     }
-    removed.retain(|r| !paired_from.iter().any(|(f, _)| *f == r.id));
-    added.retain(|x| !paired_from.iter().any(|(_, t)| *t == x.id));
+    removed.retain(|r| !paired_from.contains(&r.id));
+    added.retain(|x| !paired_to.contains(&x.id));
     out.extend(removed.into_iter().map(|i| ItemChange::Removed(i.id.clone())));
     out.extend(added.into_iter().map(|i| ItemChange::Added(i.id.clone())));
     out.extend(changed);
@@ -366,12 +399,28 @@ pub fn diff(before: &[DesktopItem], after: &[DesktopItem]) -> Vec<ItemChange> {
 /// files; ties fall back to the natural name order, and the user's folder before the Public one.
 pub fn sort_items(items: &mut [DesktopItem], key: SortKey, dir: SortDir) {
     let spec = SortSpec { key, dir, dirs_first: true, files_first: false };
-    items.sort_by(|a, b| match (a.origin, b.origin) {
-        (Origin::Virtual(x), Origin::Virtual(y)) => x.cmp(&y),
+    // One entry per item, made once, and the items sorted by index into them: the comparator used to build both entries again
+    // for every comparison, allocating a name and looking the extension up each time.
+    let entries: Vec<Entry> = items.iter().map(|i| i.to_entry()).collect();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&x, &y| match (items[x].origin, items[y].origin) {
+        (Origin::Virtual(a), Origin::Virtual(b)) => a.cmp(&b),
         (Origin::Virtual(_), _) => std::cmp::Ordering::Less,
         (_, Origin::Virtual(_)) => std::cmp::Ordering::Greater,
-        _ => spec.compare(&a.to_entry(), &b.to_entry()).then_with(|| origin_rank(a.origin).cmp(&origin_rank(b.origin))),
+        _ => spec.compare(&entries[x], &entries[y]).then_with(|| origin_rank(items[x].origin).cmp(&origin_rank(items[y].origin))),
     });
+    // Put the items where the order says, in place: `at[old]` is where that item goes.
+    let mut at = vec![0usize; items.len()];
+    for (new, &old) in order.iter().enumerate() {
+        at[old] = new;
+    }
+    for i in 0..items.len() {
+        while at[i] != i {
+            let j = at[i];
+            items.swap(i, j);
+            at.swap(i, j);
+        }
+    }
 }
 
 fn origin_rank(o: Origin) -> u8 {
@@ -466,12 +515,13 @@ mod tests {
 
     #[test]
     fn visibility_is_the_same_rule_as_the_file_lists() {
-        let samples = [f("a"), hidden("h", 0), hidden("s", attrs::SYSTEM), f(".d"), DesktopFile { attrs: attrs::SYSTEM, ..f("sys") }];
+        let samples = [f("a"), hidden("h", 0), hidden("s", attrs::SYSTEM), f(".d"), DesktopFile { attrs: attrs::SYSTEM, ..f("sys") }, f("x.tmp"), dir("x.tmp")];
         for sh in [false, true] {
             for ss in [false, true] {
                 for dot in [false, true] {
-                    let v = Visibility { show_hidden: sh, show_system: ss, dot_hidden: dot, ..Default::default() };
-                    let flt = Filter { show_hidden: sh, show_system: ss, dot_hidden: dot, ..Default::default() };
+                    let hide = crate::entry::name_patterns("*.tmp");
+                    let v = Visibility { show_hidden: sh, show_system: ss, dot_hidden: dot, hide_names: hide.clone() };
+                    let flt = Filter { show_hidden: sh, show_system: ss, dot_hidden: dot, hide_names: hide, ..Default::default() };
                     for s in &samples {
                         assert_eq!(v.accepts(s), flt.accepts(&s.to_entry()), "{sh} {ss} {dot} {}", s.name);
                     }
@@ -629,6 +679,7 @@ mod tests {
         m.set_visibility(Visibility { show_hidden: true, ..Default::default() });
         let l = m.listing();
         assert!(l.shown.contains(&ItemId::user("h.txt")) && !l.kept.contains(&ItemId::user("h.txt")));
+        assert_eq!(l.shown, m.items().into_iter().map(|i| i.id).collect::<Vec<_>>(), "the shown ids are the items, in their order");
         // "show desktop icons" off: nothing is drawn and everything is kept
         m.set_virtuals(VirtualState { shown: vec![VirtualKind::RecycleBin], disabled: true, ..Default::default() });
         let l = m.listing();

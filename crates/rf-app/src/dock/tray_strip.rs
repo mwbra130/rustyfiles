@@ -281,6 +281,7 @@ pub fn start(right: Entity<RightIsland>, cx: &mut App) {
     }
     // (the compact tray, before the first layout)
     ts::set_compact(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_compact));
+    ts::set_wide(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_wide));
     ts::set_two_rows(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_two_rows));
     ts::set_chevron_left(cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_chevron_left));
     let all_icons = cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_tray_all_icons);
@@ -354,9 +355,9 @@ pub fn shutdown(cx: &mut App) {
 
 /// The "compact tray" switch as the settings have it now (they were read again). When it changed, the strip is laid out again: its
 /// cells are narrower or wider, more or fewer icons fit, and the island gets its new width.
-pub fn apply_compact(on: bool, two_rows: bool, chevron_left: bool, cx: &mut App) {
+pub fn apply_compact(on: bool, wide: bool, two_rows: bool, chevron_left: bool, cx: &mut App) {
     // (all are set: `|` and not `||`)
-    let changed = ts::set_compact(on) | ts::set_two_rows(two_rows) | ts::set_chevron_left(chevron_left);
+    let changed = ts::set_compact(on) | ts::set_wide(wide) | ts::set_two_rows(two_rows) | ts::set_chevron_left(chevron_left);
     if !changed || !cx.has_global::<TrayState>() {
         return;
     }

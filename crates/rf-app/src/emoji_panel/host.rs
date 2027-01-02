@@ -490,10 +490,13 @@ struct PasteQueue(mpsc::UnboundedSender<PasteJob>);
 
 impl Global for PasteQueue {}
 
-/// Keep the panel open only for text picks (Emoji, Kaomoji, Symbols) when the setting is on (issue 5761).
-/// Clipboard history picks always close the panel, matching Windows' panel.
-fn should_dismiss_after_choice(stay_open: bool, choice: &Choice) -> bool {
-    !stay_open || !matches!(choice, Choice::Text(..))
+/// Keep the panel open for clipboard picks when `clip_copy_only` is on (issue 9375),
+/// and for text picks when `emoji_panel_stay_open` is on (issue 5761).
+fn should_dismiss_after_choice(stay_open: bool, clip_copy_only: bool, choice: &Choice) -> bool {
+    match choice {
+        Choice::Clipboard(_) => !clip_copy_only,
+        Choice::Text(..) => !stay_open,
+    }
 }
 
 /// Serializes pastes on one ordered queue so rapid Enter presses or clicks while the panel stays open never overlap
@@ -518,6 +521,15 @@ fn paste_queue(cx: &mut App) -> mpsc::UnboundedSender<PasteJob> {
                 if refused_generation == Some(job.generation) {
                     continue;
                 }
+            }
+            let copy_only = cx
+                .update(|cx| cx.try_global::<Settings>().is_some_and(|s| s.clip_copy_only));
+            if copy_only && let Choice::Clipboard(id) = job.choice {
+                let task = cx.update(|cx| clip_panel::copy_entry(id, cx));
+                if let Some(task) = task {
+                    let _ = task.await;
+                }
+                continue;
             }
             let task = cx.update(|cx| match job.choice {
                 Choice::Clipboard(id) => clip_panel::paste_entry(id, job.target, cx),
@@ -572,7 +584,8 @@ pub(super) fn choose(generation: u64, tab: Tab, choice: Choice, cx: &mut App) {
     }
     let (target, owner) = (s.target, cx.global::<Popup>().hwnd);
     let stay_open = cx.global::<Settings>().emoji_panel_stay_open;
-    if should_dismiss_after_choice(stay_open, &choice) {
+    let clip_copy_only = cx.try_global::<Settings>().is_some_and(|s| s.clip_copy_only);
+    if should_dismiss_after_choice(stay_open, clip_copy_only, &choice) {
         dismiss(generation, cx);
     }
     let history = matches!(choice, Choice::Text(..)).then(|| cx.global::<History>().clone());
@@ -592,16 +605,18 @@ mod tests {
     use super::{Choice, Press, Tab, View, press, request_windows, should_dismiss_after_choice, token};
 
     #[test]
-    fn text_picks_stay_open_only_when_enabled_and_clipboard_always_closes() {
+    fn text_picks_stay_open_when_enabled_and_clipboard_stays_open() {
         let emoji = Choice::Text("😀".into(), Some(1));
         let symbol = Choice::Text("→".into(), None);
         let clip = Choice::Clipboard(42);
-        assert!(should_dismiss_after_choice(false, &emoji));
-        assert!(should_dismiss_after_choice(false, &symbol));
-        assert!(should_dismiss_after_choice(false, &clip));
-        assert!(!should_dismiss_after_choice(true, &emoji));
-        assert!(!should_dismiss_after_choice(true, &symbol));
-        assert!(should_dismiss_after_choice(true, &clip));
+        assert!(should_dismiss_after_choice(false, false, &emoji));
+        assert!(should_dismiss_after_choice(false, false, &symbol));
+        assert!(should_dismiss_after_choice(false, false, &clip));
+        assert!(!should_dismiss_after_choice(false, true, &clip));
+        assert!(!should_dismiss_after_choice(true, false, &emoji));
+        assert!(!should_dismiss_after_choice(true, false, &symbol));
+        assert!(should_dismiss_after_choice(true, false, &clip));
+        assert!(!should_dismiss_after_choice(true, true, &clip));
     }
 
     #[test]

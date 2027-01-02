@@ -269,6 +269,9 @@ fn cursor() -> (i32, i32) {
 impl FolderView {
     /// Opens our context menu for the selection (or the folder background) at the mouse.
     pub fn show_context_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // (Linux: files another program copied make Paste available)
+        #[cfg(target_os = "linux")]
+        crate::linux_clipboard::pull(cx);
         if self.location().cloud_address().is_some() {
             if self.loading || self.error.is_some() { return }
             // Never ask a shell extension for verbs on a cloud address.
@@ -1201,6 +1204,7 @@ impl FolderView {
         // quick bar, which stayed there with the switch off.
         quick.retain(|q| match q.icon {
             L::Wrench => !explorer_theme && mp.properties,
+            L::Share2 => mp.share,
             L::ClipboardPaste => !explorer_theme,
             _ => true,
         });
@@ -1371,8 +1375,8 @@ impl FolderView {
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         own_access_keys(&mut v);
         let mut quick = self.quick_clipboard(me, false);
-        // (the same Properties switch as in the menu of an item, issue 5140)
-        quick.retain(|q| q.icon != L::Wrench || mp.properties);
+        // (the same Properties and Share switches as in the menu of an item, issues 5140 and 9418)
+        quick.retain(|q| (q.icon != L::Wrench || mp.properties) && (q.icon != L::Share2 || mp.share));
         Menu { quick, items: v }
     }
 
@@ -1894,6 +1898,8 @@ fn select_items(me: &Me, has_selection: bool, compared: bool, cx: &App) -> Vec<I
         Item::action(t!("Seçimi tersine çevir"), icon(L::ArrowLeftRight), act(me, |v, _, cx| v.invert_selected_items(cx))),
         // (discussion 906)
         Item::action(t!("Aynı türdekileri seç"), icon(L::Files), act(me, |v, _, cx| v.select_same_type(cx))).hint(crate::keymap_editor::given_keys("SelectSameType", cx)).enabled(has_selection),
+        // (issue 2034)
+        Item::action(t!("Aynı karakterle başlayanları seç"), icon(L::CaseSensitive), act(me, |v, _, cx| v.select_same_start(cx))).hint(crate::keymap_editor::given_keys("SelectSameStart", cx)).enabled(has_selection),
     ];
     if compared {
         v.push(Item::action(t!("Farklı olanları seç"), icon(L::ListChecks), act(me, |v, _, cx| v.select_compare_differences(cx))));
@@ -1903,12 +1909,38 @@ fn select_items(me: &Me, has_selection: bool, compared: bool, cx: &App) -> Vec<I
 
 fn tag_items(me: &Me, items: &[PathBuf], cx: &App) -> Vec<Item> {
     let store = &cx.global::<crate::tags::Tags>().0;
+    // one lookup per selected path, counted per tag, instead of re-keying every path for every tag
+    let mut counts = vec![0usize; store.defs.len()];
+    if !store.defs.is_empty() {
+        let mut at: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+        for (i, d) in store.defs.iter().enumerate() {
+            at.entry(d.id).or_default().push(i);
+        }
+        for (done, p) in items.iter().enumerate() {
+            let tags = store.tags_of(p);
+            for (i, id) in tags.iter().enumerate() {
+                if !tags[..i].contains(id)
+                    && let Some(rows) = at.get(id)
+                {
+                    for &d in rows {
+                        counts[d] += 1;
+                    }
+                }
+            }
+            // every row is already known unchecked, as the old per-tag `all` would have stopped
+            if counts.iter().all(|&c| c <= done) {
+                break;
+            }
+        }
+    }
+    let shared: Rc<[PathBuf]> = Rc::from(items);
     store
         .defs
         .iter()
-        .map(|d| {
-            let all = items.iter().all(|p| store.has(p, d.id));
-            let (paths, id) = (items.to_vec(), d.id);
+        .enumerate()
+        .map(|(i, d)| {
+            let all = counts[i] == items.len();
+            let (paths, id) = (shared.clone(), d.id);
             let color = crate::tags::color(d.color);
             Item::action(crate::i18n::td(&d.name), MenuIcon::Dot(color), act(me, move |_, _, cx| {
                 crate::tags::update(cx, |t| t.toggle(&paths, id));
@@ -1944,7 +1976,8 @@ fn archive_stem(items: &[PathBuf]) -> Option<(PathBuf, String)> {
 /// order: pictures (and one PDF of them), archives, text and documents, PDF pages, tables, audio, video. The right-click menu and
 /// the convert ring (`convert_ring`) both take their rows from here.
 pub(crate) fn convert_rows(items: &[PathBuf]) -> Option<Vec<Item>> {
-    let targets = convert_targets(items);
+    let exts = rf_convert::distinct_exts(items);
+    let targets = convert_targets(&exts);
     if !targets.is_empty() {
         let mut rows = convert_menu(items, &targets);
         // (pictures can also be one PDF: the rows go above the "Shift+click" hint)
@@ -1959,8 +1992,8 @@ pub(crate) fn convert_rows(items: &[PathBuf]) -> Option<Vec<Item>> {
     }
     // text files: plain text, Markdown and HTML into one another; documents: Markdown, HTML and text into PDF and DOCX; DOCX, EPUB
     // and ODT into text
-    let text_targets = text_convert_targets(items);
-    let doc_targets = crate::convert_documents::doc_targets(items);
+    let text_targets = text_convert_targets(&exts);
+    let doc_targets = crate::convert_documents::doc_targets(&exts);
     if !text_targets.is_empty() || !doc_targets.is_empty() {
         let mut rows = if text_targets.is_empty() { Vec::new() } else { text_convert_menu(items, &text_targets) };
         // (what the text rows already offer is not offered twice)
@@ -1969,28 +2002,27 @@ pub(crate) fn convert_rows(items: &[PathBuf]) -> Option<Vec<Item>> {
         rows.extend(document_menu(items, &rest));
         return Some(rows);
     }
-    if crate::convert_documents::all_pdf(items) {
+    if crate::convert_documents::all_pdf(&exts) {
         return Some(pdf_pages_menu(items));
     }
     // tables and data: CSV, XLSX, ODS, JSON... into one another, or into an HTML or a Markdown table
-    let table_targets = table_convert_targets(items);
+    let table_targets = table_convert_targets(&exts);
     if !table_targets.is_empty() {
         return Some(table_convert_menu(items, &table_targets));
     }
     // audio files: into one another (MP3, AAC, FLAC, WAV)
-    let audio_targets = audio_convert_targets(items);
+    let audio_targets = audio_convert_targets(&exts);
     if !audio_targets.is_empty() {
         return Some(audio_convert_menu(items, &audio_targets));
     }
     // videos: into MP4, the sound alone, a GIF or a picture of one frame (Windows' Media Foundation, in a helper process)
-    let video_targets = crate::convert_video::targets(items);
+    let video_targets = crate::convert_video::targets(&exts);
     (!video_targets.is_empty()).then(|| crate::convert_video::menu(items, &video_targets))
 }
 
 /// The picture formats the selection `items` can be converted to; empty when one of them is no picture the converter takes.
 /// Told by the names alone (no disk is asked while the menu is built): a folder named like a picture fails in the work, by name.
-fn convert_targets(items: &[PathBuf]) -> Vec<rf_convert::PictureFormat> {
-    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+fn convert_targets(exts: &[String]) -> Vec<rf_convert::PictureFormat> {
     rf_convert::picture_targets(exts.iter().map(String::as_str))
 }
 
@@ -2012,14 +2044,19 @@ fn archive_convert_targets(items: &[PathBuf]) -> Vec<rf_archive::Format> {
     if items.is_empty() || !items.iter().all(|p| crate::archive_view::is_browsable(p)) {
         return Vec::new();
     }
-    let is = |p: &PathBuf, f: Format| p.to_string_lossy().to_lowercase().ends_with(&format!(".{}", f.extension()));
+    let is = |p: &PathBuf, f: Format| {
+        let ext = f.extension().as_bytes();
+        p.file_name().is_some_and(|n| {
+            let name = n.as_encoded_bytes();
+            name.len() > ext.len() && name[name.len() - ext.len() - 1] == b'.' && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        })
+    };
     [Format::Zip, Format::SevenZ, Format::TarZst].into_iter().filter(|&f| !items.iter().all(|p| is(p, f))).collect()
 }
 
 /// The text formats the selection `items` can be turned into (`rf_convert::text_targets`); empty when one of them is no text file
 /// of those formats.
-fn text_convert_targets(items: &[PathBuf]) -> Vec<rf_convert::TextFormat> {
-    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+fn text_convert_targets(exts: &[String]) -> Vec<rf_convert::TextFormat> {
     rf_convert::text_targets(exts.iter().map(String::as_str))
 }
 
@@ -2048,8 +2085,7 @@ mod open_with_tests {
 
 /// The audio formats the selection `items` can be converted to (`rf_convert::audio_targets`); empty when one of them is no audio
 /// file the converter reads.
-fn audio_convert_targets(items: &[PathBuf]) -> Vec<rf_convert::AudioFormat> {
-    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+fn audio_convert_targets(exts: &[String]) -> Vec<rf_convert::AudioFormat> {
     rf_convert::audio_targets(exts.iter().map(String::as_str))
 }
 
@@ -2072,7 +2108,7 @@ fn audio_convert_menu(items: &[PathBuf], targets: &[rf_convert::AudioFormat]) ->
         })
         .collect();
     // the format the files are in already, with its options first, as for pictures (issue 2847: an MP3 at a lower bitrate)
-    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+    let exts = rf_convert::distinct_exts(items);
     if let Some(own) = rf_convert::audio_own_format(exts.iter().map(String::as_str)) {
         let items = items.to_vec();
         rows.push(Item::action(format!("{}…", own.label()), icon(L::FileMusic), move |window, cx| audio_options_dialog(items.clone(), own, window, cx)));
@@ -2116,9 +2152,9 @@ mod audio_convert_tests {
     #[test]
     fn audio_selections_are_offered_the_other_audio_formats() {
         let p = |s: &str| PathBuf::from(s);
-        assert_eq!(audio_convert_targets(&[p("a.WAV"), p("b.wav")]), [AudioFormat::Mp3, AudioFormat::Flac, AudioFormat::M4a]);
-        assert_eq!(audio_convert_targets(&[p("a.opus")]), AudioFormat::ALL);
-        assert!(audio_convert_targets(&[p("a.mp3"), p("b.png")]).is_empty());
+        assert_eq!(audio_convert_targets(&rf_convert::distinct_exts(&[p("a.WAV"), p("b.wav")])), [AudioFormat::Mp3, AudioFormat::Flac, AudioFormat::M4a]);
+        assert_eq!(audio_convert_targets(&rf_convert::distinct_exts(&[p("a.opus")])), AudioFormat::ALL);
+        assert!(audio_convert_targets(&rf_convert::distinct_exts(&[p("a.mp3"), p("b.png")])).is_empty());
         assert!(audio_convert_targets(&[]).is_empty());
     }
 
@@ -2234,8 +2270,7 @@ fn pdf_pages_menu(items: &[PathBuf]) -> Vec<Item> {
 
 
 /// The table formats the selection `items` can be turned into (`rf_convert::table_targets`); empty when one of them is no table file.
-fn table_convert_targets(items: &[PathBuf]) -> Vec<rf_convert::TableFormat> {
-    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+fn table_convert_targets(exts: &[String]) -> Vec<rf_convert::TableFormat> {
     rf_convert::table_targets(exts.iter().map(String::as_str))
 }
 
@@ -2350,7 +2385,7 @@ fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec
     let mut rows = picture_format_rows(items, targets);
     // the format the files are in already (issue 2847: a smaller JPEG of a JPEG). It always asks for the options first, hence the "…":
     // at the usual ones the copy would only be the same again, a little worse
-    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+    let exts = rf_convert::distinct_exts(items);
     if let Some(own) = rf_convert::picture_own_format(exts.iter().map(String::as_str)) {
         let items = items.to_vec();
         rows.push(Item::action(format!("{}…", own.label()), icon(L::FileImage), move |window, cx| convert_options_dialog(items.clone(), own, window, cx)));
@@ -3000,7 +3035,8 @@ fn variable_names(items: &[PathBuf], dir: &std::path::Path) -> Vec<String> {
         .filter(|n| n.chars().count() >= 2)
         .collect();
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    names.dedup();
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
     names
 }
 
@@ -3010,13 +3046,20 @@ fn variable_names(items: &[PathBuf], dir: &std::path::Path) -> Vec<String> {
 pub(crate) fn command_key(title: &str, names: &[String]) -> (String, String) {
     const MARK: char = '\u{1}';
     let mut t = title.replace('&', "");
+    // (taking a name out only puts MARK in its place, so no ellipsis can appear that was not there)
+    let ellipsis = t.contains("...") || t.contains('\u{2026}');
     for n in names {
-        if let Some(cut) = without_name(&t, n, MARK) {
+        if n.len() <= t.len()
+            && let Some(cut) = without_name(&t, n, MARK)
+        {
             t = cut;
             continue;
         }
+        if !ellipsis {
+            continue;
+        }
         // a start of the name, of 6 characters or more, cut short with an ellipsis
-        let cuts: Vec<usize> = n.char_indices().map(|(i, _)| i).filter(|&i| n[..i].chars().count() >= 6).collect();
+        let cuts: Vec<usize> = n.char_indices().skip(6).map(|(i, _)| i).collect();
         for &end in cuts.iter().rev() {
             let start = &n[..end];
             if let Some(cut) = ["...", "…"].iter().find_map(|e| without_name(&t, &format!("{start}{e}"), MARK)) {
