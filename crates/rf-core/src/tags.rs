@@ -304,7 +304,7 @@ impl TagStore {
     }
 
     pub fn load(path: &Path) -> Self {
-        let text = match crate::read_config(path) {
+        let text = match crate::read_tag_file(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
             // Not valid text (a damaged file, not a passing lock): keep it aside like a bad JSON.
