@@ -803,7 +803,8 @@ fn journal_presses(j: Option<crate::usn::Journal>, at: (u64, i64)) -> bool {
 /// for what is inside it, not the drive's (`D:\`), which may have been built while that folder was left out and so lacks it
 /// (issue 3245: `.find` took the first root that matched, and the drives come before the cloud folders in the list).
 fn most_specific_root<'a>(roots: impl Iterator<Item = &'a Path>, under: &Path) -> Option<usize> {
-    let lower = under.to_string_lossy().to_lowercase();
+    // Compare whole folder names even when the case differs. CloudBackup is outside Cloud.
+    let lower = PathBuf::from(under.to_string_lossy().to_lowercase());
     roots
         .enumerate()
         .filter(|(_, root)| under.starts_with(root) || lower.starts_with(&root.to_string_lossy().to_lowercase()))
@@ -1071,6 +1072,25 @@ fn follow_journal_with(slot: &Slot, cancel: &AtomicBool, sleep_after: Duration) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_index_does_not_cover_a_sibling_with_a_similar_name() {
+        let drive = Path::new(r"D:\");
+        let cloud = Path::new(r"D:\Cloud");
+        for sibling in [r"D:\CloudBackup\Models", r"d:\CLOUD Archive"] {
+            let folder = Path::new(sibling);
+            assert_eq!(most_specific_root([drive, cloud].into_iter(), folder), Some(0), "{sibling}");
+            assert_eq!(most_specific_root([cloud].into_iter(), folder), None, "{sibling}");
+        }
+    }
+
+    #[test]
+    fn a_folder_index_matches_different_case_with_or_without_a_trailing_separator() {
+        let roots = [Path::new(r"D:\"), Path::new(r"D:\Cloud\")];
+        for folder in [r"d:\CLOUD", r"d:\cloud\", r"D:\cLoUd\Models", "d:/cloud/Models"] {
+            assert_eq!(most_specific_root(roots.into_iter(), Path::new(folder)), Some(1), "{folder}");
+        }
+    }
 
     #[test]
     fn the_most_specific_root_answers_for_a_path() {

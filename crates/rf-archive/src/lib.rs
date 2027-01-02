@@ -1357,6 +1357,8 @@ struct Extractor<'a> {
     last_emit: u64,
     /// Set when reading from the archive (not writing to disk) failed.
     read_failed: bool,
+    /// Where [`Self::file`] put the last file it wrote: under another name than asked for when that one was taken.
+    last: Option<PathBuf>,
     only: Only,
     /// [`Options::max_bytes`], and what the finished members wrote.
     max: u64,
@@ -1396,6 +1398,7 @@ impl<'a> Extractor<'a> {
             buf: vec![0u8; CHUNK],
             last_emit: 0,
             read_failed: false,
+            last: None,
             only: Only::default(),
             max: MAX_BYTES.with(|m| m.get()),
             mark: MARK.with(|m| m.borrow().clone()),
@@ -1509,7 +1512,12 @@ impl<'a> Extractor<'a> {
     /// Writes `second` with the content of `of`, a file this extraction wrote under its own name.
     fn copy_as(&mut self, of: &Path, second: SecondName) -> Result<()> {
         let from = self.dest.join(self.unlinked(of, false)?);
-        let mut f = File::open(&from).with_context(|| crate::tr::tr("Dosya açılamadı: {path}").replace("{path}", &from.display().to_string()))?;
+        self.copy_from(&from, second)
+    }
+
+    /// The file at `from`, written by this extraction, once more under its second name.
+    fn copy_from(&mut self, from: &Path, second: SecondName) -> Result<()> {
+        let mut f = File::open(from).with_context(|| crate::tr::tr("Dosya açılamadı: {path}").replace("{path}", &from.display().to_string()))?;
         let size = f.metadata()?.len();
         self.file(&second.rel, &second.name, &mut f, size, second.mtime, None, second.mode)
     }
@@ -1622,6 +1630,7 @@ impl<'a> Extractor<'a> {
                 self.written_all = self.written_all.saturating_add(n);
                 self.stats.files += 1;
                 self.stats.bytes += n;
+                self.last = Some(if over { wanted } else { target });
                 Ok(())
             }
             Err(e) => {
@@ -2543,17 +2552,19 @@ fn extract_tar(
     ex.stats.bytes += bytes;
     ex.stats.renamed += renamed;
     // Copied, so that it works on every drive, and before any symbolic link is made. When a name was taken, the file at the target's
-    // name may be somebody else's: then these are left out and counted, as they all were before.
+    // name may be somebody else's: then the tar is read again for these too. (They were all left out, also those of files that had
+    // their own name: one taken name anywhere in the tar was enough.)
     let own = ex.stats.renamed == 0;
     let mut again: HashMap<usize, Vec<SecondName>> = HashMap::new();
     for (second, of) in same {
         match there.get(&of) {
             Some((_, true)) if own => ex.copy_as(&of, second)?,
-            Some((at, false)) => again.entry(*at).or_default().push(second),
+            Some((at, _)) => again.entry(*at).or_default().push(second),
             _ => ex.stats.skipped += 1,
         }
     }
-    // Second names picked without the file they stand for: its content has gone by, so the tar is read again, as far as needed.
+    // Second names whose file was not picked, or may not be at its name: its content has gone by, so the tar is read again, as far as
+    // needed.
     while !again.is_empty() {
         ex.total = ex.total.saturating_add(total);
         let mut left: HashMap<usize, Vec<SecondName>> = HashMap::new();
@@ -2563,14 +2574,15 @@ fn extract_tar(
             let mut e = e.and_then(holes::Entry::new).context(crate::tr::tr("Tar girdisi okunamadı"))?;
             let Some(mut seconds) = again.remove(&at) else { continue };
             let first = seconds.remove(0);
-            let (size, renamed) = (e.size(), ex.stats.renamed);
+            let size = e.size();
+            ex.last = None;
             ex.file(&first.rel, &first.name, &mut e, size, first.mtime, None, first.mode)?;
-            if ex.stats.renamed == renamed {
+            // (the others are copies of the file just written, wherever it landed: the one at its name may be somebody else's)
+            if let Some(from) = ex.last.take() {
                 for second in seconds {
-                    ex.copy_as(&first.rel, second)?;
+                    ex.copy_from(&from, second)?;
                 }
             } else if !seconds.is_empty() {
-                // (the file at that name is somebody else's)
                 left.insert(at, seconds);
             }
             if again.is_empty() {
@@ -2863,7 +2875,13 @@ pub fn compress_with(
         Ok(()) => {
             let (path, archive_bytes) = match part {
                 Part::One(file, _) => {
+                    let id = volume::file_id(&file);
                     drop(file);
+                    // (another copy of the program packing the same archive took our file for a leftover and has its own there,
+                    // perhaps half written: that one is not given the name)
+                    if !id.is_ok_and(|id| volume::is_file(&part_path, id)) {
+                        bail!(crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &final_path.display().to_string()));
+                    }
                     let archive_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
                     // The name chosen before packing may have been taken while the archive was being written.
                     let path = rename_free(&part_path, dest_archive, true)
@@ -2887,8 +2905,11 @@ pub fn compress_with(
         Err(e) => {
             match part {
                 Part::One(file, _) => {
+                    let id = volume::file_id(&file);
                     drop(file);
-                    let _ = fs::remove_file(&part_path);
+                    if id.is_ok_and(|id| volume::is_file(&part_path, id)) {
+                        let _ = fs::remove_file(&part_path);
+                    }
                 }
                 Part::Split(parts) => parts.discard(),
             }
@@ -6116,8 +6137,10 @@ mod tests {
         fs::create_dir_all(taken.join("p")).unwrap();
         fs::write(taken.join("p/one.txt"), b"theirs").unwrap();
         let st = extract(&arch, &taken, &mut |_| {}, &|| false).unwrap();
-        assert!(!taken.join("p/sub/two.txt").exists());
-        assert_eq!((st.files, st.skipped), (1, 2));
+        assert_eq!(fs::read(taken.join("p/one.txt")).unwrap(), b"theirs");
+        assert_eq!(fs::read(taken.join("p/one (2).txt")).unwrap(), b"content");
+        assert_eq!(fs::read(taken.join("p/sub/two.txt")).unwrap(), b"content");
+        assert_eq!((st.files, st.skipped), (2, 1), "only the one that leads nowhere is left out");
         let _ = fs::remove_dir_all(&d);
     }
 

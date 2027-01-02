@@ -101,6 +101,9 @@ impl Store {
     /// Puts saved pinned entries (newest first) into a new store, under the same limits as a copy.
     pub fn restore_pinned(&mut self, saved: Vec<(Kept, u64)>) {
         for (kept, at_ms) in saved {
+            if self.list.len() >= self.limits.max_entries {
+                break; // full: nothing later can be kept either
+            }
             let size = kept.size();
             if kept.is_empty() || size > self.item_cap(&kept) || self.list.len() >= self.limits.max_entries
                 || self.total + size > self.limits.max_total_bytes || self.list.iter().any(|e| e.kept.same_content(&kept)) {

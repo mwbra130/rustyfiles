@@ -289,9 +289,16 @@ pub(crate) fn content_pairs_with_keys(left: &[Item], right: &[Item], left_keys: 
 /// Whether two readers give the same bytes. `cancelled` is asked between reads; `None` when it said yes. `progress` gets the
 /// bytes read from each side since the last call.
 pub fn same_reader(a: &mut dyn Read, b: &mut dyn Read, progress: &mut dyn FnMut(u64), cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<bool>> {
+    same_reader_capped(a, b, u64::MAX, progress, cancelled)
+}
+
+/// As [`same_reader`], with both sides known to hold `len` bytes: the buffers are no bigger than the files, so comparing
+/// two small files does not allocate and zero two megabytes first.
+fn same_reader_capped(a: &mut dyn Read, b: &mut dyn Read, len: u64, progress: &mut dyn FnMut(u64), cancelled: &dyn Fn() -> bool) -> std::io::Result<Option<bool>> {
     const CHUNK: usize = 1 << 20;
-    let mut x = vec![0u8; CHUNK];
-    let mut y = vec![0u8; CHUNK];
+    let cap = usize::try_from(len).unwrap_or(CHUNK).clamp(1, CHUNK);
+    let mut x = vec![0u8; cap];
+    let mut y = vec![0u8; cap];
     loop {
         let Some(n) = fill(a, &mut x, cancelled)? else { return Ok(None) };
         let Some(m) = fill(b, &mut y, cancelled)? else { return Ok(None) };
@@ -337,14 +344,15 @@ pub fn same_content(a: &Path, b: &Path, progress: &mut dyn FnMut(u64), cancelled
         return Ok(None);
     }
     let mut fb = std::fs::File::open(b)?;
-    let same_size = fa.metadata()?.len() == fb.metadata()?.len();
+    let len = fa.metadata()?.len();
+    let same_size = len == fb.metadata()?.len();
     if cancelled() {
         return Ok(None);
     }
     if !same_size {
         return Ok(Some(false));
     }
-    same_reader(&mut fa, &mut fb, progress, cancelled)
+    same_reader_capped(&mut fa, &mut fb, len, progress, cancelled)
 }
 
 #[cfg(test)]

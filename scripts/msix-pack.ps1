@@ -30,12 +30,21 @@ while ($nums.Count -lt 3) { $nums += 0 }
 $v4 = "$($nums[0]).$($nums[1]).$($nums[2]).0"
 
 if (-not $Stage) { $Stage = Join-Path ([IO.Path]::GetTempPath()) "rustyfiles-msix-$Arch" }
-if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
+if (-not (Test-Path $Open -PathType Leaf)) { throw "msix-pack: the launcher $Open is missing" }
+# the folder is emptied first: only one this script made (it has our manifest and launcher in it) or an empty one, never a folder
+# given by mistake
+if (Test-Path $Stage) {
+    $inside = @(Get-ChildItem $Stage -Force)
+    $manifest = Join-Path $Stage 'AppxManifest.xml'
+    $ours = (Test-Path (Join-Path $Stage 'rustyfiles-open.exe')) -and (Test-Path $manifest) -and ((Get-Content $manifest -Raw) -match 'rustyfiles')
+    $inFiles = (Resolve-Path $Stage).Path.TrimEnd('\') -eq (Resolve-Path $Files).Path.TrimEnd('\')
+    if ($inFiles -or ($inside.Count -gt 0 -and -not $ours)) { throw "msix-pack: $Stage is not empty and was not made by this script; give -Stage a new folder" }
+    Remove-Item $Stage -Recurse -Force
+}
 New-Item -ItemType Directory $Stage | Out-Null
 
 # the program files, without what belongs to the Velopack edition only (its launcher)
 Get-ChildItem $Files -File | Where-Object { $_.Name -ne 'rustyfiles-launcher.exe' } | Copy-Item -Destination $Stage
-if (-not (Test-Path $Open -PathType Leaf)) { throw "msix-pack: the launcher $Open is missing" }
 Copy-Item $Open -Destination (Join-Path $Stage 'rustyfiles-open.exe')
 Copy-Item (Join-Path $root 'packaging/msix/Assets') -Destination (Join-Path $Stage 'Assets') -Recurse
 

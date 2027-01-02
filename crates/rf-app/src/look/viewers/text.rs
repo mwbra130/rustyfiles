@@ -320,17 +320,47 @@ fn offset_at(layout: &TextLayout, at: Point<Pixels>, len: usize) -> usize {
     if i >= len { text_select::END } else { i }
 }
 
+/// The next link prefix at or after `at`, found by its anchor (`://` or the dot of `www.`) instead of
+/// lowercasing the whole line: a visible line with no link allocates nothing.
+fn next_link(line: &str, at: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut best: Option<(usize, usize)> = None;
+    let mut from = at;
+    while let Some(i) = line[from..].find("://") {
+        let p = from + i;
+        if p >= 5 && bytes[p - 5..p].eq_ignore_ascii_case(b"https") {
+            best = Some((p - 5, 8));
+            break;
+        }
+        if p >= 4 && bytes[p - 4..p].eq_ignore_ascii_case(b"http") {
+            best = Some((p - 4, 7));
+            break;
+        }
+        from = p + 3;
+    }
+    let mut from = at;
+    while let Some(i) = line[from..].find('.') {
+        let p = from + i;
+        if p >= 3 && bytes[p - 3..=p].eq_ignore_ascii_case(b"www.") {
+            if best.is_none_or(|(x, _)| p - 3 < x) {
+                best = Some((p - 3, 4));
+            }
+            break;
+        }
+        from = p + 1;
+    }
+    best
+}
+
 /// The web links of a line, as byte ranges (discussion 1195: links in a text file can be clicked). Only `http://`, `https://` and
 /// `www.` are taken, so a text file cannot make a click start a program or open a local path. A link ends at white space, a quote
 /// or an angle bracket; full stops, commas and the like at its end are left out, and so is a closing bracket it did not open (a
 /// link written in brackets, as in "(see https://x.y/z)").
 fn links(line: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
-    let lower = line.to_ascii_lowercase();
     let mut at = 0;
     while at < line.len() {
-        let next = ["https://", "http://", "www."].iter().filter_map(|m| lower[at..].find(m).map(|i| (at + i, m.len()))).min_by_key(|(i, _)| *i);
-        let Some((start, prefix)) = next else { break };
+        let Some((start, prefix)) = next_link(line, at) else { break };
         // "www." inside a word ("awww.") is not a link
         if prefix == 4 && line[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '/' || c == '.') {
             at = start + prefix;
@@ -354,6 +384,12 @@ fn links(line: &str) -> Vec<Range<usize>> {
         at = end.max(start + prefix);
     }
     out
+}
+
+/// Takes out a link that runs into the "…" of a shortened line: the rest of its address is not there, and a click would open
+/// another page (issue 9438).
+fn whole_links(line: &str, found: &mut Vec<Range<usize>>) {
+    found.retain(|r| r.end < line.len());
 }
 
 /// What a click on a link opens: `www.` gets its https.
@@ -521,7 +557,8 @@ impl Render for TextView {
             .child(
                 list(self.list.clone(), move |i, window, _cx| {
                     let mut line = file.line(i).unwrap_or_default();
-                    if line.len() > LINE_MAX_CHARS {
+                    let shortened = line.len() > LINE_MAX_CHARS;
+                    if shortened {
                         let mut cut = LINE_MAX_CHARS;
                         while !line.is_char_boundary(cut) {
                             cut -= 1;
@@ -531,7 +568,10 @@ impl Render for TextView {
                     }
                     let raw: Vec<(Range<usize>, u32)> = spans.read().as_ref().and_then(|s| s.get(i)).cloned().unwrap_or_default();
                     let (line, raw) = expand_tabs(&line, &raw);
-                    let found = links(&line);
+                    let mut found = links(&line);
+                    if shortened {
+                        whole_links(&line, &mut found);
+                    }
                     // (a colour of the highlighter under a link gives way to the link's: the highlights must not overlap)
                     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = raw
                         .into_iter()
@@ -704,6 +744,11 @@ mod tests {
 
     #[test]
     fn web_links_are_found_without_the_punctuation_around_them() {
+        // (a link cut off by the "…" of a shortened line is none, issue 9438; one before it stays)
+        let shortened = "see https://a.b/c and https://x.y/lo…";
+        let mut found = links(shortened);
+        super::whole_links(shortened, &mut found);
+        assert_eq!(found.into_iter().map(|r| &shortened[r]).collect::<Vec<_>>(), ["https://a.b/c"]);
         let pick = |l: &str| links(l).into_iter().map(|r| l[r].to_string()).collect::<Vec<_>>();
         assert_eq!(pick("see https://example.com/a?b=1."), ["https://example.com/a?b=1"]);
         assert_eq!(pick("see http://[::1]."), ["http://[::1]"]);

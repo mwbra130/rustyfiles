@@ -1,8 +1,6 @@
 //! Reading ONE clipboard change for the history: which formats are on it, the privacy decision from that list alone, and only then the
 //! data (files, else text, else a picture). The clipboard is open for as short a time as possible and closed before returning.
 
-use std::path::PathBuf;
-
 use rf_core::cliphist::privacy::{self, FORMAT_CAN_INCLUDE, Present, SkipReason, Verdict};
 use rf_core::cliphist::{Kept, Limits};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
@@ -11,13 +9,13 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::HDROP;
 use windows::core::w;
 
-use crate::clipboard::{open, png_format};
+use crate::clipboard::{file_paths, open, png_format};
 
 /// Most paths one entry keeps.
-const MAX_PATHS: usize = 500;
+const MAX_PATHS: u32 = 500;
 /// A block bigger than this is never copied out of the other program's memory.
 const MAX_BLOCK: usize = 8 << 20;
 /// The bitmap alone may be bigger: it is kept as a PNG. A 1699×1905 screenshot is 12 MB as a bitmap and was dropped unread
@@ -111,15 +109,7 @@ pub fn snapshot(owner: HWND, own_write: bool) -> anyhow::Result<Outcome> {
         if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok()
             && let Ok(h) = GetClipboardData(CF_HDROP.0 as u32)
         {
-            let hdrop = HDROP(h.0);
-            let n = DragQueryFileW(hdrop, u32::MAX, None) as usize;
-            let mut paths = Vec::with_capacity(n.min(MAX_PATHS));
-            for i in 0..n.min(MAX_PATHS) {
-                let len = DragQueryFileW(hdrop, i as u32, None) as usize;
-                let mut buf = vec![0u16; len + 1];
-                DragQueryFileW(hdrop, i as u32, Some(&mut buf));
-                paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
-            }
+            let paths = file_paths(HDROP(h.0), MAX_PATHS);
             let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
             let move_ = GetClipboardData(fmt).ok().and_then(|h| block(h, MAX_BLOCK)).is_some_and(|b| b.len() >= 4 && u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 2 != 0);
             if !paths.is_empty() {
