@@ -33,6 +33,7 @@ pub(crate) struct Totals {
 struct Pool {
     jobs: Option<SyncSender<Job>>,
     workers: Vec<JoinHandle<()>>,
+    done: Receiver<Done>,
 }
 
 impl Drop for Pool {
@@ -50,7 +51,6 @@ pub(crate) struct ParDeflate<W: Write> {
     block: Vec<u8>,
     /// The end of the last block sent: the next one's dictionary.
     tail: Vec<u8>,
-    done: Receiver<Done>,
     back: BTreeMap<u64, Vec<u8>>,
     sent: u64,
     written: u64,
@@ -58,42 +58,64 @@ pub(crate) struct ParDeflate<W: Write> {
     ahead: u64,
     crc: crc32fast::Hasher,
     size: u64,
-    pool: Pool,
+    pool: Option<Pool>,
+    level: u32,
+    threads: usize,
 }
 
 impl<W: Write> ParDeflate<W> {
     /// `level` 0 (stored) to 9.
     pub(crate) fn new(out: W, level: u32) -> Self {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
-        let (jobs, inbox) = mpsc::sync_channel::<Job>(threads);
-        let inbox = Arc::new(Mutex::new(inbox));
-        let (report, done) = mpsc::channel::<Done>();
-        let workers = (0..threads)
-            .map(|_| {
-                let (inbox, report) = (inbox.clone(), report.clone());
-                std::thread::spawn(move || work(&inbox, &report, level))
-            })
-            .collect();
         Self {
             out,
-            block: Vec::with_capacity(BLOCK),
+            block: Vec::new(),
             tail: Vec::new(),
-            done,
             back: BTreeMap::new(),
             sent: 0,
             written: 0,
             ahead: threads as u64 * 2,
             crc: crc32fast::Hasher::new(),
             size: 0,
-            pool: Pool { jobs: Some(jobs), workers },
+            pool: None,
+            level,
+            threads,
         }
+    }
+
+    /// Starts the threads. A file under one block never needs them: it is compressed on the calling thread in `send`.
+    fn start_pool(&mut self) {
+        if self.pool.is_some() {
+            return;
+        }
+        let (jobs, inbox) = mpsc::sync_channel::<Job>(self.threads);
+        let inbox = Arc::new(Mutex::new(inbox));
+        let (report, done) = mpsc::channel::<Done>();
+        let level = self.level;
+        let workers = (0..self.threads)
+            .map(|_| {
+                let (inbox, report) = (inbox.clone(), report.clone());
+                std::thread::spawn(move || work(&inbox, &report, level))
+            })
+            .collect();
+        self.pool = Some(Pool { jobs: Some(jobs), workers, done });
     }
 
     /// Hands the block being filled to the pool and writes what is back.
     fn send(&mut self, last: bool) -> io::Result<()> {
         let data = std::mem::replace(&mut self.block, if last { Vec::new() } else { Vec::with_capacity(BLOCK) });
         let dict = std::mem::replace(&mut self.tail, data[data.len().saturating_sub(WINDOW)..].to_vec());
-        let jobs = self.pool.jobs.as_ref().ok_or_else(stopped)?;
+        if last && self.sent == 0 && self.pool.is_none() {
+            // one block in all: the same block cut and flush rules, on this thread, no pool started
+            let mut c = Compress::new(Compression::new(self.level.min(9)), false);
+            let packed = deflate_block(&mut c, &Job { seq: 0, dict, data, last: true })?;
+            self.out.write_all(&packed)?;
+            self.sent = 1;
+            self.written = 1;
+            return Ok(());
+        }
+        self.start_pool();
+        let jobs = self.pool.as_ref().and_then(|p| p.jobs.as_ref()).ok_or_else(stopped)?;
         jobs.send(Job { seq: self.sent, dict, data, last }).map_err(|_| stopped())?;
         self.sent += 1;
         self.write_back(false)
@@ -101,8 +123,9 @@ impl<W: Write> ParDeflate<W> {
 
     /// Writes the blocks that are back, in order. Waits for more while too many are out, and with `all` until every one is in.
     fn write_back(&mut self, all: bool) -> io::Result<()> {
+        let Some(pool) = &self.pool else { return Ok(()) };
         loop {
-            while let Ok((seq, r)) = self.done.try_recv() {
+            while let Ok((seq, r)) = pool.done.try_recv() {
                 self.back.insert(seq, r?);
             }
             while let Some(packed) = self.back.remove(&self.written) {
@@ -113,7 +136,7 @@ impl<W: Write> ParDeflate<W> {
             if out == 0 || (!all && out < self.ahead) {
                 return Ok(());
             }
-            let (seq, r) = self.done.recv().map_err(|_| stopped())?;
+            let (seq, r) = pool.done.recv().map_err(|_| stopped())?;
             self.back.insert(seq, r?);
         }
     }
@@ -289,6 +312,22 @@ mod tests {
         let mut got = Vec::new();
         flate2::read::GzDecoder::new(&file[..]).read_to_end(&mut got).unwrap();
         assert!(got == data);
+    }
+
+    #[test]
+    fn a_file_under_one_block_starts_no_pool() {
+        let mut w = ParDeflate::new(Vec::new(), 6);
+        w.write_all(&sample(5_000)).unwrap();
+        assert!(w.pool.is_none(), "the pool started for a tiny file");
+        let (packed, _) = w.finish().unwrap();
+        let mut got = Vec::new();
+        flate2::read::DeflateDecoder::new(&packed[..]).read_to_end(&mut got).unwrap();
+        assert!(got == sample(5_000));
+        // a full block starts it
+        let mut w = ParDeflate::new(Vec::new(), 6);
+        w.write_all(&sample(BLOCK)).unwrap();
+        assert!(w.pool.is_some());
+        w.finish().unwrap();
     }
 
     #[test]

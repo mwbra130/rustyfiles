@@ -2610,6 +2610,8 @@ struct Item {
     is_dir: bool,
     size: u64,
     mtime: Option<SystemTime>,
+    created: Option<SystemTime>,
+    accessed: Option<SystemTime>,
     /// Unix file type and permission bits; 0 on Windows.
     mode: u32,
 }
@@ -2674,21 +2676,30 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
         fs::canonicalize(p).map(|c| skip_canon.iter().any(|s| same(s.as_os_str(), c.as_os_str()))).unwrap_or(false)
     };
 
-    fn walk(dir: &Path, prefix: &str, items: &mut Vec<Item>, is_skipped: &dyn Fn(&Path, &fs::Metadata) -> bool) -> Result<()> {
+    fn children_of(dir: &Path) -> Result<Vec<fs::DirEntry>> {
         let mut children: Vec<_> = fs::read_dir(dir)
             .and_then(|d| d.collect::<io::Result<_>>())
             .with_context(|| crate::tr::tr("Klasör okunamadı: {path}").replace("{path}", &dir.display().to_string()))?;
         children.sort_by_cached_key(|e| e.file_name());
-        for c in children {
+        Ok(children)
+    }
+
+    // an explicit stack, in the same order the recursion walked: a very deep folder cannot overflow the call stack
+    fn walk(dir: &Path, prefix: &str, items: &mut Vec<Item>, is_skipped: &dyn Fn(&Path, &fs::Metadata) -> bool) -> Result<()> {
+        let mut stack: Vec<(String, std::vec::IntoIter<fs::DirEntry>)> = vec![(prefix.to_string(), children_of(dir)?.into_iter())];
+        while let Some((prefix, children)) = stack.last_mut() {
+            let Some(c) = children.next() else {
+                stack.pop();
+                continue;
+            };
+            let prefix = prefix.clone();
             let mut p = c.path();
             if misread(&c.file_name().to_string_lossy()) {
                 p = exact(&p).into_owned();
             }
             let m = match fs::symlink_metadata(&p) {
                 Ok(m) => m,
-                // (deleted since the folder was listed)
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                // (left out without a word, it would be lost with the source)
                 Err(e) => return Err(e).with_context(|| crate::tr::tr("Okunamadı: {path}").replace("{path}", &p.display().to_string())),
             };
             if is_skipped(&p, &m) {
@@ -2696,10 +2707,11 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
             }
             let name = format!("{prefix}/{}", c.file_name().to_string_lossy());
             if m.is_dir() {
-                items.push(Item { path: p.clone(), name: name.clone(), is_dir: true, size: 0, mtime: m.modified().ok(), mode: unix_mode(&m) });
-                walk(&p, &name, items, is_skipped)?;
+                items.push(Item { path: p.clone(), name: name.clone(), is_dir: true, size: 0, mtime: m.modified().ok(), created: m.created().ok(), accessed: m.accessed().ok(), mode: unix_mode(&m) });
+                let below = children_of(&p)?.into_iter();
+                stack.push((name, below));
             } else if m.is_file() || is_reparse(&m) {
-                items.push(Item { path: p, name, is_dir: false, size: m.len(), mtime: m.modified().ok(), mode: unix_mode(&m) });
+                items.push(Item { path: p, name, is_dir: false, size: m.len(), mtime: m.modified().ok(), created: m.created().ok(), accessed: m.accessed().ok(), mode: unix_mode(&m) });
             }
         }
         Ok(())
@@ -2723,10 +2735,10 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
             n += 1;
         }
         if m.is_dir() {
-            items.push(Item { path: src.clone(), name: name.clone(), is_dir: true, size: 0, mtime: m.modified().ok(), mode: unix_mode(&m) });
+            items.push(Item { path: src.clone(), name: name.clone(), is_dir: true, size: 0, mtime: m.modified().ok(), created: m.created().ok(), accessed: m.accessed().ok(), mode: unix_mode(&m) });
             walk(src, &name, &mut items, &is_skipped)?;
         } else if m.is_file() || is_reparse(&m) {
-            items.push(Item { path: src.clone(), name, is_dir: false, size: m.len(), mtime: m.modified().ok(), mode: unix_mode(&m) });
+            items.push(Item { path: src.clone(), name, is_dir: false, size: m.len(), mtime: m.modified().ok(), created: m.created().ok(), accessed: m.accessed().ok(), mode: unix_mode(&m) });
         }
     }
     Ok(items)
@@ -3041,15 +3053,18 @@ fn sz_content_methods_mt(level: u32, password: Option<&str>, mt: bool, dict: Opt
 
 fn sz_entry(item: &Item) -> sevenz_rust2::ArchiveEntry {
     use sevenz_rust2::{ArchiveEntry, NtTime};
-    let mut e;
-    if item.is_link() {
-        // (`from_path` would look at what the link leads to)
-        e = ArchiveEntry::new_file(&item.name);
-        if let Some(t) = item.mtime.and_then(|t| NtTime::try_from(t).ok()) {
-            (e.last_modified_date, e.has_last_modified_date) = (t, true);
+    // built from what collecting already asked the disk, not asked again per entry; the same fields `from_path` set
+    let mut e = if item.is_dir && !item.is_link() { ArchiveEntry::new_directory(&item.name) } else { ArchiveEntry::new_file(&item.name) };
+    if !item.is_link() {
+        if let Some(t) = item.created.and_then(|t| NtTime::try_from(t).ok()) {
+            (e.creation_date, e.has_creation_date) = (t, true);
         }
-    } else {
-        e = ArchiveEntry::from_path(&item.path, item.name.clone());
+        if let Some(t) = item.accessed.and_then(|t| NtTime::try_from(t).ok()) {
+            (e.access_date, e.has_access_date) = (t, true);
+        }
+    }
+    if let Some(t) = item.mtime.and_then(|t| NtTime::try_from(t).ok()) {
+        (e.last_modified_date, e.has_last_modified_date) = (t, true);
     }
     // Always with attributes, as 7-Zip writes them: PeaZip knows a folder by them alone and showed ours as a file (issue 8716)
     e.has_windows_attributes = true;
@@ -6577,5 +6592,49 @@ mod tests {
         let res = extract_zip(&zip_path, &dest, &Options::default(), &collision::CollisionFilter::default(), &mut |_| {}, &|| false);
         assert!(res.is_err(), "crafted ZIP64 (zip fallback) must fail cleanly without panicking");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod collect_tests {
+    use super::{Item, collect, sz_entry};
+
+    #[test]
+    fn a_7z_entry_from_collected_fields_matches_from_path() {
+        let d = std::env::temp_dir().join(format!("rf-sz-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/a.txt"), b"x").unwrap();
+        for (path, name, is_dir) in [(d.join("sub/a.txt"), "sub/a.txt", false), (d.join("sub"), "sub", true)] {
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            let item = Item { path: path.clone(), name: name.into(), is_dir, size: m.len(), mtime: m.modified().ok(), created: m.created().ok(), accessed: m.accessed().ok(), mode: 0 };
+            let e = sz_entry(&item);
+            let f = sevenz_rust2::ArchiveEntry::from_path(&path, name.into());
+            assert_eq!((&e.name, e.has_stream, e.is_directory), (&f.name, f.has_stream, f.is_directory));
+            assert_eq!((e.has_last_modified_date, e.last_modified_date), (f.has_last_modified_date, f.last_modified_date));
+            assert_eq!((e.has_creation_date, e.creation_date), (f.has_creation_date, f.creation_date));
+            assert_eq!((e.has_access_date, e.access_date), (f.has_access_date, f.access_date));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn collecting_a_deep_folder_keeps_its_order() {
+        let d = std::env::temp_dir().join(format!("rf-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut deep = d.join("root");
+        for i in 0..200 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("a.txt"), b"x").unwrap();
+        std::fs::write(d.join("root/z.txt"), b"x").unwrap();
+        let items = collect(&[d.join("root")], &[]).unwrap();
+        assert_eq!(items.len(), 203);
+        assert_eq!(items[0].name, "root");
+        assert_eq!(items[1].name, "root/d0");
+        assert!(items[201].name.ends_with("d199/a.txt"), "{}", items[201].name);
+        assert_eq!(items[202].name, "root/z.txt");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

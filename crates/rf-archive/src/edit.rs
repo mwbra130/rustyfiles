@@ -600,7 +600,7 @@ pub fn create_dir(
     ));
     fs::create_dir_all(&scratch)?;
     let mtime = fs::metadata(&scratch).and_then(|m| m.modified()).ok();
-    let item = Item { path: scratch.clone(), name: full, is_dir: true, size: 0, mtime, mode: 0 };
+    let item = Item { path: scratch.clone(), name: full, is_dir: true, size: 0, mtime, created: None, accessed: None, mode: 0 };
     let res = rewrite(archive, opts, &|_, _| Ok(false), &|_| None, vec![item], progress, cancelled);
     let _ = fs::remove_dir(&scratch);
     let info = res?;

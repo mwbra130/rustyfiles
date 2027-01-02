@@ -428,6 +428,8 @@ pub(crate) fn write_stream(s: &mut crate::convert::Stream, part: &mut crate::Par
                     stream_big(&mut out, &mut w, s, &m.name, level, ctx)?;
                     q.written.push(w);
                 }
+                // folders wait behind the job in front with no data of their own: millions of them queued without bound
+                while q.waiting.len() > 4096 && q.put(&mut out, &done, &ready, &shown, ctx, true)? {}
             }
             while q.put(&mut out, &done, &ready, &shown, ctx, true)? {}
             Ok(())
@@ -748,6 +750,8 @@ mod tests {
                     is_dir: false,
                     size: if stale { *size } else { bytes.len() as u64 },
                     mtime: None,
+                    created: None,
+                    accessed: None,
                     mode: 0,
                 })
                 .collect()
