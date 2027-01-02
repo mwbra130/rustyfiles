@@ -38,6 +38,14 @@ fn damaged() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "damaged list of the pieces of a sparse file")
 }
 
+fn push_number(list: &mut Vec<u64>, n: u64) -> io::Result<()> {
+    if list.len() >= MOST * 2 {
+        return Err(damaged());
+    }
+    list.push(n);
+    Ok(())
+}
+
 fn number(digits: &[u8]) -> io::Result<u64> {
     let ok = !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
     std::str::from_utf8(digits).ok().filter(|_| ok).and_then(|s| s.parse().ok()).ok_or_else(damaged)
@@ -104,8 +112,14 @@ impl Holes {
                 b"GNU.sparse.major" => inside = number(v)? == 1,
                 b"GNU.sparse.name" => name = Some(v.to_vec()),
                 b"GNU.sparse.size" | b"GNU.sparse.realsize" => size = Some(number(v)?),
-                b"GNU.sparse.map" => list = Some(v.split(|b| *b == b',').filter(|n| !n.is_empty()).map(number).collect::<io::Result<Vec<u64>>>()?),
-                b"GNU.sparse.offset" | b"GNU.sparse.numbytes" => list.get_or_insert_default().push(number(v)?),
+                b"GNU.sparse.map" => {
+                    let mut numbers = Vec::new();
+                    for n in v.split(|b| *b == b',').filter(|n| !n.is_empty()) {
+                        push_number(&mut numbers, number(n)?)?;
+                    }
+                    list = Some(numbers);
+                }
+                b"GNU.sparse.offset" | b"GNU.sparse.numbytes" => push_number(list.get_or_insert_default(), number(v)?)?,
                 _ => {}
             }
         }
@@ -178,5 +192,18 @@ impl<R: Read> Read for Entry<'_, R> {
         };
         h.at += n as u64;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MOST, push_number};
+
+    #[test]
+    fn a_sparse_piece_list_stops_at_the_cap() {
+        let mut list = vec![0; MOST * 2 - 1];
+        assert!(push_number(&mut list, 1).is_ok());
+        assert!(push_number(&mut list, 1).is_err());
+        assert_eq!(list.len(), MOST * 2);
     }
 }

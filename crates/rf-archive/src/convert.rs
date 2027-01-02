@@ -219,13 +219,16 @@ impl Source {
                 }
                 r.map_err(own::map_err)?;
                 let same = own_copies(&sink.names, a.entries(), *rar)?;
-                let left_out = sink.left_out - same.len() as u64;
+                let left_out = sink.left_out.saturating_sub(same.len() as u64);
                 for left in turns(same) {
                     let mut again = CopySink { out: &mut sink, entries: a.entries(), left, now: Vec::new(), held: Vec::new(), stop, done: false };
                     let r = a.extract(&mut again);
                     let done = again.done;
                     if sink.gone {
                         return Ok(0);
+                    }
+                    if let Some(e) = sink.error.take() {
+                        return Err(e);
                     }
                     if !done {
                         r.map_err(own::map_err)?;
@@ -397,6 +400,10 @@ impl rarchive::Sink for CopySink<'_> {
         if self.now.is_empty() {
             return self.out.data(b);
         }
+        if (self.held.len() + b.len()) as u64 > HELD {
+            self.out.error = Some(own::damaged());
+            return Err(io::Error::other("stopped"));
+        }
         self.held.extend_from_slice(b);
         Ok(())
     }
@@ -544,7 +551,10 @@ fn tar_again(
                 continue;
             }
             let mut data = Vec::new();
-            e.read_to_end(&mut data).context(crate::tr::tr("Tar girdisi okunamadı"))?;
+            (&mut e).take(HELD + 1).read_to_end(&mut data).context(crate::tr::tr("Tar girdisi okunamadı"))?;
+            if data.len() as u64 > HELD {
+                return Err(own::damaged());
+            }
             for m in names {
                 each(m, &mut &data[..], &read)?;
             }

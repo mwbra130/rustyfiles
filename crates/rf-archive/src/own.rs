@@ -22,6 +22,11 @@ pub(crate) fn map_err(e: rarchive::Error) -> anyhow::Error {
     }
 }
 
+/// A member that sends more data than its header allowed for the place it is held in.
+pub(crate) fn damaged() -> anyhow::Error {
+    crate::too_big()
+}
+
 /// What went wrong, in the user's words, with what they can do about it.
 pub(crate) fn describe(e: &rarchive::Error) -> String {
     use rarchive::Error as E;
@@ -395,9 +400,20 @@ impl rarchive::Sink for DiskSink<'_> {
 
     fn data(&mut self, b: &[u8]) -> io::Result<()> {
         self.check_cancel()?;
+        let done = self.sh.done.fetch_add(b.len() as u64, Ordering::Relaxed) + b.len() as u64;
+        if done > self.sh.max {
+            return Err(self.fail(crate::too_big()));
+        }
         if let Some((_, to)) = self.link.as_mut() {
+            let held = (to.len() + b.len()) as u64;
+            if held > 0 && !links::fits(held) {
+                return Err(self.fail(damaged()));
+            }
             to.extend_from_slice(b);
         } else if let Some(s) = self.small.as_mut() {
+            if (s.data.len() + b.len()) as u64 > parwrite::SMALL {
+                return Err(self.fail(damaged()));
+            }
             s.data.extend_from_slice(b);
         } else if let Some(o) = self.open.as_mut() {
             if let Err(x) = o.w.write_all(b) {
@@ -405,10 +421,6 @@ impl rarchive::Sink for DiskSink<'_> {
                 return Err(self.fail(anyhow::Error::new(x).context(crate::tr::tr("Yazılamadı: {target}").replace("{target}", &target.to_string()))));
             }
             o.written += b.len() as u64;
-        }
-        let done = self.sh.done.fetch_add(b.len() as u64, Ordering::Relaxed) + b.len() as u64;
-        if done > self.sh.max {
-            return Err(self.fail(crate::too_big()));
         }
         Ok(())
     }
