@@ -51,6 +51,20 @@ static EFFECTIVE_CACHE: OnceLock<Mutex<HashMap<(String, bool), String>>> = OnceL
 static RESOLVED_CACHE: OnceLock<Mutex<HashMap<(String, String, u32), Option<PathBuf>>>> = OnceLock::new();
 /// Rasterized artwork. Cleared with the other caches when the pack or the OS appearance changes.
 static DECODE_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<RenderImage>>>>> = OnceLock::new();
+/// How many resolved paths and decoded pictures are kept before a cache starts over, the same
+/// cap the shared generic icons use: within one pack every distinct name and size otherwise
+/// stayed for the whole session, decoded raster included.
+const CACHE_LIMIT: usize = 4096;
+
+/// Puts `value` in a cache, starting the cache over when it is full: what is drawn again is
+/// resolved and decoded again, which is the cost the cache was saving, not a wrong picture.
+fn insert_capped<K: std::hash::Hash + Eq, V>(cache: &Mutex<HashMap<K, V>>, key: K, value: V) {
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
 /// The installed-pack list is read at most once per directory change, not on every Settings render.
 static PACKS_CACHE: OnceLock<Mutex<Option<(Option<SystemTime>, Vec<String>)>>> = OnceLock::new();
 
@@ -464,7 +478,7 @@ fn decode(path: &Path, px: u32) -> Option<Arc<RenderImage>> {
             })
         })
     };
-    cache.lock().unwrap().insert(key, img.clone());
+    insert_capped(cache, key, img.clone());
     img
 }
 
@@ -562,7 +576,7 @@ fn cached_path(key: (String, String, u32), lookup: impl FnOnce() -> Option<PathB
         return hit.clone();
     }
     let found = lookup();
-    cache.lock().unwrap().insert(key, found.clone());
+    insert_capped(cache, key, found.clone());
     found
 }
 
@@ -753,6 +767,21 @@ mod tests {
 
     /// 4x4, two frames: red for 100 ms, then blue for 250 ms.
     const APNG_HEX: &str = "89504e470d0a1a0a0000000d4948445200000004000000040806000000a9f19e7e000000086163544c0000000200000000f38d93700000001a6663544c0000000000000004000000040000000000000000006403e80000be7350fc0000001249444154789c63f8cfc0f01f1933902e00003c401fe1e08177b40000001a6663544c000000010000000400000004000000000000000000fa03e800004b362359000000156664415400000002789c636060f8ff1f15932c00001c601fe15b4a7d490000000049454e44ae426082";
+
+    #[test]
+    fn a_full_icon_cache_starts_over_instead_of_growing() {
+        let cache = Mutex::new(HashMap::new());
+        for i in 0..CACHE_LIMIT {
+            insert_capped(&cache, i, i);
+        }
+        assert_eq!(cache.lock().unwrap().len(), CACHE_LIMIT);
+        insert_capped(&cache, 0, 99);
+        assert_eq!(cache.lock().unwrap().len(), CACHE_LIMIT);
+        insert_capped(&cache, CACHE_LIMIT, CACHE_LIMIT);
+        let cache = cache.lock().unwrap();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&CACHE_LIMIT), Some(&CACHE_LIMIT));
+    }
 
     #[test]
     fn an_animated_png_keeps_its_frames_and_delays() {

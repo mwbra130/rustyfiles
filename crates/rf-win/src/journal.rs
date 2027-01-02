@@ -87,8 +87,10 @@ pub fn rewrite(path: &Path, records: &[Vec<String>]) -> std::io::Result<Writer> 
 }
 
 /// True while a writer has the journal open (its job is running, maybe in another process).
+/// Opened to read, without letting anyone write meanwhile: asked for writing, two looks at the same moment took each other for the
+/// writer, and an interrupted job was not asked about.
 pub fn in_use(path: &Path) -> bool {
-    OpenOptions::new().append(true).share_mode(FILE_SHARE_READ).open(path).is_err() && path.exists()
+    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).is_err() && path.exists()
 }
 
 #[cfg(test)]
@@ -99,6 +101,20 @@ mod tests {
         let d = std::env::temp_dir().join(format!("rf-journal-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&d);
         d
+    }
+
+    /// Two looks at the same moment do not take each other for a running job.
+    #[test]
+    fn a_look_is_not_taken_for_a_writer() {
+        let p = tmp("look");
+        drop(Writer::create(&p).unwrap());
+        let look = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&p).unwrap();
+        assert!(!in_use(&p));
+        drop(look);
+        let w = Writer::append(&p).unwrap();
+        assert!(in_use(&p), "a writer still is one");
+        drop(w);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

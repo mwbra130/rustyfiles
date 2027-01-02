@@ -13,7 +13,7 @@
 //! every file this cannot read goes the shell's way, as before.
 
 mod ahead;
-mod colour;
+pub(crate) mod colour;
 
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;

@@ -143,6 +143,10 @@ impl SubInfo {
     pub fn shown_name(&self) -> &'static str {
         self.name
     }
+
+    pub fn shown_blurb(&self) -> &'static str {
+        if self.sub == Sub::Updates && rf_win::portable::is_scoop() { "Scoop ile güncelleme, yenilikler" } else { self.blurb }
+    }
 }
 
 const fn s(sub: Sub, cat: Cat, icon: L, name: &'static str, blurb: &'static str, ready: bool) -> SubInfo {

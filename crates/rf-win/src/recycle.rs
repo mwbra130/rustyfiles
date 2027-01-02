@@ -231,7 +231,8 @@ pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel:
         if let Some(dir) = to.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match std::fs::rename(&from, &to) {
+        // (never over a file that took the old name since the check above: it goes to `taken` like one that was there before)
+        match crate::fileops::rename_no_replace(bin, orig) {
             Ok(()) => {
                 out.done.push((orig.clone(), bin.clone()));
                 if let Some(info) = info_record_of(bin) {

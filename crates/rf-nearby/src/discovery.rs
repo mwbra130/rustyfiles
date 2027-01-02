@@ -13,7 +13,7 @@ use crate::{Inner, LinkKind};
 pub const SERVICE: &str = "_rustyfiles._udp.local.";
 
 /// What a peer's advertisement says.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Seen {
     pub id: String,
     pub name: String,

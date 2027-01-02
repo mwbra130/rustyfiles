@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui::*;
 use parking_lot::Mutex;
+use rf_win::fileinfo::Dates;
 use rf_win::fileops::{Names, Transfer};
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,8 @@ pub enum UndoOp {
     Flattened { dir: PathBuf, rec: crate::ops::Flattened },
     /// One run of the folder organizer (all its moves, renames and recycled files).
     Organized { rec: crate::organizer::Record },
+    /// Created or modified dates changed in Properties: each item with what they were and what they became.
+    Dated { items: Vec<(PathBuf, Dates, Dates)> },
 }
 
 static HISTORY: Mutex<History> = Mutex::new(History { undo: Vec::new(), redo: Vec::new(), pending: None, begun: Drives(None), begun_born: Born(None), begun_at: 0, stuck: None, asking: false, changes: 0 });
@@ -494,6 +497,7 @@ impl Drives {
         match op {
             UndoOp::Renamed { from: p, .. } | UndoOp::RenamedAll { dir: p, .. } | UndoOp::Created { path: p } | UndoOp::Flattened { dir: p, .. } => add(p, true),
             UndoOp::CreatedAll { paths } => paths.iter().for_each(|p| add(p, true)),
+            UndoOp::Dated { items } => items.iter().for_each(|(p, ..)| add(p, true)),
             UndoOp::Transferred { pairs, .. } => pairs.iter().for_each(|(from, to)| {
                 add(from, false);
                 add(to, true);
@@ -612,6 +616,7 @@ fn label(op: &UndoOp) -> &'static str {
         UndoOp::Recycled { .. } => t!("Silme"),
         UndoOp::Flattened { .. } => t!("Klasörü düzleştirme"),
         UndoOp::Organized { .. } => t!("Düzenleme"),
+        UndoOp::Dated { .. } => t!("Tarih değişikliği"),
     }
 }
 
@@ -1495,6 +1500,26 @@ fn recycle_again(mut paths: Vec<PathBuf>, history: DeleteHistory, cx: &mut App) 
     .detach();
 }
 
+/// Puts the dates back (`undo`), or changes them once more. What cannot be reached any more is left out of the next Redo or Undo.
+fn date_again(items: Vec<(PathBuf, Dates, Dates)>, undo: bool, cx: &mut App) {
+    let mut replay = RenameReplay::default();
+    let title = format!("{}: {}", if undo { t!("Geri al") } else { t!("Yinele") }, t!("Tarih değişikliği"));
+    crate::status_center::start_with(cx, title, move |_| {
+        let (mut done, mut errors) = (Vec::new(), Vec::new());
+        for (path, was, now) in items {
+            match rf_win::fileinfo::set_dates(&path, if undo { was } else { now }) {
+                Ok(_) => done.push((path, was, now)),
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            }
+        }
+        if !done.is_empty() {
+            replay.renamed(UndoOp::Dated { items: done });
+        }
+        anyhow::ensure!(errors.is_empty(), errors.join("\n"));
+        Ok(true)
+    }, None);
+}
+
 fn undo_op(op: UndoOp, cx: &mut App) {
     match op {
         UndoOp::RenamedAll { dir, pairs } => rename_batch(t!("Geri alınıyor: yeniden adlandırma →"), dir, reversed(&pairs), cx),
@@ -1540,6 +1565,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
         }
         UndoOp::Flattened { dir, rec } => replay_flatten(t!("Geri alınıyor: düzleştirme →"), dir, rec, true, cx),
         UndoOp::Organized { rec } => crate::organizer::undo_run(rec, OrganizerReplay::keyboard(), None, cx),
+        UndoOp::Dated { items } => date_again(items, true, cx),
     }
 }
 
@@ -1565,5 +1591,6 @@ fn redo_op(op: UndoOp, cx: &mut App) {
         }
         UndoOp::Flattened { dir, rec } => replay_flatten(t!("Yineleniyor: düzleştirme →"), dir, rec, false, cx),
         UndoOp::Organized { rec } => crate::organizer::redo_run(rec, cx),
+        UndoOp::Dated { items } => date_again(items, false, cx),
     }
 }

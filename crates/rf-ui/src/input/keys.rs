@@ -12,6 +12,7 @@ gpui::actions!(rf_field, [NextField, PreviousField]);
 pub enum Edit {
     Copy, Cut, Paste, SelectAll, Undo, Redo, Escape, AddAbove, AddBelow,
     Delete { back: bool, word: bool },
+    CutOrDelete,
     Enter { secondary: bool, shift: bool },
     Move { key: &'static str, extend: bool },
 }
@@ -37,6 +38,9 @@ pub(crate) fn bindings() -> impl Iterator<Item = KeyBinding> {
         // Keep both Windows clipboard chords in the field instead of the file list (issue 2037).
         KeyBinding::new("ctrl-insert", Copy, field),
         KeyBinding::new("shift-insert", Paste, field),
+        // Undo's old key, as Shift+Delete below is Cut's (discussion 1179). Not on a Mac, where these two delete.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("alt-backspace", Undo, field),
         KeyBinding::new("ctrl-z", Undo, field),
         KeyBinding::new("ctrl-y", Redo, field),
         KeyBinding::new("ctrl-shift-z", Redo, field),
@@ -47,7 +51,7 @@ pub(crate) fn bindings() -> impl Iterator<Item = KeyBinding> {
     ].into_iter().flat_map(move |(key, shift, ctrl, back)| {
         [
             KeyBinding::new(key, Delete { back, word: false }, field),
-            KeyBinding::new(shift, Delete { back, word: false }, field),
+            KeyBinding::new(shift, if back || cfg!(target_os = "macos") { Delete { back, word: false } } else { CutOrDelete }, field),
             KeyBinding::new(ctrl, Delete { back, word: true }, field),
         ]
     });
@@ -125,6 +129,11 @@ impl InputState {
             }
             SelectAll => self.select_all(window, cx),
             Undo | Redo => self.history(*command == Redo, window, cx),
+            // Shift+Delete cuts what is selected. With nothing to cut it deletes the next character, and it never copies from a password.
+            CutOrDelete => {
+                let cuts = !self.masked && if self.value.extra.is_some() { !self.value.copied().is_empty() } else { !range.is_empty() };
+                self.command(if cuts { &Cut } else { &Delete { back: false, word: false } }, window, cx);
+            }
             Delete { back, word } => {
                 if self.value.extra.is_some() {
                     self.batch("", false, Some((back, word)), window, cx);

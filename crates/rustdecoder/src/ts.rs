@@ -1109,7 +1109,7 @@ pub(crate) fn build_tracks(es: Vec<Es>, packet: usize) -> Vec<Track> {
     let mut tracks = Vec::new();
     let mut seen_video = false;
     let mut seen_audio = false;
-    for e in es {
+    for mut e in es {
         let layout_for = |annexb: Option<bool>, e: &Es| Arc::new(Layout { packet, pid: e.pid, annexb, skip: e.skip.clone(), raw: e.raw.clone() });
         let mut t = Track {
             id: e.pid as u32,
@@ -1143,15 +1143,15 @@ pub(crate) fn build_tracks(es: Vec<Es>, packet: usize) -> Vec<Track> {
                 } else {
                     log::warn!("transport stream: no usable parameter sets on PID {}", e.pid);
                 }
-                t.samples = e.samples.clone();
                 t.storage = Storage::Ts(layout_for(Some(hevc), &e));
+                t.samples = std::mem::take(&mut e.samples);
             }
             Format::Mpeg2Video => {
                 t.kind = Kind::Video;
                 t.fourcc = *b"mpg2";
                 (t.width, t.height) = e.mpeg2_size;
-                t.samples = e.samples.clone();
                 t.storage = Storage::Ts(layout_for(None, &e));
+                t.samples = std::mem::take(&mut e.samples);
             }
             Format::Lpcm | Format::DvdLpcm => {
                 if let Some((rate, ch, bits)) = e.lpcm {
@@ -1162,8 +1162,8 @@ pub(crate) fn build_tracks(es: Vec<Es>, packet: usize) -> Vec<Track> {
                     t.timescale = rate;
                     t.sample_rate = rate;
                     t.channels = ch;
-                    t.samples = e.samples.clone();
                     t.storage = Storage::Ts(layout_for(None, &e));
+                    t.samples = std::mem::take(&mut e.samples);
                 } else {
                     t.kind = Kind::Audio;
                 }
@@ -1185,8 +1185,8 @@ pub(crate) fn build_tracks(es: Vec<Es>, packet: usize) -> Vec<Track> {
                         _ if f.info == 1 => (*b".mp3", Codec::Mp3),
                         _ => (*b"mp2 ", Codec::Other),
                     };
-                    t.samples = e.samples.clone();
                     t.storage = Storage::Ts(layout_for(None, &e));
+                    t.samples = std::mem::take(&mut e.samples);
                 }
             }
             Format::Latm => {

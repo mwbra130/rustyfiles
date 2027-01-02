@@ -99,16 +99,22 @@ impl Suggestions {
         let mut seen = std::collections::HashSet::new();
         used.sort_unstable_by(|a, b| b.cmp(a));
         shortcuts.sort_unstable_by(|a, b| b.cmp(a));
+        // The app list is indexed once: by id for the used entries, and by lowercased name for the shortcuts, where a name
+        // two apps share maps to nothing, as the scan that found a second match skipped it. Each name is lowercased once,
+        // not once per shortcut it is compared against.
+        let by_id: std::collections::HashMap<&str, &AppEntry> = apps.iter().map(|a| (a.id.as_str(), a)).collect();
+        let mut by_name: std::collections::HashMap<String, Option<&AppEntry>> = std::collections::HashMap::new();
+        for app in apps {
+            by_name.entry(app.name.to_lowercase()).and_modify(|found| *found = None).or_insert(Some(app));
+        }
         let recent = used.into_iter().filter_map(|(_, id)| {
-            let app = apps.iter().find(|a| a.id == id)?;
+            let app = *by_id.get(id.as_str())?;
             seen.insert(app.name.to_lowercase()).then(|| app.clone())
         }).take(8).collect();
         let added = shortcuts.into_iter().filter_map(|(_, name)| {
             let name = name.to_lowercase();
             if !seen.insert(name.clone()) { return None; }
-            let mut found = apps.iter().filter(|a| a.name.to_lowercase() == name);
-            let app = found.next()?;
-            found.next().is_none().then(|| app.clone())
+            (*by_name.get(&name)?).map(|app| app.clone())
         }).take(4).collect();
         Self { recent, added }
     }

@@ -64,7 +64,7 @@ fn running_file_names() -> std::collections::HashSet<String> {
     out
 }
 
-fn users_of(capability: &str) -> Vec<String> {
+fn users_of(capability: &str, running: &mut Option<std::collections::HashSet<String>>) -> Vec<String> {
     let path = format!(r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\{capability}");
     let Ok(root) = windows_registry::CURRENT_USER.open(&path) else { return Vec::new() };
     let using = |key: &windows_registry::Key| is_in_use(key.get_u64("LastUsedTimeStart").unwrap_or(0), key.get_u64("LastUsedTimeStop").unwrap_or(1));
@@ -77,7 +77,6 @@ fn users_of(capability: &str) -> Vec<String> {
     let Ok(names) = root.keys() else { return Vec::new() };
     // A program that ended without Windows writing its stop (it crashed, or was killed) keeps "in use" in the store for good: the
     // Control Centre then said "Microphone: Discord" with no Discord running (issue 2746). A classic program counts only while it runs.
-    let mut running: Option<std::collections::HashSet<String>> = None;
     for name in names {
         let Ok(key) = root.open(&name) else { continue };
         if name == "NonPackaged" {
@@ -96,7 +95,9 @@ fn users_of(capability: &str) -> Vec<String> {
 
 /// Reads who is using the microphone and the camera now. A few registry reads: off the interface's thread.
 pub fn read() -> InUse {
-    InUse { microphone: users_of("microphone"), camera: users_of("webcam") }
+    // one process snapshot for both capabilities: a program using microphone and camera took it twice
+    let mut running = None;
+    InUse { microphone: users_of("microphone", &mut running), camera: users_of("webcam", &mut running) }
 }
 
 #[cfg(test)]

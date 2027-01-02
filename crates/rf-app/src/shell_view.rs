@@ -161,7 +161,7 @@ pub fn copy_ftp(cx: &mut gpui::App, items: Vec<(String, bool)>, cut: bool) {
             match rf_win::remote::download_checked(url, *is_dir, &dest, &stop) {
                 Ok(f) => {
                     if f.left_out.is_empty() {
-                        whole.push((url.clone(), *is_dir));
+                        whole.push((url.clone(), *is_dir, f.seen));
                     }
                     not_here.extend(f.left_out);
                     fetched.push(url.clone());
@@ -220,9 +220,13 @@ pub fn copy_ftp(cx: &mut gpui::App, items: Vec<(String, bool)>, cut: bool) {
                     if flag.load(Ordering::SeqCst) {
                         return Ok(());
                     }
-                    for (url, is_dir) in &whole {
-                        rf_win::remote::delete(url, *is_dir)?;
+                    // (only what came down goes: the paste can be an hour after the cut, and a file somebody put into the folder
+                    // meanwhile was deleted without ever having been copied)
+                    let mut stayed = Vec::new();
+                    for (url, is_dir, seen) in &whole {
+                        stayed.extend(rf_win::remote::delete_seen(url, *is_dir, seen)?);
                     }
+                    anyhow::ensure!(stayed.is_empty(), "{} {}", t!("Not copied, left on the server:"), stayed.join(", "));
                     Ok(())
                 });
                 server_cuts().lock().unwrap().retain(|c| c.copies != copies);
@@ -301,14 +305,20 @@ fn delete_once_moved(copies: Vec<PathBuf>, ours: u32, delete_originals: impl FnO
     let _ = std::fs::remove_file(&mark);
 }
 
+/// The disk says there is nothing at `p`. An item that cannot be asked about (access refused, a drive that does not answer) is not
+/// gone: taken for pasted, it had its original deleted.
+fn is_gone(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 fn wait_for_paste(copies: &[PathBuf], ours: u32, mark: &Path, delete_originals: impl FnOnce() -> anyhow::Result<()>) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(3600);
     while std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_secs(2));
-        if copies.iter().all(|p| !p.exists()) {
+        if copies.iter().all(|p| is_gone(p)) {
             // (a clean still under way may not have come to the mark yet)
             std::thread::sleep(std::time::Duration::from_secs(1));
-            if !mark.exists() {
+            if std::fs::symlink_metadata(mark).is_err() {
                 log::warn!("move: the originals stay, the copies were cleaned up and not pasted");
                 return;
             }
