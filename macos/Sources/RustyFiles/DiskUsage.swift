@@ -388,6 +388,7 @@ final class DiskList: HoverView {
 /// The treemap.
 @MainActor
 final class DiskMap: HoverView {
+    private static let colours: [NSColor] = [.systemBlue, .systemTeal, .systemIndigo, .systemPurple, .systemGreen, .systemOrange, .systemPink, .systemYellow]
     weak var owner: DiskUsageView?
     private var cells: [(rect: NSRect, item: DiskItem, head: Bool)] = []
     private var laidFor: NSSize = .zero
@@ -402,7 +403,7 @@ final class DiskMap: HoverView {
             laidVersion = owner.version
         }
         let hotItem = hoverPoint.flatMap { pt in cells.last { $0.rect.contains(pt) } }?.item.id
-        let colours: [NSColor] = [.systemBlue, .systemTeal, .systemIndigo, .systemPurple, .systemGreen, .systemOrange, .systemPink, .systemYellow]
+        let colours = Self.colours
         let depth = cells.first?.item.id.count ?? 0
         for c in cells {
             // by the item's place in its folder, not its rank: ranks change during the walk
@@ -415,11 +416,11 @@ final class DiskMap: HoverView {
                 fill = base.withAlphaComponent(c.item.isDir ? (p.dark ? 0.55 : 0.45) : (p.dark ? 0.38 : 0.3))
             }
             Draw.roundedRect(r, radius: 3, fill: hotItem == c.item.id ? fill.blended(withFraction: 0.25, of: .white) ?? fill : fill)
-            let label = DiskUsageView.name(c.item)
+            // A name is only made when the cell is big enough to show it.
             if c.head {
-                Draw.text("\(label)  \(formatSize(bytes: c.item.size))", in: NSRect(x: r.minX + 6, y: r.minY + 1, width: r.width - 12, height: 16), font: Metrics.textXsSemibold, color: p.text)
+                Draw.text("\(DiskUsageView.name(c.item))  \(formatSize(bytes: c.item.size))", in: NSRect(x: r.minX + 6, y: r.minY + 1, width: r.width - 12, height: 16), font: Metrics.textXsSemibold, color: p.text)
             } else if r.width > 50 && r.height > 22 {
-                Draw.text(label, in: NSRect(x: r.minX + 5, y: r.minY + 3, width: r.width - 10, height: 15), font: Metrics.textXs, color: p.text)
+                Draw.text(DiskUsageView.name(c.item), in: NSRect(x: r.minX + 5, y: r.minY + 3, width: r.width - 10, height: 15), font: Metrics.textXs, color: p.text)
                 if r.height > 38 {
                     Draw.text(formatSize(bytes: c.item.size), in: NSRect(x: r.minX + 5, y: r.minY + 18, width: r.width - 10, height: 15), font: Metrics.textXs, color: p.textSecondary)
                 }

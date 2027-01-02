@@ -58,6 +58,7 @@ final class BreadcrumbView: HoverView {
             u = URL(fileURLWithPath: up, isDirectory: true)
         }
         let trail = Array(result.reversed())
+        if segmentsCache.count >= 2000 { segmentsCache.removeAll() }
         segmentsCache[key] = trail
         return trail
     }

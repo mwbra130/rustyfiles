@@ -54,7 +54,10 @@ enum ArchiveStore {
     }
 
     static func cached(_ url: URL) -> Archive? { archives[key(url)] }
-    static func store(_ archive: Archive, for url: URL) { archives[key(url)] = archive }
+    static func store(_ archive: Archive, for url: URL) {
+        if archives.count >= 64 { archives.removeAll() }
+        archives[key(url)] = archive
+    }
     static func password(for url: URL) -> String? { passwords[url.path] }
     static func setPassword(_ pw: String, for url: URL) { passwords[url.path] = pw }
 
