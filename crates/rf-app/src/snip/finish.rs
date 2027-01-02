@@ -59,10 +59,10 @@ pub fn process(parts: &[Part<'_>], region: Rect, save_dir: Option<&Path>, clip: 
         return Made { outcome: Outcome { size: None, copied: Err("the region could not be cut".into()), saved: None, has_png: false }, png: None };
     };
     let size = (frame.width, frame.height);
-    let formats = Formats::of(&frame);
+    let mut formats = Formats::of(&frame);
     drop(frame);
     let copied = write(clip, &formats);
-    let png = (!formats.png.is_empty()).then(|| Arc::new(formats.png.clone()));
+    let png = (!formats.png.is_empty()).then(|| Arc::new(std::mem::take(&mut formats.png)));
     let saved = match (save_dir, &png) {
         // (the folder goes with the error: "the system cannot find the file specified" alone said nothing of where, Discord 2026-12-20)
         (Some(dir), Some(png)) => Some(save_png(dir, png, &stem(), now).map_err(|e| format!("{}: {e}", dir.display()))),

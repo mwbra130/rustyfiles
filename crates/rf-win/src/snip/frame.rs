@@ -16,11 +16,7 @@ pub struct Frame {
 impl Frame {
     /// A frame of one colour (opaque black for the gaps of a cut).
     pub fn filled(width: u32, height: u32, bgra: [u8; 4]) -> Frame {
-        let mut v = Vec::with_capacity(width as usize * height as usize * 4);
-        for _ in 0..width as usize * height as usize {
-            v.extend_from_slice(&bgra);
-        }
-        Frame { width, height, bgra: v }
+        Frame { width, height, bgra: bgra.repeat(width as usize * height as usize) }
     }
 
     /// Whether the buffer is the size the width and the height say.
@@ -71,6 +67,16 @@ pub fn crop_parts(parts: &[Part<'_>], region: Rect) -> Option<Frame> {
         return None;
     }
     let w = region.width() as usize;
+    // a region one monitor covers whole needs no black under it: its rows are the picture
+    if let Some(p) = parts.iter().find(|p| p.rect.intersect(&region) == region) {
+        let run = w * 4;
+        let mut bgra: Vec<u8> = Vec::with_capacity(run * region.height() as usize);
+        for y in region.top..region.bottom {
+            let src = ((y - p.rect.top) as usize * p.width as usize + (region.left - p.rect.left) as usize) * 4;
+            bgra.extend_from_slice(&p.bgra[src..src + run]);
+        }
+        return Some(Frame { width: region.width() as u32, height: region.height() as u32, bgra });
+    }
     let mut out = Frame::filled(region.width() as u32, region.height() as u32, [0, 0, 0, 255]);
     for p in parts {
         let cut = p.rect.intersect(&region);

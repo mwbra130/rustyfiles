@@ -189,6 +189,11 @@ fn visible_bounds(hwnd: HWND) -> Option<Rect> {
 unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
     let out = unsafe { &mut *(data.0 as *mut Vec<Win>) };
     unsafe {
+        // invisible and minimized windows are refused whatever else they are: ask that first, before
+        // the DWM, class name and bounds reads every top level window used to pay
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, size_of::<u32>() as u32);
         let mut class = [0u16; 64];
@@ -197,8 +202,8 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         let Some(rect) = visible_bounds(hwnd) else { return BOOL(1) };
         let probe = Probe {
-            visible: IsWindowVisible(hwnd).as_bool(),
-            minimized: IsIconic(hwnd).as_bool(),
+            visible: true,
+            minimized: false,
             cloaked: cloaked != 0,
             tool_window: ex & WS_EX_TOOLWINDOW.0 != 0,
             no_activate: ex & WS_EX_NOACTIVATE.0 != 0,
