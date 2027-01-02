@@ -13893,7 +13893,7 @@ impl FolderView {
                     let plain = if names_only {
                         Self::name_target(plain, vi, ei, false, hover_select, hand, cx)
                     } else { plain.into_any_element() };
-                    if arriving.iter().any(|n| n.eq_ignore_ascii_case(&e.name)) {
+                    if arriving.contains(&e.name) {
                         // still being written into: an arrow that breathes beside the name, until the transfer is over
                         h_flex()
                             .min_w_0()

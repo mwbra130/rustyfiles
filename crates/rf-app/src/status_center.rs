@@ -1264,8 +1264,45 @@ fn paste_virtual_as(
 /// The folders copies and moves are writing into right now, with when each began (see [`still_arriving`]) and the names of the
 /// items they bring (see [`arriving_names_in`]).
 #[allow(clippy::type_complexity)]
-static ARRIVING: std::sync::Mutex<Vec<(u64, std::path::PathBuf, std::time::SystemTime, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+static ARRIVING: std::sync::Mutex<Vec<(u64, std::path::PathBuf, std::time::SystemTime, Arc<ArrivingSet>)>> = std::sync::Mutex::new(Vec::new());
 static ARRIVING_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The names one transfer brings, ready to test a row's name against. A handful stays a list the rows scan; more than that is
+/// folded into a set once, when the transfer starts, instead of every row scanning every name on every frame the copy runs.
+/// Folding ASCII letters only is exactly `eq_ignore_ascii_case`: it leaves every other byte as it is, so a non-ASCII name
+/// still matches only itself (Ä does not match ä), the same as the scan.
+struct ArrivingSet {
+    names: Vec<String>,
+    folded: Option<HashSet<String>>,
+}
+impl ArrivingSet {
+    fn new(names: Vec<String>) -> Self {
+        if names.len() > 32 {
+            Self { names: Vec::new(), folded: Some(names.iter().map(|n| n.to_ascii_lowercase()).collect()) }
+        } else {
+            Self { names, folded: None }
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        match &self.folded {
+            Some(folded) if name.bytes().any(|b| b.is_ascii_uppercase()) => folded.contains(&name.to_ascii_lowercase()),
+            Some(folded) => folded.contains(name),
+            None => self.names.iter().any(|n| n.eq_ignore_ascii_case(name)),
+        }
+    }
+}
+
+/// The names copies and moves are writing into one folder right now (see [`arriving_names_in`]): shared with the transfers, so
+/// asking costs a clone per transfer, never one per name.
+#[derive(Default)]
+pub struct ArrivingNames(Vec<Arc<ArrivingSet>>);
+impl ArrivingNames {
+    /// Whether an item of this name is still arriving.
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.iter().any(|set| set.contains(name))
+    }
+}
 
 /// Holds a destination in [`ARRIVING`] for as long as its transfer runs.
 struct Arriving(u64);
@@ -1274,7 +1311,7 @@ impl Arriving {
     fn bringing(dest: &std::path::Path, sources: &[std::path::PathBuf]) -> Self {
         let id = ARRIVING_NEXT.fetch_add(1, Ordering::Relaxed);
         let names = sources.iter().filter_map(|s| s.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
-        ARRIVING.lock().unwrap().push((id, dest.to_path_buf(), std::time::SystemTime::now(), names));
+        ARRIVING.lock().unwrap().push((id, dest.to_path_buf(), std::time::SystemTime::now(), Arc::new(ArrivingSet::new(names))));
         Arriving(id)
     }
 }
@@ -1286,9 +1323,9 @@ impl Drop for Arriving {
 
 /// The names of the items copies and moves are writing into `dir` right now (a folder copied in is listed while its files still
 /// arrive): the list marks them (Discord, 2026-12-01: "mark a folder that's still being copied into"). Empty, without a lock held
-/// long, when nothing is being written there.
-pub fn arriving_names_in(dir: &std::path::Path) -> Vec<String> {
-    ARRIVING.lock().unwrap().iter().filter(|(_, d, _, _)| d.as_path() == dir).flat_map(|(_, _, _, n)| n.iter().cloned()).collect()
+/// long, when nothing is being written there; the names themselves are shared, not cloned, so asking every frame is cheap.
+pub fn arriving_names_in(dir: &std::path::Path) -> ArrivingNames {
+    ArrivingNames(ARRIVING.lock().unwrap().iter().filter(|(_, d, _, _)| d.as_path() == dir).map(|(_, _, _, n)| n.clone()).collect())
 }
 
 /// Whether `item` is still being written by a copy or move that runs now: it sits directly in that transfer's destination and was
@@ -3669,6 +3706,28 @@ mod tests {
         drop(job);
         assert!(!super::still_arriving(&new), "the copy is over");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arriving_names_match_as_the_scan_did_and_go_away_with_the_copy() {
+        // a handful (the scan) and a large set (folded once) answer the same, ASCII case aside and non-ASCII exact
+        let small = super::ArrivingSet::new(vec!["Photo.jpg".into(), "Änderung.txt".into()]);
+        assert!(small.contains("PHOTO.JPG") && small.contains("Änderung.txt"));
+        assert!(!small.contains("änderung.txt") && !small.contains("other.jpg"));
+        let mut names: Vec<String> = (0..100).map(|i| format!("photo_{i:05}.jpg")).collect();
+        names.push("Änderung.txt".into());
+        names.push("\u{212A}elvin.txt".into());
+        let large = super::ArrivingSet::new(names);
+        assert!(large.contains("PHOTO_00042.JPG") && large.contains("Änderung.txt") && large.contains("\u{212A}ELVIN.txt"));
+        assert!(!large.contains("änderung.txt") && !large.contains("kelvin.txt") && !large.contains("photo_00100.jpg"));
+        // the mark is there while the copy runs, only in its folder, and gone when it ends
+        let dir = std::env::temp_dir().join(format!("rf-arriving-names-{}", std::process::id()));
+        let sources = vec![std::path::PathBuf::from("src").join("Photo.jpg")];
+        let job = super::Arriving::bringing(&dir, &sources);
+        assert!(super::arriving_names_in(&dir).contains("photo.jpg"));
+        assert!(!super::arriving_names_in(&std::env::temp_dir()).contains("photo.jpg"));
+        drop(job);
+        assert!(!super::arriving_names_in(&dir).contains("photo.jpg"), "the copy is over");
     }
 
     fn op(id: u64, title: &str, phase: OpPhase, done: u32, total: u32) -> OpState {
