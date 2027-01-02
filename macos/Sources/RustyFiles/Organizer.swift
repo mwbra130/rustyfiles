@@ -138,8 +138,9 @@ enum Organizer {
                         // the engine never overwrites; if something took the name since, skip it
                         guard !fm.fileExists(atPath: dst.path) else { continue }
                         let folder = dst.deletingLastPathComponent()
-                        if madeFolders.insert(folder.path).inserted {
+                        if !madeFolders.contains(folder.path) {
                             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                            madeFolders.insert(folder.path)
                         }
                         try fm.moveItem(at: src, to: dst)
                         undo.append(.moves([(from: dst, to: src)]))
