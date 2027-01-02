@@ -27,15 +27,10 @@ impl Rect {
     }
 }
 
-/// Worst aspect ratio (>= 1) of a row of areas laid along a side of length `side`.
-fn worst(row: &[f64], sum: f64, side: f64) -> f64 {
+/// Worst aspect ratio (>= 1) of a row of areas laid along a side of length `side`, from the row's smallest and largest area.
+fn worst(min: f64, max: f64, sum: f64, side: f64) -> f64 {
     if sum <= 0.0 || side <= 0.0 {
         return f64::MAX;
-    }
-    let (mut min, mut max) = (f64::MAX, 0.0f64);
-    for &a in row {
-        min = min.min(a);
-        max = max.max(a);
     }
     let s2 = side * side;
     ((s2 * max) / (sum * sum)).max((sum * sum) / (s2 * min))
@@ -62,10 +57,18 @@ pub fn squarify(weights: &[u64], bounds: Rect) -> Vec<Rect> {
         let side = w.min(h);
         let mut j = i + 1;
         let mut sum = areas[i];
+        // the row only grows, so its smallest and largest area and its current worst are kept, not rescanned per candidate
+        let (mut min, mut max) = (areas[i], areas[i]);
+        let mut row_worst = worst(min, max, sum, side);
         while j < n {
             let next = sum + areas[j];
-            if worst(&areas[i..=j], next, side) <= worst(&areas[i..j], sum, side) {
+            let (next_min, next_max) = (min.min(areas[j]), max.max(areas[j]));
+            let next_worst = worst(next_min, next_max, next, side);
+            if next_worst <= row_worst {
                 sum = next;
+                min = next_min;
+                max = next_max;
+                row_worst = next_worst;
                 j += 1;
             } else {
                 break;

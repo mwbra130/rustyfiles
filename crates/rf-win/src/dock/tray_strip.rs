@@ -23,14 +23,28 @@ pub const CELL: f32 = 24.0;
 /// A cell's width in the compact tray: the 16 px picture and one px on each side (issue 34, with a picture of Windows' tray under a
 /// mod that sets "Tray icon width: 18": "Been using these mod and it makes tray compact").
 pub const CELL_COMPACT: f32 = 18.0;
+/// A cell's width with wider tray spacing (issue 7357): more breathing room between the 16 px pictures.
+pub const CELL_WIDE: f32 = 30.0;
 
 /// Whether the tray is compact (Settings > Dock). One strip in one process: the app sets it when it reads its settings
 /// ([`set_compact`]) and everything that places a cell asks [`cell_w`].
 static COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A cell's width for the setting.
 pub const fn cell_width_for(compact: bool) -> f32 {
     if compact { CELL_COMPACT } else { CELL }
+}
+
+/// A cell's width for both compact and wide tray settings (issue 7357). Compact takes precedence when both are set.
+pub const fn cell_width_for_spacing(compact: bool, wide: bool) -> f32 {
+    if compact {
+        CELL_COMPACT
+    } else if wide {
+        CELL_WIDE
+    } else {
+        CELL
+    }
 }
 
 /// Sets the compact tray on or off. True when that changed something (the strip has to be laid out again).
@@ -38,9 +52,17 @@ pub fn set_compact(on: bool) -> bool {
     COMPACT.swap(on, std::sync::atomic::Ordering::Relaxed) != on
 }
 
+/// Sets wider tray icon spacing on or off (issue 7357). True when that changed something.
+pub fn set_wide(on: bool) -> bool {
+    WIDE.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+}
+
 /// A cell's width now, logical px.
 pub fn cell_w() -> f32 {
-    cell_width_for(COMPACT.load(std::sync::atomic::Ordering::Relaxed))
+    cell_width_for_spacing(
+        COMPACT.load(std::sync::atomic::Ordering::Relaxed),
+        WIDE.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 // Two rows (issue 34: "compact is too small on a wide screen", two rows at the normal size, as Windows 7's taller taskbar had): the
@@ -455,6 +477,10 @@ mod picture_size_tests {
         // (what the same room holds: a third more icons)
         let room = 240.0 - super::CHEVRON_W;
         assert_eq!(((room / super::CELL) as usize, (room / super::CELL_COMPACT) as usize), (9, 12));
+        assert_eq!(super::cell_width_for_spacing(false, false), super::CELL);
+        assert_eq!(super::cell_width_for_spacing(false, true), super::CELL_WIDE);
+        assert_eq!(super::cell_width_for_spacing(true, true), super::CELL_COMPACT);
+        assert!(super::CELL_WIDE > super::CELL);
     }
 
     #[test]

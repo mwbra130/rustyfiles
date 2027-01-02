@@ -483,8 +483,8 @@ fn load_text(left: &Path, right: &Path, cancelled: &AtomicBool) -> Option<Loaded
     };
     let diff = filediff::diff_lines(&l.all(), &r.all(), &|| cancelled.load(Ordering::Relaxed))?;
     let identical = diff.is_same() && same_bytes(left, right, cancelled).unwrap_or(false);
-    let width = |s: &Side| s.lines.iter().map(|r| s.text[r.clone()].chars().count()).max().unwrap_or(0);
-    let cols = width(&l).max(width(&r)).min(LINE_CUT);
+    let cols = widest_line(l.lines.iter().map(|r| &l.text[r.clone()]))
+        .max(widest_line(r.lines.iter().map(|line| &r.text[line.clone()])));
     Some(Loaded::Text(Box::new(Texts { left: l, right: r, diff, identical, cols })))
 }
 
@@ -594,12 +594,29 @@ impl Washes {
     }
 }
 
+/// The widest line in characters, capped at the cut: a line no longer in bytes than the best so
+/// far cannot beat it, and counting stops at the cap.
+fn widest_line<'a>(lines: impl Iterator<Item = &'a str>) -> usize {
+    let mut best = 0;
+    for line in lines {
+        if line.len() <= best {
+            continue;
+        }
+        best = best.max(line.chars().take(LINE_CUT).count());
+        if best == LINE_CUT {
+            break;
+        }
+    }
+    best
+}
+
 /// A line as drawn: tabs as four spaces, cut when very long; `span` follows.
 fn shown_line(line: &str, span: Option<Range<usize>>) -> (String, Option<Range<usize>>) {
     let mut line = line;
-    if line.chars().count() > LINE_CUT {
-        let cut = line.char_indices().nth(LINE_CUT).map_or(line.len(), |(i, _)| i);
-        line = &line[..cut];
+    if line.len() > LINE_CUT {
+        if let Some((cut, _)) = line.char_indices().nth(LINE_CUT) {
+            line = &line[..cut];
+        }
     }
     let span = span.map(|r| r.start.min(line.len())..r.end.min(line.len()));
     let (text, spans) = super::text::expand_tabs(line, &span.into_iter().map(|r| (r, 0)).collect::<Vec<_>>());
@@ -948,9 +965,26 @@ mod tests {
         let (line, span) = shown_line("\tx = 1", Some(5..6));
         assert_eq!(line, "    x = 1");
         assert_eq!(&line[span.unwrap()], "1");
+        // exactly at the cut nothing is dropped, one character past it is
+        let exact = "é".repeat(super::LINE_CUT);
+        assert_eq!(shown_line(&exact, None).0, exact);
+        assert_eq!(shown_line(&format!("{exact}x"), None).0, exact);
         let long = "é".repeat(super::LINE_CUT + 10);
         let (line, span) = shown_line(&long, Some(0..long.len()));
         assert_eq!(line.chars().count(), super::LINE_CUT);
         assert_eq!(span.unwrap(), 0..line.len());
+    }
+
+    #[test]
+    fn the_widest_line_stops_at_the_cut() {
+        assert_eq!(super::widest_line(["", "abc", "éé"].into_iter()), 3);
+        let exact = "é".repeat(super::LINE_CUT);
+        assert_eq!(super::widest_line([exact.as_str()].into_iter()), super::LINE_CUT);
+        let over = "é".repeat(super::LINE_CUT + 500);
+        assert_eq!(super::widest_line(["short", over.as_str(), "x"].into_iter()), super::LINE_CUT);
+        // many bytes but few characters cannot beat a wider line
+        let wide_bytes = "é".repeat(100);
+        let plain = "a".repeat(150);
+        assert_eq!(super::widest_line([plain.as_str(), wide_bytes.as_str()].into_iter()), 150);
     }
 }

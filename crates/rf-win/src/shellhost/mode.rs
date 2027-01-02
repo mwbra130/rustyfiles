@@ -109,11 +109,23 @@ pub fn owner_of(hwnd: isize) -> Owner {
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
     use windows::core::PWSTR;
     let h = HWND(hwnd as *mut _);
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    // the same window of the same process has the same class and image for its whole life, and this is
+    // asked every second while the taskbar is hidden: the last answer is kept for that pair. A different
+    // window or process misses and is read in full, as before.
+    static LAST: std::sync::Mutex<Option<(isize, u32, Owner)>> = std::sync::Mutex::new(None);
+    if pid != 0
+        && let Ok(last) = LAST.lock()
+        && let Some((h0, p0, owner)) = &*last
+        && *h0 == hwnd
+        && *p0 == pid
+    {
+        return owner.clone();
+    }
     let mut class = [0u16; 128];
     let n = unsafe { GetClassNameW(h, &mut class) };
     let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     let mut path: Option<String> = None;
     if pid != 0
         && let Ok(p) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
@@ -126,7 +138,14 @@ pub fn owner_of(hwnd: isize) -> Owner {
         let _ = unsafe { CloseHandle(p) };
     }
     let program = path.as_deref().and_then(|p| PathBuf::from(p).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
-    Owner { class, program, path, pid, own_process: pid != 0 && pid == unsafe { GetCurrentProcessId() } }
+    let owner = Owner { class, program, path, pid, own_process: pid != 0 && pid == unsafe { GetCurrentProcessId() } };
+    // (one whose program could not be read is not kept: it is asked again, not taken for somebody else's for good)
+    if owner.path.is_some()
+        && let Ok(mut last) = LAST.lock()
+    {
+        *last = Some((hwnd, pid, owner.clone()));
+    }
+    owner
 }
 
 /// Hides ShellAppRuntime's desktop window when it owns the shell window and shows it: a `Progman` over every monitor that draws no

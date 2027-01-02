@@ -36,8 +36,15 @@ use crate::wide::{long_path, wide};
 
 /// Formats we can rotate. Windows reads WebP and icons but has no encoder for either, so a turned one could not be written back.
 pub fn can_rotate(p: &Path) -> bool {
-    let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    matches!(e.as_str(), "jpg" | "jpeg" | "jfif" | "jpe" | "png" | "bmp" | "tif" | "tiff" | "gif" | "heic")
+    p.file_name().is_some_and(can_rotate_name)
+}
+
+/// [`can_rotate`] told by the file name alone, without building the path or
+/// lowercasing the extension: the command bar asks it on every frame.
+pub fn can_rotate_name(name: &std::ffi::OsStr) -> bool {
+    Path::new(name).extension().is_some_and(|e| {
+        ["jpg", "jpeg", "jfif", "jpe", "png", "bmp", "tif", "tiff", "gif", "heic"].iter().any(|known| e.eq_ignore_ascii_case(known))
+    })
 }
 
 fn uses_orientation_tag(p: &Path) -> bool {

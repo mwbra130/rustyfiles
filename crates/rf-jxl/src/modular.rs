@@ -130,6 +130,7 @@ fn clamped_gradient(l: i32, t: i32, tl: i32) -> i32 {
 /// Codes the channels of one stream: for each pixel the residual of the tree's prediction, as a token whose context
 /// is the leaf. `stream` is the frame's number for the stream (the tree's second property).
 pub fn encode_channels(chans: &[Chan], stream: u32, tree: &Tree, out: &mut Vec<Token>) {
+    out.reserve(chans.iter().map(|ch| ch.w * ch.h).sum());
     for (ci, ch) in chans.iter().enumerate() {
         let (w, h) = (ch.w, ch.h);
         let mut props = [0i32; 16];
@@ -187,14 +188,47 @@ pub fn encode_channels(chans: &[Chan], stream: u32, tree: &Tree, out: &mut Vec<T
     }
 }
 
-/// One channel that is coded with a single leaf of the tree (the gradient predictor, one distribution), without the
-/// work of evaluating the tree for every pixel.
-pub fn encode_gradient(ch: &Chan, pred: u8, id: u32, out: &mut Vec<Token>) {
+/// A channel of one repeated value, coded with the gradient predictor: the first pixel is the value itself
+/// (predicted from the zero at its left) and every pixel after it is predicted exactly, so the rest are zeros.
+/// The same tokens the gradient coding makes for such a channel, without building it.
+pub fn encode_constant(w: usize, h: usize, value: i32, id: u32, out: &mut Vec<Token>) {
+    if w * h == 0 {
+        return;
+    }
+    out.reserve(w * h);
+    out.push(Token { ctx: id, val: pack_signed(value) });
+    out.resize(out.len() + w * h - 1, Token { ctx: id, val: pack_signed(0) });
+}
+
+/// The alpha channel of `rgba` (4 bytes a pixel, `img_w` pixels a row), the rectangle at `x0, y0` of `w` by `h`,
+/// coded with a single leaf (the gradient predictor, one distribution) but read from the bytes: building an i32 plane of it first
+/// was 4 bytes a pixel written and read back for nothing.
+pub fn encode_alpha_gradient(rgba: &[u8], img_w: usize, x0: usize, y0: usize, w: usize, h: usize, pred: u8, id: u32, out: &mut Vec<Token>) {
     assert_eq!(pred, PRED_GRADIENT);
-    let (w, h) = (ch.w, ch.h);
     out.reserve(w * h);
     for y in 0..h {
-        gradient_row(&ch.data, w, y, id, out);
+        let row = &rgba[((y0 + y) * img_w + x0) * 4..((y0 + y) * img_w + x0 + w) * 4];
+        if y == 0 {
+            let mut left = 0;
+            for p in row.chunks_exact(4) {
+                let v = p[3] as i32;
+                out.push(Token { ctx: id, val: pack_signed(v.wrapping_sub(left)) });
+                left = v;
+            }
+            continue;
+        }
+        let top = &rgba[((y0 + y - 1) * img_w + x0) * 4..((y0 + y - 1) * img_w + x0 + w) * 4];
+        let mut left = row[3] as i32;
+        let mut topleft = top[3] as i32;
+        out.push(Token { ctx: id, val: pack_signed(left.wrapping_sub(topleft)) });
+        for x in 1..w {
+            let v = row[x * 4 + 3] as i32;
+            let t = top[x * 4 + 3] as i32;
+            let guess = clamped_gradient(left, t, topleft);
+            out.push(Token { ctx: id, val: pack_signed(v.wrapping_sub(guess)) });
+            left = v;
+            topleft = t;
+        }
     }
 }
 
@@ -230,4 +264,28 @@ pub fn write_stream_header(bw: &mut BitWriter) {
 pub fn write_stream(bw: &mut BitWriter, codes: &Codes, tokens: &[Token]) {
     write_stream_header(bw);
     codes.write_stream(bw, tokens);
+}
+
+#[cfg(test)]
+mod constant_tests {
+    use super::*;
+
+    #[test]
+    fn a_constant_channel_makes_the_same_tokens_as_the_built_one() {
+        for (w, h, value) in [(1, 1, 7), (32, 32, 7), (5, 3, 0), (3, 5, -2)] {
+            let data = vec![value; w * h];
+            let mut built = Vec::new();
+            for y in 0..h {
+                gradient_row(&data, w, y, 3, &mut built);
+            }
+            let mut direct = Vec::new();
+            encode_constant(w, h, value, 3, &mut direct);
+            let pairs = |toks: &[Token]| toks.iter().map(|t| (t.ctx, t.val)).collect::<Vec<_>>();
+            assert_eq!(pairs(&direct), pairs(&built), "{w}x{h} of {value}");
+        }
+        // (one without a pixel makes none)
+        let mut none = Vec::new();
+        encode_constant(0, 4, 7, 3, &mut none);
+        assert!(none.is_empty());
+    }
 }

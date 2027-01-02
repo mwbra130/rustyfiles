@@ -18,6 +18,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 mdns-sd = "0.13"
 blake3 = "1"
+bytes = "1"
 unicode-normalization = "0.1"
 ring = "0.17"
 

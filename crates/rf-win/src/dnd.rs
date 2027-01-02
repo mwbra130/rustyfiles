@@ -484,29 +484,48 @@ const DRAG_LIMIT: Duration = Duration::from_secs(600);
 /// How long the paths stay marked after the drag's loop has ended.
 const AFTER_DRAG: Duration = Duration::from_secs(5);
 
-/// Paths of drags that must never be moved, each with the time its mark ends.
-static COPY_ONLY: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+// Ordinary drags need no lock until the first copy-only drag.
+static COPY_ONLY: std::sync::OnceLock<Mutex<CopyMarks>> = std::sync::OnceLock::new();
+
+/// A drag from an archive can have thousands of paths. Look each up once instead of scanning the list for every path.
+#[derive(Default)]
+struct CopyMarks {
+    until: std::collections::HashMap<String, Instant>,
+}
 
 fn key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
 }
 
+impl CopyMarks {
+    fn mark(&mut self, items: &[PathBuf], now: Instant, for_how_long: Duration) {
+        self.until.retain(|_, until| *until > now);
+        for p in items {
+            self.until.insert(key(p), now + for_how_long);
+        }
+        // A small drag after a large one should not keep a large table or scan it on every drag.
+        if self.until.capacity() > 256 && self.until.len() < self.until.capacity() / 4 {
+            self.until.shrink_to_fit();
+        }
+    }
+
+    fn covers(&self, sources: &[PathBuf], now: Instant) -> bool {
+        !sources.is_empty() && !self.until.is_empty() && sources.iter().all(|s| self.until.get(&key(s)).is_some_and(|&until| until > now))
+    }
+}
+
 /// Marks `items` as the subject of a copy-only drag for `for_how_long` (replacing an earlier mark of the same path).
 pub fn mark_copy_only(items: &[PathBuf], for_how_long: Duration) {
     let now = Instant::now();
-    let Ok(mut marks) = COPY_ONLY.lock() else { return };
-    marks.retain(|(_, until)| *until > now);
-    for p in items {
-        let k = key(p);
-        marks.retain(|(m, _)| *m != k);
-        marks.push((k, now + for_how_long));
-    }
+    let Ok(mut marks) = COPY_ONLY.get_or_init(Default::default).lock() else { return };
+    marks.mark(items, now, for_how_long);
 }
 
 /// Whether every one of `sources` belongs to a copy-only drag that is going on or has just ended at `now`.
 fn copy_only_at(sources: &[PathBuf], now: Instant) -> bool {
-    let Ok(marks) = COPY_ONLY.lock() else { return false };
-    !sources.is_empty() && sources.iter().all(|s| marks.iter().any(|(m, until)| *until > now && *m == key(s)))
+    let Some(copy_only) = COPY_ONLY.get() else { return false };
+    let Ok(marks) = copy_only.lock() else { return false };
+    marks.covers(sources, now)
 }
 
 fn drag_out_allowing(owner: HWND, ui_thread: u32, items: &[PathBuf], allowed: DROPEFFECT) -> anyhow::Result<DROPEFFECT> {
@@ -1071,6 +1090,31 @@ mod tests {
         assert_eq!(physical_button(l, true), r);
         assert_eq!(physical_button(r, true), l);
         assert_eq!(physical_button(ctrl, true), ctrl, "keys are not swapped");
+    }
+
+    #[test]
+    fn a_large_drag_is_copy_only_while_every_path_is_marked() {
+        let mut marks = CopyMarks::default();
+        let now = Instant::now();
+        let mut files: Vec<_> = (0..4096).map(|i| PathBuf::from(format!("C:/Archive/item-{i}"))).collect();
+        marks.mark(&files, now, DRAG_LIMIT);
+        files.reverse();
+        assert!(marks.covers(&files, now));
+        assert!(!marks.covers(&[], now));
+        assert!(!marks.covers(&[files[0].clone(), PathBuf::from("C:/Archive/unmarked")], now));
+
+        let last = PathBuf::from("c:/ARCHIVE/ITEM-0");
+        marks.mark(&[last.clone(), last], now, AFTER_DRAG);
+        assert_eq!(marks.until.len(), files.len(), "a new deadline replaces the old one");
+        assert!(marks.covers(&files, now));
+        assert!(!marks.covers(&files, now + AFTER_DRAG));
+        assert!(marks.covers(&files[..files.len() - 1], now + AFTER_DRAG));
+
+        let large = marks.until.capacity();
+        marks.mark(&files[..1], now + DRAG_LIMIT, AFTER_DRAG);
+        assert!(marks.covers(&files[..1], now + DRAG_LIMIT));
+        assert_eq!(marks.until.len(), 1);
+        assert!(marks.until.capacity() < large, "release the space for expired marks");
     }
 
     #[test]

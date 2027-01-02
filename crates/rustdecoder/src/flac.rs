@@ -92,6 +92,7 @@ impl Bits<'_> {
 pub struct FlacDecoder {
     pub info: StreamInfo,
     chans: Vec<Vec<i32>>,
+    scratch: Vec<i64>,
 }
 
 impl FlacDecoder {
@@ -99,7 +100,7 @@ impl FlacDecoder {
         if info.channels == 0 || info.channels > 8 || !(4..=32).contains(&info.bits) {
             return Err(Error::Unsupported("FLAC stream parameters"));
         }
-        Ok(FlacDecoder { info, chans: Vec::new() })
+        Ok(FlacDecoder { info, chans: Vec::new(), scratch: Vec::new() })
     }
 
     /// Decodes the frame in `data`, appending interleaved `f32` to `out`. Returns the frames
@@ -165,10 +166,12 @@ impl FlacDecoder {
         for c in 0..n_ch {
             // the side channel has one more bit
             let extra_bit = matches!((ch_code, c), (8, 1) | (9, 0) | (10, 1));
-            let buf = &mut self.chans[c];
-            buf.clear();
-            buf.resize(bs, 0);
-            subframe(&mut r, buf, bps + extra_bit as u32)?;
+            if self.chans[c].len() != bs {
+                self.chans[c].clear();
+                self.chans[c].resize(bs, 0);
+            }
+            let (chans, scratch) = (&mut self.chans, &mut self.scratch);
+            subframe(&mut r, &mut chans[c], scratch, bps + extra_bit as u32)?;
         }
         r.align();
         match ch_code {
@@ -208,7 +211,7 @@ impl FlacDecoder {
 
 const FIXED: [&[i64]; 5] = [&[], &[1], &[2, -1], &[3, -3, 1], &[4, -6, 4, -1]];
 
-fn subframe(r: &mut Bits, out: &mut [i32], bps: u32) -> Result<()> {
+fn subframe(r: &mut Bits, out: &mut [i32], scratch: &mut Vec<i64>, bps: u32) -> Result<()> {
     if r.read(1)? != 0 {
         return Err(Error::Invalid("FLAC subframe padding"));
     }
@@ -219,7 +222,8 @@ fn subframe(r: &mut Bits, out: &mut [i32], bps: u32) -> Result<()> {
     }
     let bps = bps - wasted;
     let n = out.len();
-    let mut x = vec![0i64; n];
+    if scratch.len() != n { scratch.clear(); scratch.resize(n, 0); }
+    let x = scratch.as_mut_slice();
     match ty {
         0 => {
             let v = r.signed(bps)?;
@@ -238,7 +242,7 @@ fn subframe(r: &mut Bits, out: &mut [i32], bps: u32) -> Result<()> {
             for s in x.iter_mut().take(order) {
                 *s = r.signed(bps)?;
             }
-            residual(r, &mut x, order)?;
+            residual(r, x, order)?;
             let c = FIXED[order];
             for i in order..n {
                 let mut p = 0i64;
@@ -268,7 +272,7 @@ fn subframe(r: &mut Bits, out: &mut [i32], bps: u32) -> Result<()> {
             for _ in 0..order {
                 coef.push(r.signed(prec)?);
             }
-            residual(r, &mut x, order)?;
+            residual(r, x, order)?;
             for i in order..n {
                 let mut p = 0i64;
                 for (j, k) in coef.iter().enumerate() {
@@ -279,8 +283,8 @@ fn subframe(r: &mut Bits, out: &mut [i32], bps: u32) -> Result<()> {
         }
         _ => return Err(Error::Invalid("FLAC subframe type")),
     }
-    for (o, v) in out.iter_mut().zip(x) {
-        *o = (v << wasted) as i32;
+    for (o, v) in out.iter_mut().zip(x.iter()) {
+        *o = (*v << wasted) as i32;
     }
     Ok(())
 }

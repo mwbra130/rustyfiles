@@ -33,6 +33,7 @@ fn main() {
     let (ow, oh) = fit(vw, vh, bw, bh);
     println!("{}x{} {}-bit coded, rotation {}, {:.2} fps, shown {vw}x{vh} -> output {ow}x{oh}", info.width, info.height, info.bit_depth, info.rotation, info.frame_rate);
     let mut conv = Converter::new(pl.device(), pl.context()).expect("converter");
+    conv.set_gpu_timing(true); // this example reports the GPU time of one conversion
     let colour = Colorimetry::from_vui(&info.vui, info.width, info.height);
     println!("colour: {colour:?}");
     let params = Params { colour, rotation: info.rotation, flip: false };

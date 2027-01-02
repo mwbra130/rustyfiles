@@ -47,11 +47,17 @@ pub fn set_drive_place_icon(path: std::path::PathBuf, key: &'static str, cx: &mu
 /// The names pinned folders are shown with: a name two or more of them share gets its parent folder after it ("work (Clients)",
 /// "work (Projects)"), so that each says where it is (a Discord report: two pins named "work" could not be told apart).
 pub fn pin_labels(pins: &[(String, &std::path::Path)]) -> Vec<String> {
+    // how many pins share each title, counted once: asking per pin made building the sidebar
+    // quadratic in the pins, and the parent name was worked out for pins that never show it
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (title, _) in pins {
+        *counts.entry(title).or_default() += 1;
+    }
     pins.iter()
         .map(|(title, path)| {
-            let shared = pins.iter().filter(|(t, _)| t == title).count() > 1;
-            let parent = path.parent().and_then(|p| rf_core::history::address_name(p).or_else(|| Some(p.file_name()?.to_string_lossy().into_owned())));
-            match parent.filter(|_| shared) {
+            let shared = counts.get(title.as_str()).is_some_and(|n| *n > 1);
+            let parent = shared.then(|| path.parent()).flatten().and_then(|p| rf_core::history::address_name(p).or_else(|| Some(p.file_name()?.to_string_lossy().into_owned())));
+            match parent {
                 Some(parent) => format!("{title} ({parent})"),
                 None => title.clone(),
             }
@@ -448,6 +454,10 @@ fn newest_downloads(mut out: Vec<Recent>, limit: usize, filter: &RecentFilter) -
 
 /// How many entries of one folder are looked at, at most (a Downloads folder of thousands of files must not slow Home down).
 const DOWNLOADS_LOOKED_AT: usize = 2000;
+/// How many entries the folders one level down may hold between them before Home stops looking:
+/// one shared budget, where each folder once had a cap of its own and two thousand changed
+/// folders could ask about four million files between them.
+const DOWNLOADS_FOLDER_BUDGET: usize = 20_000;
 
 /// The files made in `dir` since `since` (ms), and in its folders ONE level down whose contents changed since then.
 ///
@@ -459,21 +469,37 @@ fn arrived_in(dir: &std::path::Path, since: i64) -> Vec<Recent> {
     let Ok(rd) = std::fs::read_dir(dir) else { return out };
     let mut folders = Vec::new();
     for e in rd.flatten().take(DOWNLOADS_LOOKED_AT) {
-        let Ok(meta) = e.metadata() else { continue };
-        if meta.is_dir() {
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
             // (a link or a junction is not followed: it can lead anywhere)
-            if !meta.file_type().is_symlink() && meta.modified().is_ok_and(|t| ms_of(t) >= since) {
+            if !kind.is_symlink() && e.metadata().is_ok_and(|m| m.modified().is_ok_and(|t| ms_of(t) >= since)) {
                 folders.push(e.path());
             }
             continue;
         }
+        // a download still being written is turned away by its name, before its metadata is asked for
+        if still_downloading(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
         if let Some(r) = arrived_file(&e, &meta, since) {
             out.push(r);
         }
     }
+    // one budget for all the folders together: the cap is there so a big Downloads folder does
+    // not slow Home down, and a cap per folder let two thousand changed folders ask about
+    // four million files between them
+    let mut looked_at = 0;
     for folder in folders {
+        if looked_at >= DOWNLOADS_FOLDER_BUDGET {
+            break;
+        }
         let Ok(rd) = std::fs::read_dir(&folder) else { continue };
-        for e in rd.flatten().take(DOWNLOADS_LOOKED_AT) {
+        for e in rd.flatten().take(DOWNLOADS_FOLDER_BUDGET - looked_at) {
+            looked_at += 1;
+            if still_downloading(&e.file_name().to_string_lossy()) {
+                continue;
+            }
             let Ok(meta) = e.metadata() else { continue };
             if !meta.is_dir()
                 && let Some(r) = arrived_file(&e, &meta, since)
@@ -584,15 +610,27 @@ pub fn note_arrivals(items: &[PathBuf]) {
     }
     let now = ms_of(std::time::SystemTime::now());
     let text = with_arrivals(|list| {
-        list.retain(|(p, _)| !items.contains(p));
-        list.extend(items.iter().map(|p| (p.clone(), now)));
-        list.sort_by(|a, b| b.1.cmp(&a.1));
-        list.truncate(ARRIVALS_KEPT);
+        noted_arrivals(list, items, now);
         serde_json::to_string(list).ok()
     });
     if let (Some(t), Some(p)) = (text, arrivals_file()) {
         let _ = std::fs::write(p, t);
     }
+}
+
+/// [`note_arrivals`] on the list itself. Only the first [`ARRIVALS_KEPT`] incoming items can still be there after the
+/// cut: they all get the same time and the sort is stable, so the ones after them sort behind them. The kept items are
+/// still checked against every incoming item, as one that landed again is noted at its new time even when that copy of
+/// it falls past the cut. Pure.
+fn noted_arrivals(list: &mut Vec<(PathBuf, i64)>, items: &[PathBuf], now: i64) {
+    let incoming: std::collections::HashSet<&PathBuf> = items.iter().collect();
+    list.retain(|(p, _)| !incoming.contains(p));
+    // (a loaded list that is longer than the cut, or out of order, is put right the same way as before)
+    list.sort_by(|a, b| b.1.cmp(&a.1));
+    list.truncate(ARRIVALS_KEPT);
+    list.extend(items.iter().take(ARRIVALS_KEPT).map(|p| (p.clone(), now)));
+    list.sort_by(|a, b| b.1.cmp(&a.1));
+    list.truncate(ARRIVALS_KEPT);
 }
 
 /// The downloads and noted arrivals at or under `sources`, each with the time Home's recent list gives it: what a move of them has to
@@ -658,6 +696,25 @@ mod moved_arrivals_tests {
         let recent = list.clone();
         super::moved_arrivals(&mut list, &recent, &[(p("C:/work/a.pdf"), p("C:/done/a.pdf"))]);
         assert_eq!(list, [(p("C:/done/a.pdf"), 10)]);
+    }
+
+    #[test]
+    fn a_big_copy_notes_only_what_home_can_show() {
+        // same-time kept items first, then the new items in copy order; a kept item that landed
+        // again past the cut is still dropped from its old place
+        let mut list = vec![(p("C:/copy/late.txt"), 30), (p("C:/kept/same.txt"), 30), (p("C:/kept/old.txt"), 10)];
+        let items: Vec<PathBuf> = (0..100).map(|i| p(&format!("C:/copy/{i}.txt"))).chain([p("C:/copy/late.txt")]).collect();
+        super::noted_arrivals(&mut list, &items, 30);
+        assert_eq!(list.len(), super::ARRIVALS_KEPT);
+        assert_eq!(list[0], (p("C:/kept/same.txt"), 30));
+        assert_eq!(list[1], (p("C:/copy/0.txt"), 30));
+        assert!(!list.iter().any(|(path, _)| path == &p("C:/copy/late.txt")));
+        // an over-long loaded list is cut the same way, newest first
+        let mut list: Vec<(PathBuf, i64)> = (0..100).map(|i| (p(&format!("C:/old/{i}.txt")), i)).collect();
+        super::noted_arrivals(&mut list, &[p("C:/copy/new.txt")], 1000);
+        assert_eq!(list.len(), super::ARRIVALS_KEPT);
+        assert_eq!(list[0], (p("C:/copy/new.txt"), 1000));
+        assert_eq!(list[1], (p("C:/old/99.txt"), 99));
     }
 
     #[test]
@@ -758,16 +815,34 @@ fn windows_recent(limit: usize, filter: &RecentFilter) -> Vec<Recent> {
         return Vec::new();
     };
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut links: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    links.sort_by(|a, b| b.0.cmp(&a.0));
-    links.truncate(limit * 3);
+    // only the newest few are kept, however many shortcuts the folder holds: a bounded
+    // heap of the newest `limit * 3`, ties keeping the order the folder was read in,
+    // which is the order the old stable sort and truncate kept
+    let keep = limit * 3;
+    let mut newest: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::SystemTime, std::cmp::Reverse<usize>, PathBuf)>> =
+        std::collections::BinaryHeap::new();
+    for (at, e) in rd.filter_map(|e| e.ok()).enumerate() {
+        if !std::path::Path::new(&e.file_name()).extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+            continue;
+        }
+        let Some(t) = e.metadata().ok().and_then(|m| m.modified().ok()) else { continue };
+        if keep == 0 {
+            continue;
+        }
+        if newest.len() < keep {
+            newest.push(std::cmp::Reverse((t, std::cmp::Reverse(at), e.path())));
+        } else if newest.peek().is_some_and(|worst| t > worst.0.0) {
+            newest.pop();
+            newest.push(std::cmp::Reverse((t, std::cmp::Reverse(at), e.path())));
+        }
+    }
+    let mut kept: Vec<(std::time::SystemTime, usize, PathBuf)> = newest.into_iter().map(|r| (r.0.0, r.0.1.0, r.0.2)).collect();
+    kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let links: Vec<(std::time::SystemTime, PathBuf)> = kept.into_iter().map(|(t, _, p)| (t, p)).collect();
     let mut cache = LINK_TARGETS.lock().unwrap_or_else(|p| p.into_inner());
     // (only the links of this reading stay: the folder's old ones are gone)
-    cache.retain(|k, _| links.iter().any(|(_, l)| l == k));
+    let kept_links: std::collections::HashSet<&PathBuf> = links.iter().map(|(_, l)| l).collect();
+    cache.retain(|k, _| kept_links.contains(k));
     let mut out: Vec<Recent> = Vec::new();
     let mut awaited = false;
     for (t, link) in links {
@@ -1935,11 +2010,42 @@ pub fn pins_to_move(cx: &App, sources: &[PathBuf]) -> Vec<PathBuf> {
 pub fn pins_follow_batch(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
     crate::layouts::follow(cx, pairs);
     crate::bookmarks::follow(cx, pairs);
-    let mut after = cx.global::<crate::settings::Settings>().clone();
-    if follow_together(&mut after, pairs) {
-        crate::settings::update(cx, move |s| *s = after);
+    // A batch that touches nothing the settings track skips the clone of all of them and the
+    // scan of every tracked list for every pair in it.
+    if batch_can_follow(cx.global::<crate::settings::Settings>(), pairs) {
+        let mut after = cx.global::<crate::settings::Settings>().clone();
+        if follow_together(&mut after, pairs) {
+            crate::settings::update(cx, move |s| *s = after);
+        }
     }
     crate::organizer::follow(cx, pairs);
+}
+
+/// Whether any pair of the batch could move something [`follow_in`] tracks: its old path is one of the tracked
+/// folders, or a folder above one. The tracked folders are the same fields `follow_in` touches, gathered once with
+/// their parents, instead of scanning them all again for every pair. A renamed network folder can also be tracked
+/// under another spelling of its address, which only the full scan sorts out, so it always counts.
+fn batch_can_follow(s: &crate::settings::Settings, pairs: &[(PathBuf, PathBuf)]) -> bool {
+    if pairs.iter().any(|(from, _)| crate::workspace::network_pin::address(from).is_some()) {
+        return true;
+    }
+    let mut tracked: Vec<PathBuf> = Vec::new();
+    tracked.extend(s.pinned.iter().flatten().cloned());
+    tracked.extend(s.pinned_names.iter().map(|(path, _)| path.clone()));
+    tracked.extend(s.sidebar_groups.iter().flat_map(|g| g.folders.iter().cloned()));
+    tracked.extend(s.projects.iter().flat_map(|project| project.pinned.iter().cloned()));
+    tracked.extend(s.projects.iter().flat_map(|project| project.groups.iter().flat_map(|g| g.folders.iter().cloned())));
+    tracked.extend(s.projects_outside_pinned.iter().flatten().cloned());
+    tracked.extend(s.projects_outside_groups.iter().flat_map(|g| g.folders.iter().cloned()));
+    tracked.extend(s.drive_places.iter().cloned());
+    tracked.extend(s.drive_place_icons.iter().map(|(path, _)| path.clone()));
+    tracked.extend(s.folder_aliases.values().cloned());
+    tracked.extend(s.background_image.iter().cloned());
+    tracked.extend(s.dialog_folders.values().map(PathBuf::from));
+    tracked.extend(s.dialog_last_folders.values().map(PathBuf::from));
+    let at_or_above: std::collections::HashSet<PathBuf> =
+        tracked.iter().flat_map(|path| path.ancestors().map(|at| at.to_path_buf())).collect();
+    pairs.iter().any(|(from, _)| at_or_above.contains(from))
 }
 
 /// [`follow_in`] for the items of one batch, which may take each other's names (two that swap, numbers that shift by one): each goes
@@ -2313,6 +2419,33 @@ mod pins_follow_tests {
         assert_eq!(s.pinned_names, [(p("b"), "First".to_string())]);
         assert_eq!(s.sidebar_groups[0].folders, [p("a"), p("2")]);
         assert!(!super::follow_together(&mut s, &[(p("x"), p("y"))]), "nothing of it is pinned");
+    }
+
+    #[test]
+    fn a_batch_that_touches_nothing_tracked_skips_the_pin_scan() {
+        let p = |name: &str| Path::new("top").join(name);
+        let group = |folders| rf_settings::SidebarGroup { name: "g".into(), folders, folded: false };
+        let project = rf_settings::Project { pinned: vec![p("project")], groups: vec![group(vec![p("project-group")])], ..Default::default() };
+        let s = crate::settings::Settings {
+            pinned: Some(vec![p("pin").join("inner")]),
+            pinned_names: vec![(p("named"), "Mine".into())],
+            sidebar_groups: vec![group(vec![p("group")])],
+            projects: vec![project],
+            projects_outside_pinned: Some(vec![p("outside")]),
+            projects_outside_groups: vec![group(vec![p("outside-group")])],
+            drive_places: vec![p("drive")],
+            drive_place_icons: vec![(p("drive-icon"), "phone".into())],
+            folder_aliases: [("alias".to_string(), p("aliased"))].into(),
+            background_image: Some(p("background.png")),
+            dialog_folders: [("a.exe".to_string(), p("dialog").display().to_string())].into(),
+            dialog_last_folders: [("a.exe".to_string(), p("dialog-last").display().to_string())].into(),
+            ..Default::default()
+        };
+        assert!(!super::batch_can_follow(&s, &[(p("elsewhere"), p("moved"))]), "nothing tracked is under it");
+        assert!(!super::batch_can_follow(&s, &[(p("pin").join("inner").join("deeper"), p("moved"))]), "below a pin is not the pin");
+        for from in ["pin", "named", "group", "project", "project-group", "outside", "outside-group", "drive", "drive-icon", "aliased", "background.png", "dialog", "dialog-last"] {
+            assert!(super::batch_can_follow(&s, &[(p(from), p("moved"))]), "{from} is tracked");
+        }
     }
 
     #[test]

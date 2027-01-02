@@ -45,8 +45,12 @@ pub fn is_elf(path: &Path) -> bool {
     std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut m)).is_ok() && m == *b"\x7fELF"
 }
 
-/// Up to this much of the file is read first (the headers are near the start).
+/// Up to this much of the file is read first (the headers are near the start). A small
+/// file is read whole; a bigger one only as far as its program headers reach, and the
+/// dynamic section, string table and loader are fetched where they are (see `info`).
 const MAX_READ: u64 = 16 << 20;
+/// A file no bigger than this is read whole, as before.
+const SMALL_READ: u64 = 64 << 10;
 /// Up to this much of the dynamic section or the string table is read when it lies further on.
 const MAX_PART: u64 = 1 << 20;
 /// Of a bigger string table only the names asked for are read, up to this much for each.
@@ -58,8 +62,33 @@ pub fn info(path: &Path) -> Option<ElfInfo> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.seek(SeekFrom::End(0)).ok()?;
     f.seek(SeekFrom::Start(0)).ok()?;
+    // The header and program headers are all the first read has to hold: reading 16 MiB of
+    // a big program to learn its loader and libraries was most of the preview's wait, and
+    // more on a slow or network drive. What lies further on is fetched below, where it is.
+    let first = if len <= SMALL_READ {
+        len
+    } else {
+        let mut head = [0u8; 64];
+        f.read_exact(&mut head).ok()?;
+        f.seek(SeekFrom::Start(0)).ok()?;
+        let word = |at: usize, n: usize| -> u64 {
+            let le = head.get(5) != Some(&2);
+            head.get(at..at + n).map_or(0, |s| {
+                s.iter().enumerate().fold(0u64, |v, (i, &byte)| {
+                    v | (byte as u64) << (8 * if le { i } else { n - 1 - i })
+                })
+            })
+        };
+        let (phoff, phentsize, phnum) = if head.get(4) == Some(&1) {
+            (word(28, 4), word(42, 2), word(44, 2))
+        } else {
+            (word(32, 8), word(54, 2), word(56, 2))
+        };
+        let headers_end = phnum.min(512).checked_mul(phentsize).and_then(|n| phoff.checked_add(n)).unwrap_or(MAX_READ);
+        headers_end.max(4096).min(MAX_READ).min(len)
+    };
     let mut b = Vec::new();
-    (&mut f).take(len.min(MAX_READ)).read_to_end(&mut b).ok()?;
+    (&mut f).take(first).read_to_end(&mut b).ok()?;
     // a bigger program keeps its dynamic section after its code, past the part read above, and a Go
     // program its string table too: they are read where they are, so that the libraries it needs
     // are still listed
@@ -132,6 +161,7 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
     // the dynamic section
     let mut loads: Vec<(u64, u64, u64)> = Vec::new(); // (vaddr, offset, filesz)
     let mut dynamic: Option<(u64, u64)> = None;
+    let mut interp_beyond: Option<(u64, u64)> = None;
     for k in 0..phnum.min(512) {
         let Some(h) = k.checked_mul(phentsize).and_then(|d| phoff.checked_add(d)) else { break };
         // (a file cut short: what was read so far stands)
@@ -149,10 +179,21 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
             1 => loads.push((vaddr, offset, filesz)),
             2 => dynamic = Some((offset, filesz)),
             3 => {
-                if let (Some(start), Some(end)) = (usize::try_from(offset).ok(), offset.checked_add(filesz).and_then(|e| usize::try_from(e).ok()))
-                    && let Some(s) = b.get(start..end)
-                {
-                    out.interpreter = s.split(|&c| c == 0).next().map(|s| String::from_utf8_lossy(s).into_owned());
+                // the loader's name, from the first read or from a part fetched for it; a
+                // name that runs past what was read is asked for, like the dynamic section
+                match from(offset) {
+                    Some(s) => {
+                        let s = &s[..usize::try_from(filesz).unwrap_or(usize::MAX).min(s.len())];
+                        match s.split(|&c| c == 0).next() {
+                            Some(name) if name.len() < s.len() || s.len() as u64 >= filesz => {
+                                out.interpreter = Some(String::from_utf8_lossy(name).into_owned());
+                            }
+                            _ if parts.iter().all(|(at, _)| *at != offset) => interp_beyond = Some((offset, filesz.min(MAX_PART))),
+                            _ => {}
+                        }
+                    }
+                    None if parts.iter().all(|(at, _)| *at != offset) => interp_beyond = Some((offset, filesz.min(MAX_PART))),
+                    None => {}
                 }
             }
             _ => {}
@@ -215,7 +256,7 @@ fn parse_parts(b: &[u8], parts: &[(u64, Vec<u8>)]) -> Option<(ElfInfo, Option<(u
             beyond = Some((off, size));
         }
     }
-    Some((out, beyond))
+    Some((out, interp_beyond.or(beyond)))
 }
 
 fn machine_name(m: u64) -> String {

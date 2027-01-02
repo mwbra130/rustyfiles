@@ -120,7 +120,7 @@ type TargetArgs = (Option<PathBuf>, Option<String>);
 ///
 /// WHY (issue 7546): with rustyfiles as the shell the AppsFolder kept an uninstalled program for minutes, as a blank white entry
 /// in Start that did nothing when clicked.
-fn program_is_gone(target: Option<&Path>) -> bool {
+pub(crate) fn program_is_gone(target: Option<&Path>) -> bool {
     let Some(t) = target else { return false };
     if !t.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) || t.components().any(|c| c.as_os_str().eq_ignore_ascii_case("Installer")) {
         return false;
