@@ -70,6 +70,6 @@ cp "$LUCIDE/LICENSE-LUCIDE" "$APP/Contents/Resources/icons/"
 # The interface in other languages (macos/Localization/<lang>.json)
 python3 macos/tools/l10n.py macos/Sources/RustyFiles macos/Localization "$APP/Contents/Resources"
 # the shared crates' texts (archive errors…) in every language, from the Windows app's translations (issue 1225)
-python3 macos/tools/core_texts.py . macos/Localization > "$APP/Contents/Resources/core-texts.json"
+python3 macos/tools/core_texts.py . macos/Localization "$APP/Contents/Resources/core-texts"
 codesign --force --sign - "$APP" >/dev/null
 echo "$APP"

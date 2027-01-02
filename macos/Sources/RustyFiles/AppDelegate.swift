@@ -30,10 +30,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                        hour: String(localized: "{n} h ago"), day: String(localized: "{n} d ago"))
         // the shared crates' own texts (archive errors, file operations) in the interface's language (issue 1225)
         let language = Bundle.main.preferredLocalizations.first ?? "en"
-        if language != "tr", let url = Bundle.main.url(forResource: "core-texts", withExtension: "json"),
-            let all = (try? Data(contentsOf: url)).flatMap({ try? JSONDecoder().decode([String: [String: String]].self, from: $0) }),
-            let texts = all[language] ?? all[String(language.prefix(2))] ?? all["en"] {
-            setCoreTexts(texts: texts)
+        if language != "tr" {
+            // one file per language: decode only this one (the old all-languages
+            // file is still read when that is what a build carries)
+            var texts: [String: String]?
+            for name in [language, String(language.prefix(2)), "en"] {
+                if let url = Bundle.main.url(forResource: name, withExtension: "json", subdirectory: "core-texts"),
+                    let one = (try? Data(contentsOf: url)).flatMap({ try? JSONDecoder().decode([String: String].self, from: $0) }) {
+                    texts = one
+                    break
+                }
+            }
+            if texts == nil, let url = Bundle.main.url(forResource: "core-texts", withExtension: "json"),
+                let all = (try? Data(contentsOf: url)).flatMap({ try? JSONDecoder().decode([String: [String: String]].self, from: $0) }) {
+                texts = all[language] ?? all[String(language.prefix(2))] ?? all["en"]
+            }
+            if let texts { setCoreTexts(texts: texts) }
         }
         AppSettings.apply()
         // RF_NOFERRY (development): a second copy of the app must not join the network as this Mac

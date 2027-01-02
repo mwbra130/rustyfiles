@@ -6,7 +6,10 @@ Those crates write their messages in Turkish and pass them through `tr::tr`; the
 translator (rf-mac `set_core_texts`, issue 1225). The translations are the Windows app's own
 (crates/rf-app/locales, keyed by the Turkish text), so both apps say the same thing.
 
-Usage: core_texts.py <repo root> <mac Localization dir> > core-texts.json
+Usage: core_texts.py <repo root> <mac Localization dir> [output dir]
+
+With an output dir, one <lang>.json per language is written there, so the app
+decodes only its own language at startup instead of every language.
 """
 import glob, json, os, re, sys
 
@@ -35,4 +38,10 @@ for f in sorted(glob.glob(os.path.join(macloc, "*.json"))):
     loc = json.load(open(w, encoding="utf-8"))
     # a text not translated yet falls back to English: better than Turkish for everyone else
     out[mac] = {t: loc.get(source[t]["id"]) or en for t, en in out["en"].items()}
-json.dump(out, sys.stdout, ensure_ascii=False, separators=(",", ":"))
+if len(sys.argv) > 3:
+    os.makedirs(sys.argv[3], exist_ok=True)
+    for lang, texts in out.items():
+        with open(os.path.join(sys.argv[3], lang + ".json"), "w", encoding="utf-8") as f:
+            json.dump(texts, f, ensure_ascii=False, separators=(",", ":"))
+else:
+    json.dump(out, sys.stdout, ensure_ascii=False, separators=(",", ":"))
