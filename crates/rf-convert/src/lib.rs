@@ -45,7 +45,7 @@ pub use video::{Encoders, VideoJob, VideoOptions, VideoQuality, VideoTarget, is_
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use image::{ExtendedColorType, ImageEncoder};
 
 /// A picture format the converter writes.
@@ -265,12 +265,15 @@ fn fitted(w: u32, h: u32, max: u32) -> (u32, u32) {
 
 /// A picture made `w` x `h`. The colour of a pixel counts by how much of it is seen: what a see-through pixel holds (black, most often)
 /// would otherwise show as a dark edge round the picture.
-fn resized(img: &image::RgbaImage, w: u32, h: u32, filter: image::imageops::FilterType) -> image::RgbaImage {
-    if opaque(img.as_raw()) {
-        return image::imageops::resize(img, w, h, filter);
+fn resized(src_w: u32, src_h: u32, rgba: &[u8], w: u32, h: u32, filter: image::imageops::FilterType) -> image::RgbaImage {
+    if opaque(rgba) {
+        // (the source is borrowed as it stands: no copy of the whole picture before it is made smaller)
+        let img = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(src_w, src_h, rgba).expect("the picture's data fits its size");
+        return image::imageops::resize(&img, w, h, filter);
     }
-    let weighed = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(img.width(), img.height(), |x, y| {
-        let [r, g, b, a] = img.get_pixel(x, y).0.map(u16::from);
+    let weighed = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(src_w, src_h, |x, y| {
+        let at = (y as usize * src_w as usize + x as usize) * 4;
+        let [r, g, b, a] = [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]].map(u16::from);
         image::Rgba([r * a, g * a, b * a, a * 257])
     });
     let small = image::imageops::resize(&weighed, w, h, filter);
@@ -300,8 +303,7 @@ pub fn encode_picture_with(picture: Picture<'_>, format: PictureFormat, options:
     let rgba: &[u8] = if (w, h) == (picture.width, picture.height) {
         picture.rgba
     } else {
-        let src = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba.to_vec()).context("the picture's data does not fit its size")?;
-        smaller = resized(&src, w, h, image::imageops::FilterType::CatmullRom).into_raw();
+        smaller = resized(picture.width, picture.height, picture.rgba, w, h, image::imageops::FilterType::CatmullRom).into_raw();
         &smaller
     };
     let solid = opaque(rgba);

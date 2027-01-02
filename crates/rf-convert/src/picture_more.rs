@@ -75,11 +75,16 @@ fn ico_sizes(long: u32, cap: Option<u32>) -> Vec<u32> {
 /// square: a wide picture sits in the middle of it).
 pub(crate) fn ico(w: u32, h: u32, rgba: &[u8], cap: Option<u32>) -> anyhow::Result<Vec<u8>> {
     use image::codecs::ico::{IcoEncoder, IcoFrame};
-    let src = image::RgbaImage::from_raw(w, h, rgba.to_vec()).context("the picture's data does not fit its size")?;
+    anyhow::ensure!(rgba.len() as u64 == u64::from(w) * u64::from(h) * 4, "the picture's data does not fit its size");
     let mut frames = Vec::new();
     for s in ico_sizes(w.max(h), cap) {
         let (fw, fh) = fitted(w, h, s);
-        let small = if (fw, fh) == (w, h) { src.clone() } else { crate::resized(&src, fw, fh, image::imageops::FilterType::Lanczos3) };
+        let small: std::borrow::Cow<'_, [u8]> = if (fw, fh) == (w, h) {
+            rgba.into()
+        } else {
+            crate::resized(w, h, rgba, fw, fh, image::imageops::FilterType::Lanczos3).into_raw().into()
+        };
+        let small = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(fw, fh, &*small).expect("the picture's data fits its size");
         let mut canvas = image::RgbaImage::new(s, s);
         image::imageops::replace(&mut canvas, &small, i64::from((s - fw) / 2), i64::from((s - fh) / 2));
         frames.push(IcoFrame::as_png(canvas.as_raw(), s, s, ExtendedColorType::Rgba8)?);
@@ -101,8 +106,7 @@ fn fit_frames(frames: &[Frame], max: Option<u32>) -> anyhow::Result<(u32, u32, V
         let rgba = if (nw, nh) == (w, h) {
             f.rgba.clone()
         } else {
-            let img = image::RgbaImage::from_raw(w, h, f.rgba.clone()).context("a frame's data does not fit its size")?;
-            crate::resized(&img, nw, nh, image::imageops::FilterType::CatmullRom).into_raw()
+            crate::resized(w, h, &f.rgba, nw, nh, image::imageops::FilterType::CatmullRom).into_raw()
         };
         out.push(Frame { width: nw, height: nh, rgba, delay_ms: f.delay_ms });
     }
@@ -195,15 +199,17 @@ pub fn read_deep(path: &Path) -> Option<Deep> {
 }
 
 /// [`crate::resized`] for a 16-bit picture, in floats: 16 bits would lose the shades of a pixel that is hardly seen.
-fn resized_deep(src: &image::ImageBuffer<image::Rgba<u16>, Vec<u16>>, w: u32, h: u32) -> Vec<u16> {
+fn resized_deep(src_w: u32, src_h: u32, rgba16: &[u16], w: u32, h: u32) -> Vec<u16> {
     const FILTER: image::imageops::FilterType = image::imageops::FilterType::CatmullRom;
     // (a whole pixel is one half: the filter goes past it beside an edge, and an alpha cut off at 1 would leave the colour too bright)
     const WHOLE: f32 = 65_535.0 * 2.0;
-    if src.pixels().all(|p| p[3] == u16::MAX) {
-        return image::imageops::resize(src, w, h, FILTER).into_raw();
+    if rgba16.chunks_exact(4).all(|p| p[3] == u16::MAX) {
+        let src = image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(src_w, src_h, rgba16).expect("the picture's data fits its size");
+        return image::imageops::resize(&src, w, h, FILTER).into_raw();
     }
-    let weighed = image::Rgba32FImage::from_fn(src.width(), src.height(), |x, y| {
-        let [r, g, b, a] = src.get_pixel(x, y).0.map(f32::from);
+    let weighed = image::Rgba32FImage::from_fn(src_w, src_h, |x, y| {
+        let at = (y as usize * src_w as usize + x as usize) * 4;
+        let [r, g, b, a] = [rgba16[at], rgba16[at + 1], rgba16[at + 2], rgba16[at + 3]].map(f32::from);
         let seen = a / WHOLE;
         image::Rgba([r / 65_535.0 * seen, g / 65_535.0 * seen, b / 65_535.0 * seen, seen])
     });
@@ -226,18 +232,25 @@ pub fn encode_deep(deep: &Deep, format: PictureFormat, options: &PictureOptions,
     let data: &[u16] = if (w, h) == (deep.width, deep.height) {
         &deep.rgba16
     } else {
-        let src = image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(deep.width, deep.height, deep.rgba16.clone()).context("the picture's data does not fit its size")?;
-        resized = resized_deep(&src, w, h);
+        resized = resized_deep(deep.width, deep.height, &deep.rgba16, w, h);
         &resized
     };
     let solid = data.chunks_exact(4).all(|p| p[3] == u16::MAX);
-    let (words, color): (Vec<u16>, ExtendedColorType) = if solid {
-        (data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(), ExtendedColorType::Rgb16)
+    // (the image crate's 16-bit rows are native-endian words, written straight from the source words:
+    // no stripped copy and no second copy of the whole picture)
+    let mut bytes = Vec::with_capacity(data.len() / 4 * if solid { 6 } else { 8 });
+    if solid {
+        for p in data.chunks_exact(4) {
+            for v in &p[..3] {
+                bytes.extend_from_slice(&v.to_ne_bytes());
+            }
+        }
     } else {
-        (data.to_vec(), ExtendedColorType::Rgba16)
-    };
-    // (the image crate's 16-bit rows are native-endian words)
-    let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        for v in data {
+            bytes.extend_from_slice(&v.to_ne_bytes());
+        }
+    }
+    let color = if solid { ExtendedColorType::Rgb16 } else { ExtendedColorType::Rgba16 };
     let mut out = Vec::new();
     match format {
         PictureFormat::Png => {
