@@ -90,8 +90,11 @@ pub(crate) fn convert(
     let mut part = Part::One(file, part_path.clone());
     let (packed, stop) = (AtomicU64::new(0), AtomicBool::new(false));
     let (tx, rx) = sync_channel::<Msg>(AHEAD);
+    let (back_tx, back_rx) = sync_channel::<Vec<u8>>(AHEAD);
     let mut s = Stream {
         rx: Some(rx),
+        back: Some(back_tx),
+        skip: Vec::new(),
         chunk: Vec::new(),
         at: 0,
         left: 0,
@@ -111,7 +114,7 @@ pub(crate) fn convert(
     let mut ctx = CompressCtx { progress: &mut quiet, cancelled, done: 0, total: 0, last_emit: 0, was_cancelled: false, current: String::new() };
     let (src, packed, stop) = (&src, &packed, &stop);
     let res = std::thread::scope(|sc| {
-        let source = sc.spawn(move || src.send(archive, tx, packed, stop));
+        let source = sc.spawn(move || src.send(archive, tx, back_rx, packed, stop));
         let written = match format {
             Format::Zip => zipwrite::write_stream(&mut s, &mut part, level, &mut ctx),
             Format::SevenZ => write_7z(&list, &mut s, &mut part, level),
@@ -206,10 +209,10 @@ impl Source {
 
     /// Sends the members and their data in order, until the end or until the writer is gone (it says so with `stop` too). The number of
     /// links that could not be sent.
-    fn send(&self, archive: &Path, tx: SyncSender<Msg>, packed: &AtomicU64, stop: &AtomicBool) -> Result<u64> {
+    fn send(&self, archive: &Path, tx: SyncSender<Msg>, back: Receiver<Vec<u8>>, packed: &AtomicU64, stop: &AtomicBool) -> Result<u64> {
         match self {
             Source::Own(a, rar) => {
-                let mut sink = ChanSink { tx, names: names::Names::of(a), rar: *rar, left_out: 0, buf: Vec::new(), open: false, gone: false, error: None };
+                let mut sink = ChanSink { tx, back, names: names::Names::of(a), rar: *rar, left_out: 0, buf: Vec::new(), open: false, gone: false, error: None };
                 let r = a.extract(&mut sink);
                 if sink.gone {
                     return Ok(0);
@@ -241,11 +244,16 @@ impl Source {
                         anyhow!("gone")
                     })
                 };
+                let back = back;
                 let mut each = |m: Member, data: &mut dyn Read, read: &Cell<u64>| {
                     let is_dir = m.is_dir;
                     put(Msg::Member(m))?;
                     while !is_dir {
-                        let mut chunk = Vec::with_capacity(CHUNK);
+                        let mut chunk = back.try_recv().unwrap_or_default();
+                        chunk.clear();
+                        if chunk.capacity() < CHUNK {
+                            chunk.reserve(CHUNK - chunk.capacity());
+                        }
                         let n = (&mut *data).take(CHUNK as u64).read_to_end(&mut chunk).context(crate::tr::tr("Tar girdisi okunamadı"))?;
                         // (a tar read again starts from 0: the bar does not go back)
                         packed.fetch_max(read.get(), Ordering::Relaxed);
@@ -304,6 +312,8 @@ fn path_name(rel: &Path) -> String {
 /// Hands what rarchive decodes to the channel, in chunks of [`CHUNK`].
 struct ChanSink {
     tx: SyncSender<Msg>,
+    /// Chunk buffers the writer has read and sent back, to fill again instead of allocating.
+    back: Receiver<Vec<u8>>,
     names: names::Names,
     rar: bool,
     /// Links that say nowhere what they point to.
@@ -316,6 +326,12 @@ struct ChanSink {
 }
 
 impl ChanSink {
+    fn spare(&mut self) -> Vec<u8> {
+        let mut v = self.back.try_recv().unwrap_or_default();
+        v.clear();
+        v
+    }
+
     fn put(&mut self, m: Msg) -> io::Result<()> {
         self.tx.send(m).map_err(|_| {
             self.gone = true;
@@ -345,7 +361,8 @@ impl rarchive::Sink for ChanSink {
     fn data(&mut self, b: &[u8]) -> io::Result<()> {
         self.buf.extend_from_slice(b);
         if self.buf.len() >= CHUNK {
-            let full = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK));
+            let spare = self.spare();
+            let full = std::mem::replace(&mut self.buf, spare);
             self.put(Msg::Data(full))?;
         }
         Ok(())
@@ -356,7 +373,8 @@ impl rarchive::Sink for ChanSink {
             return Ok(());
         }
         if !self.buf.is_empty() {
-            let rest = std::mem::take(&mut self.buf);
+            let spare = self.spare();
+            let rest = std::mem::replace(&mut self.buf, spare);
             self.put(Msg::Data(rest))?;
         }
         self.put(Msg::End)
@@ -587,6 +605,9 @@ fn tar_list(kind: Kind, archive: &Path, total: u64, progress: &mut dyn FnMut(Pro
 /// The writer's end of the channel: the members in order, each one's data through `Read`, exactly as long as the member said.
 pub(crate) struct Stream<'a> {
     rx: Option<Receiver<Msg>>,
+    /// Read chunk buffers go back to the source to be filled again.
+    back: Option<SyncSender<Vec<u8>>>,
+    skip: Vec<u8>,
     chunk: Vec<u8>,
     at: usize,
     /// Data of the current member still to come, and whether its end was seen.
@@ -609,12 +630,26 @@ pub(crate) struct Stream<'a> {
 impl Stream<'_> {
     /// The next member, past whatever of the current one was not read.
     pub(crate) fn next_member(&mut self) -> Result<Option<Member>> {
-        let mut skip = vec![0u8; if self.left > 0 { CHUNK } else { 0 }];
+        let mut skip = std::mem::take(&mut self.skip);
+        if self.left > 0 && skip.len() < CHUNK {
+            skip.resize(CHUNK, 0);
+        }
+        let mut result: Result<()> = Ok(());
         while self.left > 0 || !self.ended {
-            if self.read(&mut skip)? == 0 && self.left > 0 {
-                return Err(self.fail().into());
+            match self.read(&mut skip) {
+                Ok(0) if self.left > 0 => {
+                    result = Err(self.fail().into());
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    result = Err(e.into());
+                    break;
+                }
             }
         }
+        self.skip = skip;
+        result?;
         match self.recv()? {
             None => Ok(None),
             Some(Msg::Member(m)) => {
@@ -677,6 +712,13 @@ impl Read for Stream<'_> {
             return Ok(0);
         }
         while self.at >= self.chunk.len() {
+            if !self.chunk.is_empty() {
+                let mut old = std::mem::take(&mut self.chunk);
+                old.clear();
+                if let Some(back) = &self.back {
+                    let _ = back.try_send(old);
+                }
+            }
             match self.recv()? {
                 Some(Msg::Data(d)) if d.len() as u64 <= self.left => (self.chunk, self.at) = (d, 0),
                 _ => return Err(self.fail()),

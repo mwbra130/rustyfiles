@@ -1361,16 +1361,30 @@ fn tar_copy<W: Write>(
             tar_keep(&mut tb, &mut e, new_name.as_ref().unwrap_or(&old_name), to).with_context(failed)?;
         } else {
             tb.get_mut().write_all(&head).with_context(failed)?;
-            tape.borrow_mut().from = 0;
+            // unchanged content goes straight through: the tape keeps only what lies past it, the next headers.
+            // A sparse entry reads back with its holes filled in, so its stored bytes still come from the tape.
+            let sparse = t.is_gnu_sparse();
+            tape.borrow_mut().from = if sparse { 0 } else { end };
+            let mut written = 0u64;
             loop {
                 check(ctx)?;
                 let n = e.raw().read(&mut chunk).with_context(failed)?;
+                if !sparse {
+                    tb.get_mut().write_all(&chunk[..n]).with_context(failed)?;
+                    written += n as u64;
+                }
                 let t = &mut *tape.borrow_mut();
-                tb.get_mut().write_all(&t.kept).with_context(failed)?;
-                t.kept.clear();
+                if sparse {
+                    tb.get_mut().write_all(&t.kept).with_context(failed)?;
+                    t.kept.clear();
+                }
                 if n == 0 {
                     // (more than a block missing: the archive ends here, which the reader says at the next entry)
-                    let fill = end.saturating_sub(t.at).min(511) as usize;
+                    let fill = if written >= stored && !sparse {
+                        (stored.next_multiple_of(512) - stored) as usize
+                    } else {
+                        end.saturating_sub(t.at).min(511) as usize
+                    };
                     tb.get_mut().write_all(&[0; 512][..fill]).with_context(failed)?;
                     t.from = end;
                     break;
