@@ -274,8 +274,11 @@ pub fn rate_from_times(times: &[i64]) -> Option<f64> {
     let mut sorted = times.to_vec();
     sorted.sort_unstable();
     let mut gaps: Vec<i64> = sorted.windows(2).map(|w| w[1] - w[0]).filter(|g| *g > 0).collect();
-    gaps.sort_unstable();
-    let middle = *gaps.get(gaps.len() / 2)?;
+    if gaps.is_empty() {
+        return None;
+    }
+    let at = gaps.len() / 2;
+    let middle = *gaps.select_nth_unstable(at).1;
     Some(1e7 / middle as f64)
 }
 
@@ -361,36 +364,52 @@ pub fn reshape_nv12(src: &Nv12, rotation: u32, dw: usize, dh: usize) -> Option<V
 fn reshape_plane(src: &[u8], stride: usize, (w, h): (usize, usize), channels: usize, rotation: u32, out: &mut [u8], (dw, dh): (usize, usize)) {
     let turned = rotation == 90 || rotation == 270;
     let (uw, uh) = if turned { (h, w) } else { (w, h) };
-    // the two source pixels round a place along an upright axis, and the second one's share in 256ths
-    let spots = |n: usize, from: usize| -> Vec<(usize, usize, u32)> {
-        (0..n)
-            .map(|i| {
-                let at = ((i as f64 + 0.5) * from as f64 / n as f64 - 0.5).clamp(0.0, (from - 1) as f64);
-                let a = at as usize;
-                (a, (a + 1).min(from - 1), ((at - a as f64) * 256.0) as u32)
+    // the two source pixels round a place along an upright axis, and the second one's share in 256ths.
+    // The same sizes come frame after frame, so the spots are kept and shared.
+    type Spots = std::sync::Arc<(Vec<(usize, usize, u32)>, Vec<(usize, usize, u32)>)>;
+    thread_local! {
+        static SPOTS: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize), Spots>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let spots: Spots = SPOTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 16 {
+            cache.clear();
+        }
+        cache
+            .entry((dw, uw, dh, uh))
+            .or_insert_with(|| {
+                let make = |n: usize, from: usize| -> Vec<(usize, usize, u32)> {
+                    (0..n)
+                        .map(|i| {
+                            let at = ((i as f64 + 0.5) * from as f64 / n as f64 - 0.5).clamp(0.0, (from - 1) as f64);
+                            let a = at as usize;
+                            (a, (a + 1).min(from - 1), ((at - a as f64) * 256.0) as u32)
+                        })
+                        .collect()
+                };
+                std::sync::Arc::new((make(dw, uw), make(dh, uh)))
             })
-            .collect()
-    };
-    let (xs, ys) = (spots(dw, uw), spots(dh, uh));
-    // where the upright pixel (x, y) lies in the source
-    let index = |x: usize, y: usize| {
-        let (sx, sy) = match rotation {
-            90 => (y, h - 1 - x),
-            180 => (w - 1 - x, h - 1 - y),
-            270 => (w - 1 - y, x),
-            _ => (x, y),
-        };
-        sy * stride + sx * channels
-    };
-    for (row, &(y0, y1, fy)) in out.chunks_exact_mut(dw * channels).zip(&ys) {
-        for (px, &(x0, x1, fx)) in row.chunks_exact_mut(channels).zip(&xs) {
-            let (a, b, c, d) = (index(x0, y0), index(x1, y0), index(x0, y1), index(x1, y1));
-            for (k, v) in px.iter_mut().enumerate() {
-                let top = src[a + k] as u32 * (256 - fx) + src[b + k] as u32 * fx;
-                let bottom = src[c + k] as u32 * (256 - fx) + src[d + k] as u32 * fx;
-                *v = ((top * (256 - fy) + bottom * fy + 32_768) >> 16) as u8;
+            .clone()
+    });
+    let (xs, ys) = (&spots.0, &spots.1);
+    // where the upright pixel (x, y) lies in the source, with the turn settled once for the whole plane
+    fn fill(src: &[u8], channels: usize, out: &mut [u8], dw: usize, xs: &[(usize, usize, u32)], ys: &[(usize, usize, u32)], index: impl Fn(usize, usize) -> usize) {
+        for (row, &(y0, y1, fy)) in out.chunks_exact_mut(dw * channels).zip(ys) {
+            for (px, &(x0, x1, fx)) in row.chunks_exact_mut(channels).zip(xs) {
+                let (a, b, c, d) = (index(x0, y0), index(x1, y0), index(x0, y1), index(x1, y1));
+                for (k, v) in px.iter_mut().enumerate() {
+                    let top = src[a + k] as u32 * (256 - fx) + src[b + k] as u32 * fx;
+                    let bottom = src[c + k] as u32 * (256 - fx) + src[d + k] as u32 * fx;
+                    *v = ((top * (256 - fy) + bottom * fy + 32_768) >> 16) as u8;
+                }
             }
         }
+    }
+    match rotation {
+        90 => fill(src, channels, out, dw, xs, ys, |x, y| (h - 1 - x) * stride + y * channels),
+        180 => fill(src, channels, out, dw, xs, ys, |x, y| (h - 1 - y) * stride + (w - 1 - x) * channels),
+        270 => fill(src, channels, out, dw, xs, ys, |x, y| x * stride + (w - 1 - y) * channels),
+        _ => fill(src, channels, out, dw, xs, ys, |x, y| y * stride + x * channels),
     }
 }
 
