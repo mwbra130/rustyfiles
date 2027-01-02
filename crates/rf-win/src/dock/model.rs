@@ -521,6 +521,12 @@ fn apps_folder_knows(id: &str) -> bool {
         return known.unwrap_or(true);
     }
     let last = m.get(id).and_then(|(k, _)| *k).unwrap_or(true);
+    if m.len() >= 256 {
+        m.retain(|_, (_, at)| at.elapsed() < KEEP);
+        if m.len() >= 256 {
+            m.clear();
+        }
+    }
     m.insert(id.to_string(), (m.get(id).and_then(|(k, _)| *k), Instant::now()));
     let id = id.to_string();
     std::thread::spawn(move || {

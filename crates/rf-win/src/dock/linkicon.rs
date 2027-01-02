@@ -168,6 +168,9 @@ pub fn shortcut_by_id(id: &str) -> Option<(PathBuf, StartMenuShortcut)> {
 fn looks_again(missed: &mut Vec<String>, building: bool, id: &str) -> bool {
     let first = !building && !missed.iter().any(|m| m == id);
     if first {
+        if missed.len() >= 256 {
+            missed.clear();
+        }
         missed.push(id.to_string());
     }
     first

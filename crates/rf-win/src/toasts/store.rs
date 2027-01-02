@@ -105,10 +105,17 @@ fn words(row: &Row, values: &Values) -> Option<(String, String)> {
 /// so that one reading waits for it once at most.
 fn name_of(app_id: &str, shell_answers: &mut bool) -> String {
     static KNOWN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    static UNKNOWN: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
     if let Ok(known) = KNOWN.lock()
         && let Some(hit) = known.as_ref().and_then(|m| m.get(app_id))
     {
         return hit.clone();
+    }
+    // an app with no name found was looked up again for every one of its toasts, every reading
+    if let Ok(unknown) = UNKNOWN.lock()
+        && unknown.as_ref().and_then(|m| m.get(app_id)).is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+    {
+        return crate::sysstatus::media::app_name(app_id);
     }
     let (name, package) = packaged(app_id);
     let mut found = restext::real(name, &package).filter(|n| !n.trim().is_empty()).or_else(|| registered_name(app_id));
@@ -118,7 +125,16 @@ fn name_of(app_id: &str, shell_answers: &mut bool) -> String {
         *shell_answers = answer.is_some();
         found = answer.flatten();
     }
-    let Some(name) = found else { return crate::sysstatus::media::app_name(app_id) };
+    let Some(name) = found else {
+        if let Ok(mut unknown) = UNKNOWN.lock() {
+            let unknown = unknown.get_or_insert_with(HashMap::new);
+            if unknown.len() >= 256 {
+                unknown.clear();
+            }
+            unknown.insert(app_id.to_string(), std::time::Instant::now());
+        }
+        return crate::sysstatus::media::app_name(app_id);
+    };
     if let Ok(mut known) = KNOWN.lock() {
         known.get_or_insert_with(HashMap::new).insert(app_id.to_string(), name.clone());
     }
