@@ -143,7 +143,10 @@ enum HyperSearchMatch {
     /// How a name has a word, whatever its case and accents: 3 the name starts with it, 2 a
     /// word of the name starts with it, 1 it is inside, 0 it is not there.
     static func match(_ name: String, _ word: String) -> Int {
-        let n = fold(name), w = fold(word)
+        matchFolded(fold(name), fold(word))
+    }
+
+    private static func matchFolded(_ n: String, _ w: String) -> Int {
         var best = 0
         var from = n.startIndex
         while let r = n.range(of: w, range: from..<n.endIndex) {
@@ -159,6 +162,10 @@ enum HyperSearchMatch {
     static func isName(_ name: String, _ word: String) -> Bool {
         let w = fold(word)
         return fold(name) == w || fold((name as NSString).deletingPathExtension) == w
+    }
+
+    private static func isNameFolded(_ foldedName: String, _ foldedStem: String, _ w: String) -> Bool {
+        foldedName == w || foldedStem == w
     }
 
     /// Whether the name has every word. Spotlight splits a word at an apostrophe (and other
@@ -242,16 +249,23 @@ enum HyperSearchMatch {
     static func merge(_ best: [Ranked], with paths: [String], apps: [String] = [], words: [String], home: String,
                       appName: (String) -> String = { ($0 as NSString).lastPathComponent }, isPackage: (String) -> Bool) -> [Ranked] {
         var all = best
+        // each word folded and lowered once for the whole batch, each name once in `add`
+        let foldedWords = words.map(fold)
+        let loweredWords = words.map { $0.lowercased() }
         // `name` is measured against the words, `shown` is listed
         func add(_ path: String, _ name: String, isApp: Bool, shown: String? = nil) {
+            let foldedName = fold(name)
+            let foldedStem = fold((name as NSString).deletingPathExtension)
+            let loweredName = name.lowercased()
             all.append(Ranked(
-                path: path, name: shown ?? name, isApp: isApp, match: words.reduce(0) { $0 + match(name, $1) }, depth: path.split(separator: "/").count,
-                whole: words.filter { isName(name, $0) }.count,
-                score: words.reduce(0) { $0 + (CommandPalette.score($1, name) ?? 0) }))
+                path: path, name: shown ?? name, isApp: isApp, match: foldedWords.reduce(0) { $0 + matchFolded(foldedName, $1) }, depth: path.split(separator: "/").count,
+                whole: foldedWords.filter { isNameFolded(foldedName, foldedStem, $0) }.count,
+                score: loweredWords.reduce(0) { $0 + (CommandPalette.scoreLowered($1, loweredName) ?? 0) }))
         }
         for path in paths where keeps(path, home: home, isPackage: isPackage) {
             let name = (path as NSString).lastPathComponent
-            if named(name, words) { add(path, name, isApp: false) }
+            let foldedName = fold(name)
+            if foldedWords.allSatisfy({ matchFolded(foldedName, $0) > 0 }) { add(path, name, isApp: false) }
         }
         for path in apps {
             // measured by the name macOS shows, or by the file's name when only that one has the
@@ -260,7 +274,7 @@ enum HyperSearchMatch {
             // Spotlight: the apps go above every file, and "do" inside "Shadowdo" is no reason
             // to put it above Documents.
             let shown = appName(path), file = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-            func starts(_ name: String) -> Bool { words.allSatisfy { match(name, $0) >= 2 } }
+            func starts(_ name: String) -> Bool { let f = fold(name); return foldedWords.allSatisfy { matchFolded(f, $0) >= 2 } }
             if starts(shown) { add(path, shown, isApp: true) } else if starts(file) { add(path, file, isApp: true, shown: shown) }
         }
         all.sort(by: before)

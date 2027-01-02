@@ -1371,7 +1371,7 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
     private var searchSoon: DispatchWorkItem?
     /// Every page's rows, kept while a search is typed: collecting them asks macOS seven times
     /// whether rustyfiles opens at login, about 70 ms at each letter (issue 7539).
-    private var searchable: [(SettingsPage, [SettingsRow])]?
+    private var searchable: [(SettingsPage, [(SettingsRow, String)])]?
 
     /// The results wait for a short pause in the typing: one letter can match 190 cards, and
     /// making them held up the next letters (issue 7539).
@@ -1432,10 +1432,10 @@ final class SettingsView: FlippedView, NSTextFieldDelegate {
                 rows.append((.section(""), card))
             }
         } else {
-            let all = searchable ?? SettingsPage.allCases.map { ($0, SettingsContent.rows($0)) }
+            let all = searchable ?? SettingsPage.allCases.map { pg in (pg, SettingsContent.rows(pg).map { ($0, $0.searchText) }) }
             searchable = all
             for (pg, pageRows) in all {
-                let found = pageRows.filter { $0.searchText.contains(query) }
+                let found = pageRows.filter { $0.1.contains(query) }.map(\.0)
                 guard !found.isEmpty else { continue }
                 source.append(.section(pg.path))
                 pages.append(nil)

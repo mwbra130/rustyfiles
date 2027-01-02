@@ -60,7 +60,8 @@ enum FolderHistory {
     static var folders: [Entry] {
         let now = Date().timeIntervalSince1970
         func score(_ e: Entry) -> Double { Double(e.visits).squareRoot() * 10 - (now - e.last) / 86_400 }
-        return entries.filter { FileManager.default.fileExists(atPath: $0.path) }.sorted { score($0) > score($1) }
+        return entries.filter { FileManager.default.fileExists(atPath: $0.path) }
+            .map { (score($0), $0) }.sorted { $0.0 > $1.0 }.map(\.1)
     }
 }
 
@@ -113,6 +114,8 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
     private let mode: Mode
     private weak var controller: BrowserWindowController?
     private var all: [PaletteEntry] = []
+    /// Each entry's title and detail+title, lowercased once when the palette opens.
+    private var lowered: [(String, String)] = []
     private var shown: [PaletteEntry] = []
     private let panel: PalettePanel
     private let field = NSTextField()
@@ -128,6 +131,7 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
         panel = PalettePanel(contentRect: NSRect(x: 0, y: 0, width: width, height: 100), styleMask: [.borderless, .fullSizeContentView], backing: .buffered, defer: false)
         super.init()
         all = entries()
+        lowered = all.map { ($0.title.lowercased(), ($0.detail + " " + $0.title).lowercased()) }
         build()
     }
 
@@ -213,7 +217,11 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
     /// start of a word), or the query's letters as runs that each begin a word ("nf" finds
     /// "New Folder"). nil: no match. HyperSearch orders its results with it, on a queue of its own.
     nonisolated static func score(_ query: String, _ text: String) -> Int? {
-        let q = query.lowercased(), t = text.lowercased()
+        scoreLowered(query.lowercased(), text.lowercased())
+    }
+
+    /// `score` with both sides already lowercased by the caller, once per search.
+    nonisolated static func scoreLowered(_ q: String, _ t: String) -> Int? {
         guard !q.isEmpty else { return 0 }
         func boundary(_ c: Character?) -> Bool { c == nil || !(c!.isLetter || c!.isNumber) }
         if let r = t.range(of: q) {
@@ -242,9 +250,10 @@ final class CommandPalette: NSObject, NSTextFieldDelegate, NSTableViewDataSource
         if q.isEmpty {
             list = all
         } else {
-            list = all.compactMap { e -> (Int, PaletteEntry)? in
-                let a = Self.score(q, e.title).map { $0 + 10 }
-                let b = Self.score(q, e.detail + " " + e.title)
+            let ql = q.lowercased()
+            list = zip(all, lowered).compactMap { e, low -> (Int, PaletteEntry)? in
+                let a = Self.scoreLowered(ql, low.0).map { $0 + 10 }
+                let b = Self.scoreLowered(ql, low.1)
                 guard let s = [a, b].compactMap({ $0 }).max() else { return nil }
                 return (s, e)
             }
