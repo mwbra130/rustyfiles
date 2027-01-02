@@ -7,7 +7,7 @@
 //! Left out on purpose, and said in the result when it happens: characters the fonts have no glyph for (shown as the font's empty
 //! box), right-to-left scripts (not shaped), and the page layout of the source (the text flows in one column on A4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -334,11 +334,47 @@ fn pdf_ascii(s: &str) -> String {
     out
 }
 
-/// A number the way content streams want it: two decimals at most.
-fn n(v: f32) -> String {
-    let s = format!("{v:.2}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() || s == "-" || s == "-0" { "0".to_string() } else { s.to_string() }
+/// A number the way content streams want it: two decimals at most. Written where it is used, with no
+/// string built for it.
+struct Num(f32);
+
+fn n(v: f32) -> Num {
+    Num(v)
+}
+
+impl std::fmt::Display for Num {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut buf = [0u8; 32];
+        let mut len = 0usize;
+        {
+            struct Stack<'a> {
+                buf: &'a mut [u8],
+                len: &'a mut usize,
+            }
+            impl std::fmt::Write for Stack<'_> {
+                fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                    let end = *self.len + text.len();
+                    if end > self.buf.len() {
+                        return Err(std::fmt::Error);
+                    }
+                    self.buf[*self.len..end].copy_from_slice(text.as_bytes());
+                    *self.len = end;
+                    Ok(())
+                }
+            }
+            use std::fmt::Write as _;
+            let mut stack = Stack { buf: &mut buf, len: &mut len };
+            if write!(stack, "{:.2}", self.0).is_err() {
+                // (a number too large for the buffer keeps the old way)
+                let text = format!("{:.2}", self.0);
+                let text = text.trim_end_matches('0').trim_end_matches('.');
+                return f.write_str(if text.is_empty() || text == "-" || text == "-0" { "0" } else { text });
+            }
+        }
+        let text = std::str::from_utf8(&buf[..len]).unwrap_or("");
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        f.write_str(if text.is_empty() || text == "-" || text == "-0" { "0" } else { text })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -432,11 +468,48 @@ struct Gen<'a> {
     /// How many lists the text being written is in.
     list_depth: usize,
     missing: usize,
+    /// (wanted slot, character) to the slot, glyph and advance it resolved to, and whether it was missing.
+    /// A repeated character, which is nearly all of them, is a lookup instead of a search of the fonts.
+    /// Plain ASCII, most of most documents, sits in a direct table a slot; the rest in a fast hashed map.
+    glyphs: HashMap<(usize, char), (usize, u16, f32, bool), std::hash::BuildHasherDefault<FxHasher>>,
+    ascii: Vec<[Option<(usize, u16, f32, bool)>; 128]>,
     rtl: bool,
     too_long: bool,
 }
 
+/// A small fast hasher for the glyph cache keys. The keys are ours, not a stranger's, so the slow
+/// hash that guards against made up collisions buys nothing here.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_usize(n as usize);
+    }
+}
+
 impl<'a> Gen<'a> {
+    fn remember(&mut self, slot: usize, ch: char, found: (usize, u16, f32, bool)) {
+        if (ch as u32) < 128 {
+            if let Some(table) = self.ascii.get_mut(slot) {
+                table[ch as usize] = Some(found);
+            }
+        } else {
+            self.glyphs.insert((slot, ch), found);
+        }
+    }
+
     fn new(fonts: &'a FontFiles, landscape: bool) -> anyhow::Result<Gen<'a>> {
         let load = |d: &'a [u8]| -> Option<Slot<'a>> {
             let face = ttf_parser::Face::parse(d, 0).ok()?;
@@ -456,8 +529,9 @@ impl<'a> Gen<'a> {
         ];
         slots.extend(fonts.cjk.iter().map(|d| load(d)));
         ensure!(slots[R].is_some(), "the regular font could not be read");
+        let ascii = vec![[None; 128]; slots.len()];
         let (pw, ph) = if landscape { (PH, PW) } else { (PW, PH) };
-        let mut g = Gen { pw, ph, slots, pages: Vec::new(), y: MT, links: Vec::new(), images: Vec::new(), list_depth: 0, missing: 0, rtl: false, too_long: false };
+        let mut g = Gen { pw, ph, slots, pages: Vec::new(), y: MT, links: Vec::new(), images: Vec::new(), list_depth: 0, missing: 0, glyphs: HashMap::default(), ascii, rtl: false, too_long: false };
         g.pages.push(PageBuf::default());
         Ok(g)
     }
@@ -468,16 +542,31 @@ impl<'a> Gen<'a> {
     }
 
     /// The font and glyph that show `ch`: the wanted font's own, else the regular font's, the symbols', the mono's, the CJK ones'.
-    fn glyph(&mut self, slot: usize, ch: char) -> (usize, u16) {
+    fn glyph(&mut self, slot: usize, ch: char) -> (usize, u16, f32) {
         // (these scripts run right to left and join; the glyphs are drawn one after another as they come, which is not how they read)
         if (0x590..=0x8FF).contains(&(ch as u32)) || (0xFB1D..=0xFDFF).contains(&(ch as u32)) || (0xFE70..=0xFEFF).contains(&(ch as u32)) {
             self.rtl = true;
         }
+        let cached = if (ch as u32) < 128 {
+            self.ascii.get(slot).and_then(|table| table[ch as usize])
+        } else {
+            self.glyphs.get(&(slot, ch)).copied()
+        };
+        if let Some((s, gid, adv, missing)) = cached {
+            if missing {
+                self.missing += 1;
+            }
+            return (s, gid, adv);
+        }
         for s in [slot, R, SYM, MONO].into_iter().chain(SYM + 1..self.slots.len()) {
             if let Some(sl) = &mut self.slots[s] {
                 if let Some(g) = sl.face.glyph_index(ch) {
+                    // (recorded on first sight only, so the subset keeps the same glyphs and the same
+                    // character for each as it did when every character was recorded)
                     sl.used.entry(g.0).or_insert(ch);
-                    return (s, g.0);
+                    let adv = sl.adv(g.0);
+                    self.remember(slot, ch, (s, g.0, adv, false));
+                    return (s, g.0, adv);
                 }
             }
         }
@@ -486,7 +575,9 @@ impl<'a> Gen<'a> {
         if let Some(sl) = &mut self.slots[slot] {
             sl.used.entry(0).or_insert('\u{FFFD}');
         }
-        (slot, 0)
+        let adv = self.slots[slot].as_ref().map_or(0.5, |sl| sl.adv(0));
+        self.remember(slot, ch, (slot, 0, adv, true));
+        (slot, 0, adv)
     }
 
     fn space_width(&self, slot: usize, size: f32) -> f32 {
@@ -553,8 +644,8 @@ impl<'a> Gen<'a> {
                     flush(self, &mut word, &mut toks);
                 }
                 let ch = if ch.is_whitespace() { ' ' } else { ch };
-                let (s, gid) = self.glyph(slot, ch);
-                let w = self.slots[s].as_ref().unwrap().adv(gid) * size;
+                let (s, gid, adv) = self.glyph(slot, ch);
+                let w = adv * size;
                 match word.last_mut() {
                     Some(last) if last.slot == s && last.size == size && last.link == link && last.color == color && last.strike == span.strike && last.rise == rise => {
                         last.gids.push(gid);
@@ -887,8 +978,8 @@ impl<'a> Gen<'a> {
                 if ch.is_control() || matches!(ch, '\u{200b}' | '\u{feff}' | '\u{ad}') || selects_form(ch) {
                     continue;
                 }
-                let (s, gid) = self.glyph(slot, ch);
-                let w = self.slots[s].as_ref().unwrap().adv(gid) * look.size;
+                let (s, gid, adv) = self.glyph(slot, ch);
+                let w = adv * look.size;
                 match cur.last_mut() {
                     Some(l) if l.slot == s => {
                         l.gids.push(gid);
