@@ -201,10 +201,11 @@ final class ItemDisplay {
     private var kindByKey: [String: String] = [:]
 
     func kind(_ item: FileItem) -> String {
-        let key = item.isDir ? "dir:\(ext(item))" : "file:\(item.ext)"
+        let package = isPackage(item)
+        let key = item.isDir ? "dir:\(package):\(ext(item))" : "file:\(item.ext)"
         if let hit = kindByKey[key] { return hit }
         let made: String
-        if isPackage(item) {
+        if package {
             made = ext(item) == "app" ? String(localized: "Application") : String(localized: "\(ext(item).uppercased()) File")
         } else if item.isDir {
             made = String(localized: "File folder")
