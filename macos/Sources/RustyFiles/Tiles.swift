@@ -44,6 +44,13 @@ final class ThumbnailCache {
         return c
     }()
     private var failed: Set<String> = []
+    /// Past this many remembered keys the whole cache is dropped: the image cache evicts
+    /// on its own, but these sets would otherwise grow for the whole session.
+    private static let keyCap = 20_000
+    private func note(_ key: String, failed isFailed: Bool) {
+        if keys.count + failed.count >= Self.keyCap { clear() }
+        if isFailed { failed.insert(key) } else { keys.insert(key) }
+    }
     /// The paths pictures were kept for (NSCache can't be walked): `forget(under:)` finds a
     /// folder's among them without listing the folder again (issue 1693).
     private var keys: Set<String> = []
@@ -77,12 +84,13 @@ final class ThumbnailCache {
             Task { @MainActor in
                 let waiting = ThumbnailCache.shared.pending.removeValue(forKey: key) ?? []
                 guard let cg else {
-                    ThumbnailCache.shared.failed.insert(key)
+                    ThumbnailCache.shared.note(key, failed: true)
                     return
                 }
                 let image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale))
+                ThumbnailCache.shared.note(key, failed: false)
                 ThumbnailCache.shared.images.setObject(image, forKey: key as NSString, cost: cg.bytesPerRow * cg.height)
-                ThumbnailCache.shared.keys.insert(key)
+
                 waiting.forEach { $0(image) }
             }
         }
@@ -111,12 +119,13 @@ final class ThumbnailCache {
             Task { @MainActor in
                 let waiting = ThumbnailCache.shared.pending.removeValue(forKey: key) ?? []
                 guard let cg else {
-                    ThumbnailCache.shared.failed.insert(key)
+                    ThumbnailCache.shared.note(key, failed: true)
                     return
                 }
                 let image = NSImage(cgImage: cg, size: NSSize(width: side, height: side))
+                ThumbnailCache.shared.note(key, failed: false)
                 ThumbnailCache.shared.images.setObject(image, forKey: key as NSString, cost: cg.bytesPerRow * cg.height)
-                ThumbnailCache.shared.keys.insert(key)
+
                 waiting.forEach { $0(image) }
             }
         }
@@ -127,9 +136,24 @@ final class ThumbnailCache {
     nonisolated static func folderCollage(_ path: String, side: CGFloat, scale: CGFloat, onlineOnly: (String) -> Bool = FileListController.isOnlineOnly) -> CGImage? {
         // (scan cap, pictures taken) — bounds the work a folder tile can cause
         let scanCap = 64, take = 4
-        guard let children = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
+        // the smallest `scanCap` names, kept while enumerating: sorting every child of a
+        // huge folder to look at 64 of them defeats the cap
+        guard let walk = FileManager.default.enumerator(at: URL(fileURLWithPath: path), includingPropertiesForKeys: nil,
+                                                         options: [.skipsSubdirectoryDescendants]) else { return nil }
+        var first: [String] = []
+        for case let url as URL in walk {
+            let name = url.lastPathComponent
+            if first.count < scanCap {
+                first.append(name)
+                if first.count == scanCap { first.sort() }
+            } else if name < first[scanCap - 1] {
+                first[scanCap - 1] = name
+                first.sort()
+            }
+        }
+        if first.count < scanCap { first.sort() }
         var images: [CGImage] = []
-        for name in children.sorted().prefix(scanCap) {
+        for name in first {
             guard images.count < take else { break }
             let child = (path as NSString).appendingPathComponent(name)
             // only plain files: a subfolder (or a package, which is a directory) is not pictured.

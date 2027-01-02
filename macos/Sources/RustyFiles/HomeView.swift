@@ -81,7 +81,7 @@ final class HomeView: FlippedView {
         for tile in tagTiles {
             let name = tile.title
             Task.detached(priority: .utility) {
-                let n = TagStore.files(tagged: name).count
+                let n = TagStore.count(tagged: name)
                 await MainActor.run { [weak tile] in
                     tile?.detail = n == 1 ? String(localized: "1 item") : String(localized: "\(n) items")
                 }

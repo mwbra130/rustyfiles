@@ -15,13 +15,25 @@ enum TagStore {
 
     /// The tags offered in menus, the sidebar and Home: the user's own list, or Finder's
     /// coloured tags as this Mac names them.
+    private static var cachedData: Data?
+    private static var cachedList: [Tag]?
+
     static var all: [Tag] {
         get {
-            if let data = UserDefaults.standard.data(forKey: key), let list = try? JSONDecoder().decode([Tag].self, from: data) { return list }
+            if let data = UserDefaults.standard.data(forKey: key) {
+                if data == cachedData, let cachedList { return cachedList }
+                if let list = try? JSONDecoder().decode([Tag].self, from: data) {
+                    cachedData = data
+                    cachedList = list
+                    return list
+                }
+            }
             let names = NSWorkspace.shared.fileLabels
             return names.indices.dropFirst().map { Tag(name: names[$0], color: $0) }
         }
         set {
+            cachedData = nil
+            cachedList = nil
             if let data = try? JSONEncoder().encode(newValue) { UserDefaults.standard.set(data, forKey: key) }
             NotificationCenter.default.post(name: .rfSettingsChanged, object: nil, userInfo: ["key": "tagList"])
         }
@@ -56,6 +68,27 @@ enum TagStore {
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         return String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init)
+    }
+
+    /// How many files carry `name`, counted as mdfind prints them: Home needs the number,
+    /// not every path as a string.
+    nonisolated static func count(tagged name: String) -> Int {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+        let safe = name.replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "\\", with: "")
+        p.arguments = ["kMDItemUserTags == \"\(safe)\""]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return 0 }
+        var n = 0
+        while true {
+            let chunk = out.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            n += chunk.filter { $0 == 0x0A }.count
+        }
+        p.waitUntilExit()
+        return n
     }
 
     /// Gives `new` in place of `old` (nil: takes it away) on every file that has `old`.
