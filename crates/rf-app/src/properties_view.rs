@@ -1262,7 +1262,7 @@ impl PropsView {
             // WHY (issue 1137): the link opened only the first item's properties, so the Details tab's "(multiple values)" and
             // "Remove properties and personal information" could not be used on a selection.
             if paths.len() > 1 {
-                match rf_win::ctxmenu::invoke_verb(hwnd, &rf_win::ctxmenu::ShellTarget::Items(paths.clone()), "properties", (0, 0)) {
+                match rf_win::ctxmenu::invoke_verb(hwnd, &rf_win::ctxmenu::ShellTarget::Items(paths.clone().into()), "properties", (0, 0)) {
                     Ok(()) => return,
                     Err(e) => log::warn!("Windows properties of {} items: {e:#}; the first one's instead", paths.len()),
                 }

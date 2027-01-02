@@ -309,7 +309,7 @@ fn asked_for(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<(GUID
         return None;
     }
     let target = match kind.to_str()? {
-        "items" => ShellTarget::Items(paths),
+        "items" => ShellTarget::Items(paths.into()),
         "one" => ShellTarget::One(paths.swap_remove(0)),
         "background" => ShellTarget::Background(paths.swap_remove(0)),
         "desktop" => ShellTarget::Desktop(paths.swap_remove(0)),
@@ -609,7 +609,7 @@ mod tests {
     fn a_target_comes_back_from_the_arguments() {
         let id = GUID::from_u128(0x09a47860_11b0_4da5_afa5_26d86198a780);
         let many: Vec<PathBuf> = (0..40).map(|i| format!(r"C:\ğ ü\{i}.rar").into()).collect();
-        for target in [ShellTarget::Items(many), ShellTarget::One(r"C:\".into()), ShellTarget::Background(r"D:\a b".into()), ShellTarget::Desktop(r"C:\d".into())] {
+        for target in [ShellTarget::Items(many.into()), ShellTarget::One(r"C:\".into()), ShellTarget::Background(r"D:\a b".into()), ShellTarget::Desktop(r"C:\d".into())] {
             let (kind, paths) = named_target(&target);
             assert!(!paths.is_empty() && paths.len() <= MOST_ITEMS);
             let args = [format!("{{{id:?}}}").into(), kind.into()].into_iter().chain(paths.iter().map(|p| p.clone().into_os_string()));

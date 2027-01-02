@@ -473,7 +473,7 @@ pub fn show_for_items(
     extra: &[ExtraItem],
     hidden: Option<&HiddenLabelFilter>,
 ) -> anyhow::Result<MenuOutcome> {
-    let target = ShellTarget::Items(items.to_vec());
+    let target = ShellTarget::Items(items.into());
     let watch = crate::menuskip::watch(&target);
     let cm = menu_for_items(owner, items)?;
     run_menu(owner, &cm, watch, working_dir(&target).as_deref(), items, screen, extended, Place::Items, extra, &[], hidden)
@@ -543,7 +543,7 @@ pub fn show_for_desktop(
 #[derive(Debug, Clone)]
 pub enum ShellTarget {
     /// Items of one folder (the selection).
-    Items(Vec<PathBuf>),
+    Items(std::sync::Arc<[PathBuf]>),
     /// A single item through its real parent (sidebar entries, drive roots).
     One(PathBuf),
     /// The empty area of a folder.
@@ -666,7 +666,7 @@ fn working_dir(target: &ShellTarget) -> Option<PathBuf> {
         }
     };
     match target {
-        ShellTarget::Items(items) => match items.as_slice() {
+        ShellTarget::Items(items) => match &**items {
             [item] => one(item),
             _ => items.first().and_then(|p| p.parent()).map(Path::to_path_buf),
         },
@@ -1189,7 +1189,7 @@ fn verb_of(cm: &IContextMenu, offset: usize) -> String {
 /// The items a menu target is for (none for a background).
 fn target_items(target: &ShellTarget) -> Vec<PathBuf> {
     match target {
-        ShellTarget::Items(v) => v.clone(),
+        ShellTarget::Items(v) => v.to_vec(),
         ShellTarget::One(p) => vec![p.clone()],
         ShellTarget::Background(_) | ShellTarget::Desktop(_) => Vec::new(),
     }
@@ -2637,7 +2637,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         crate::sta::run(move |owner| {
             let t0 = std::time::Instant::now();
-            let item = build(owner, &ShellTarget::Items(vec![p.clone()]), false).map(|(_, v)| v);
+            let item = build(owner, &ShellTarget::Items(vec![p.clone()].into()), false).map(|(_, v)| v);
             let t1 = t0.elapsed();
             let bg = build(owner, &ShellTarget::Background(p.parent().unwrap().to_path_buf()), false).map(|(_, v)| v);
             let _ = tx.send((item.map_err(|e| e.to_string()), t1, bg.map_err(|e| e.to_string()), t0.elapsed()));
@@ -2693,7 +2693,7 @@ mod tests {
     fn open_with_is_for_the_items_one_extension() {
         use super::{ShellTarget, open_with_ext};
         use std::path::PathBuf;
-        let items = |v: &[&str]| ShellTarget::Items(v.iter().map(PathBuf::from).collect());
+        let items = |v: &[&str]| ShellTarget::Items(v.iter().map(PathBuf::from).collect::<Vec<_>>().into());
         assert_eq!(open_with_ext(&items(&[r"C:\a\x.JPG", r"C:\a\y.jpg"])), Some(".jpg".into()));
         assert_eq!(open_with_ext(&items(&[r"C:\a\x.jpg", r"C:\a\y.png"])), None);
         assert_eq!(open_with_ext(&items(&[r"C:\a\folder"])), None);
@@ -2729,7 +2729,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let item = p.clone();
             crate::sta::run(move |owner| {
-                let _ = tx.send(build(owner, &ShellTarget::Items(vec![item]), false).map(|(_, v)| v.len()).map_err(|e| format!("{e:#}")));
+                let _ = tx.send(build(owner, &ShellTarget::Items(vec![item].into()), false).map(|(_, v)| v.len()).map_err(|e| format!("{e:#}")));
             });
             let rows = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
             assert!(rows.as_ref().is_ok_and(|n| *n > 0), "{}: {rows:?}", p.display());
@@ -2967,7 +2967,7 @@ mod background_cascading_menus {
                 anyhow::ensure!(unsafe { ows.GetSite::<IServiceProvider>() }.is_err(), "site should be cleared on drop");
 
                 // 2) Items and One targets do not attach a site (so invoke_verb/build never clear theirs).
-                let (_, _, items_site) = super::context_menu_for(owner, &super::ShellTarget::Items(vec![file.clone()]))?;
+                let (_, _, items_site) = super::context_menu_for(owner, &super::ShellTarget::Items(vec![file.clone()].into()))?;
                 anyhow::ensure!(items_site.is_none());
                 let (_, _, one_site) = super::context_menu_for(owner, &super::ShellTarget::One(file))?;
                 anyhow::ensure!(one_site.is_none());
@@ -3198,16 +3198,16 @@ mod background_cascading_menus {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(&file, b"x").unwrap();
-        assert_eq!(working_dir(&ShellTarget::Items(vec![folder.clone()])), Some(folder.clone()), "a single folder is its own");
+        assert_eq!(working_dir(&ShellTarget::Items(vec![folder.clone()].into())), Some(folder.clone()), "a single folder is its own");
         assert_eq!(working_dir(&ShellTarget::One(folder.clone())), Some(folder.clone()), "a single folder is its own");
-        assert_eq!(working_dir(&ShellTarget::Items(vec![file.clone()])), Some(parent.clone()), "a file's folder holds it");
+        assert_eq!(working_dir(&ShellTarget::Items(vec![file.clone()].into())), Some(parent.clone()), "a file's folder holds it");
         assert_eq!(working_dir(&ShellTarget::One(file.clone())), Some(parent.clone()), "a file's folder holds it");
-        assert_eq!(working_dir(&ShellTarget::Items(vec![file.clone(), folder.clone()])), Some(parent.clone()), "several items keep the folder");
-        assert_eq!(working_dir(&ShellTarget::Items(vec![folder.clone(), other])), Some(parent.clone()), "several folders keep the folder");
+        assert_eq!(working_dir(&ShellTarget::Items(vec![file.clone(), folder.clone()].into())), Some(parent.clone()), "several items keep the folder");
+        assert_eq!(working_dir(&ShellTarget::Items(vec![folder.clone(), other].into())), Some(parent.clone()), "several folders keep the folder");
         assert_eq!(working_dir(&ShellTarget::Background(folder.clone())), Some(folder.clone()), "the empty area is its folder");
-        assert_eq!(working_dir(&ShellTarget::Items(Vec::new())), None);
+        assert_eq!(working_dir(&ShellTarget::Items(Vec::new().into())), None);
         let missing = parent.join("gone");
-        assert_eq!(working_dir(&ShellTarget::Items(vec![missing.clone()])), None, "an unreadable item names no directory");
+        assert_eq!(working_dir(&ShellTarget::Items(vec![missing.clone()].into())), None, "an unreadable item names no directory");
         assert_eq!(working_dir(&ShellTarget::One(missing)), None, "an unreadable item names no directory");
     }
 
@@ -3256,7 +3256,7 @@ mod background_cascading_menus {
         let (tx, rx) = std::sync::mpsc::channel();
         crate::sta::run(move |owner| {
             let res = (|| -> anyhow::Result<()> {
-                let (session, items) = super::build(owner, &super::ShellTarget::Items(vec![selected_for_sta]), false)?;
+                let (session, items) = super::build(owner, &super::ShellTarget::Items(vec![selected_for_sta].into()), false)?;
                 let mut guard = SessionGuard(Some(session));
                 let row = items
                     .iter()

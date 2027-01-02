@@ -208,7 +208,7 @@ fn open_together(files: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
     }
     let items = files.clone();
     let done = crate::sta::call(std::time::Duration::from_secs(30), move || {
-        crate::ctxmenu::invoke_default(windows::Win32::Foundation::HWND::default(), &crate::ctxmenu::ShellTarget::Items(items))
+        crate::ctxmenu::invoke_default(windows::Win32::Foundation::HWND::default(), &crate::ctxmenu::ShellTarget::Items(items.into()))
     });
     match done {
         Some(Ok(())) => {

@@ -14,7 +14,7 @@ fn main() {
     let items: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     let (tx, rx) = std::sync::mpsc::channel();
     rf_win::sta::run(move |owner| {
-        let out = match ctxmenu::build(owner, &ShellTarget::Items(items), false) {
+        let out = match ctxmenu::build(owner, &ShellTarget::Items(items.into()), false) {
             Ok((session, rows)) => {
                 ctxmenu::release(session);
                 rows.iter().filter(|r| !r.label.is_empty()).map(|r| format!("{} [{}]", r.label, r.verb)).collect()

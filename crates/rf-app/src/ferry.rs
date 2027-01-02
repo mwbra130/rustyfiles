@@ -840,14 +840,14 @@ fn primary(id: &'static str, p: &Palette, label: &str, run: impl Fn(&mut Window,
 // ------------------------------------------------------------------------------------------------------------------ sending
 
 /// The "Send with Ferry" submenu for `paths`: the devices seen now (the trusted ones first), and the way to the settings.
-pub(crate) fn menu_items(paths: &[PathBuf], cx: &App) -> Vec<Item> {
+pub(crate) fn menu_items(paths: &crate::ctx_menu::SharedPaths, cx: &App) -> Vec<Item> {
     let peers = cx.try_global::<Ferry>().map(|f| f.peers.clone()).unwrap_or_default();
     let mut v: Vec<Item> = peers
         .into_iter()
         .map(|peer| {
-            let paths = paths.to_vec();
+            let paths = paths.clone();
             let icon = MenuIcon::Lucide(if peer.trusted { L::ShieldCheck } else { L::Monitor });
-            Item::action(peer.name.clone(), icon, move |_, cx| send(&peer, paths.clone(), cx))
+            Item::action(peer.name.clone(), icon, move |_, cx| send(&peer, paths.to_vec(), cx))
         })
         .collect();
     if v.is_empty() {

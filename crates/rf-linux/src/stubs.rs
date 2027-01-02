@@ -236,7 +236,7 @@ pub mod ctxmenu {
 
     #[derive(Clone)]
     pub enum ShellTarget {
-        Items(Vec<PathBuf>),
+        Items(std::sync::Arc<[PathBuf]>),
         One(PathBuf),
         Background(PathBuf),
         Desktop(PathBuf),

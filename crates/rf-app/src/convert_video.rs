@@ -226,11 +226,11 @@ fn target_icon(target: VideoTarget) -> MenuIcon {
 
 /// The "Dönüştür" submenu of videos: one row a target. A click converts at the options a plain click uses; with Shift held the
 /// options are asked first.
-pub fn menu(items: &[PathBuf], targets: &[VideoTarget]) -> Vec<Item> {
+pub fn menu(items: &crate::ctx_menu::SharedPaths, targets: &[VideoTarget]) -> Vec<Item> {
     let mut rows: Vec<Item> = targets
         .iter()
         .map(|&target| {
-            let items = items.to_vec();
+            let items = items.clone();
             Item::action(label(target), target_icon(target), move |window, cx| {
                 if crate::ctx_menu::shift_down() {
                     options_dialog(items.clone(), target, window, cx);
@@ -238,7 +238,7 @@ pub fn menu(items: &[PathBuf], targets: &[VideoTarget]) -> Vec<Item> {
                     let options = crate::convert_defaults::rows(cx, &format!("video:{}", label(target)), 5)
                         .map(|v| options_from_rows(v[0], v[1], v[2], v[3], v[4]))
                         .unwrap_or_default();
-                    crate::status_center::convert_videos(cx, items.clone(), target, options);
+                    crate::status_center::convert_videos(cx, items.to_vec(), target, options);
                 }
             })
         })
@@ -269,7 +269,7 @@ pub fn options_from_rows(res: usize, quality: usize, fps: usize, side: usize, ti
 }
 
 /// Shift+click on a target: the options that matter for it, then the conversion.
-fn options_dialog(items: Vec<PathBuf>, target: VideoTarget, window: &mut Window, cx: &mut App) {
+fn options_dialog(items: crate::ctx_menu::SharedPaths, target: VideoTarget, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Choice, Kind};
     use std::cell::Cell;
     use std::rc::Rc;
@@ -303,7 +303,7 @@ fn options_dialog(items: Vec<PathBuf>, target: VideoTarget, window: &mut Window,
         if keep.get() {
             crate::convert_defaults::save(cx, &key, &[&res, &quality, &fps, &side, &time]);
         }
-        crate::status_center::convert_videos(cx, items.clone(), target, options_from_rows(res.get(), quality.get(), fps.get(), side.get(), time.get()));
+        crate::status_center::convert_videos(cx, items.to_vec(), target, options_from_rows(res.get(), quality.get(), fps.get(), side.get(), time.get()));
         Ok(())
     });
     let cancel = Button::new(t!("İptal"), Kind::Normal, |_, _, _| Ok(()));

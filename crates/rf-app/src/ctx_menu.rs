@@ -4,6 +4,12 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+
+/// The paths a menu acts on, shared by every row. A row keeps this one list and
+/// copies it only when the row is chosen and the work needs its own list, so
+/// opening a menu on a big selection does not copy every path for every row.
+pub(crate) type SharedPaths = Arc<[PathBuf]>;
 
 use futures::channel::oneshot;
 use rf_ui::IconName as L;
@@ -211,7 +217,7 @@ pub(crate) struct MenuJob {
 
 /// A menu prepared while the pointer rested on these items (Settings › "Prepare the menu ahead").
 pub(crate) struct PreparedMenu {
-    key: Vec<PathBuf>,
+    key: SharedPaths,
     at: std::time::Instant,
     job: MenuJob,
 }
@@ -220,7 +226,7 @@ pub(crate) struct PreparedMenu {
 /// follows at once) and Windows 11's packaged commands. "Open with"'s handlers are read on their own background thread
 /// (issue 2115, 2756), so that submenu no longer waits behind this job: it used to be filled at the very end of it, behind a
 /// `CoCreateInstance` that can hang for good (issue 2713).
-fn start_menu_job(target: ShellTarget, pkg_items: Vec<PathBuf>, background: bool) -> MenuJob {
+fn start_menu_job(target: ShellTarget, pkg_items: SharedPaths, background: bool) -> MenuJob {
     let (tx, first) = oneshot::channel();
     // The submenus the shell fills only when they open ("Cast to device") are left out of the first answer and filled
     // right after it: filling one took 70–210 ms, and nothing of Windows' showed until it was done.
@@ -336,7 +342,7 @@ impl FolderView {
             self.show_native_menu(background, window, cx);
             return;
         }
-        let items = if background { Vec::new() } else { self.selection_paths() };
+        let items: SharedPaths = if background { Vec::new() } else { self.selection_paths() }.into();
         let Some(dir) = self.menu_dir(&items) else { return };
         let background = background || items.is_empty();
         let me = cx.entity().downgrade();
@@ -344,9 +350,9 @@ impl FolderView {
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
         // Start the shell and Send to together. The popup waits for the merged rows (issue 1998).
-        let pkg_items = if background { vec![dir.clone()] } else { items.clone() };
+        let pkg_items: SharedPaths = if background { vec![dir.clone()].into() } else { items.clone() };
         let job = match self.prepared_menu.take() {
-            Some(p) if !background && p.key == items && p.at.elapsed() < PREPARED_FOR => p.job,
+            Some(p) if !background && *p.key == *items && p.at.elapsed() < PREPARED_FOR => p.job,
             _ => start_menu_job(target, pkg_items, background),
         };
         let pos = window.mouse_position();
@@ -574,18 +580,18 @@ impl FolderView {
         }
         let Some(&ei) = self.visible.get(vi) else { return };
         // what a right click on it would show the menu of: the selection if it is in it, else the item alone
-        let items: Vec<PathBuf> = if self.selected.contains(&ei) { self.selection_paths() } else { self.path_of(ei).into_iter().collect() };
+        let items: SharedPaths = if self.selected.contains(&ei) { self.selection_paths() } else { self.path_of(ei).into_iter().collect() }.into();
         if items.is_empty() || self.menu_dir(&items).is_none() {
             return;
         }
-        if self.prepared_menu.as_ref().is_some_and(|p| p.key == items && p.at.elapsed() < RENEW_AFTER) {
+        if self.prepared_menu.as_ref().is_some_and(|p| *p.key == *items && p.at.elapsed() < RENEW_AFTER) {
             return;
         }
         self.prepare_menu(items, RENEWALS, cx);
     }
 
     /// Builds the menu of `items` ahead, and builds it anew up to `renewals` times while the pointer rests and nothing used it.
-    fn prepare_menu(&mut self, items: Vec<PathBuf>, renewals: u8, cx: &mut Context<Self>) {
+    fn prepare_menu(&mut self, items: SharedPaths, renewals: u8, cx: &mut Context<Self>) {
         let job = start_menu_job(ShellTarget::Items(items.clone()), items.clone(), false);
         let at = std::time::Instant::now();
         self.prepared_menu = Some(PreparedMenu { key: items.clone(), at, job });
@@ -607,7 +613,7 @@ impl FolderView {
 
     /// The menu `menu` of `items` took the prepared one with it. When it closes and the pointer is still where it was, the next one
     /// is prepared: no hover comes for a pointer that did not move, and a second right click there waited for the shell (issue 6605).
-    fn prepare_again_after(&mut self, menu: &Entity<fluent_menu::MenuView>, items: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn prepare_again_after(&mut self, menu: &Entity<fluent_menu::MenuView>, items: SharedPaths, cx: &mut Context<Self>) {
         // (where the pointer's place is not known, `cursor` says the same always)
         if !cfg!(windows) || !cx.global::<crate::settings::Settings>().menu.prepare_on_hover {
             return;
@@ -615,7 +621,7 @@ impl FolderView {
         let at = cursor();
         cx.observe_release(menu, move |v, _, cx| {
             // (a command of the menu may have renamed the item, or taken it away)
-            let same = cursor() == at && v.selection_paths() == items;
+            let same = cursor() == at && v.selection_paths().as_slice() == &*items;
             if same && v.prepared_menu.is_none() && !fluent_menu::is_open(cx) && !v.native_menu && v.renaming.is_none() {
                 v.prepare_menu(items.clone(), RENEWALS, cx);
             }
@@ -667,7 +673,7 @@ impl FolderView {
     }
 
     /// `text` is the menu's text colour, for the line icon of "Open" in the Explorer look.
-    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], text: gpui::Hsla, cx: &mut Context<Self>) -> Menu {
+    fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &SharedPaths, text: gpui::Hsla, cx: &mut Context<Self>) -> Menu {
         let single_dir = items.len() == 1 && self.selected_is_single_dir();
         // Members of an archive (ZIP, 7z, RAR... opened like a folder) have no file of their own: the rows that need one are left out
         // (a shortcut, running as administrator, compressing, tags, the Shelf, the terminal...), and the few that make sense take an
@@ -846,21 +852,21 @@ impl FolderView {
         if full && !in_archive {
             v.push(Item::action(t!("Çoğalt"), icon(L::CopyPlus), act(me, |v, _, cx| v.duplicate_selected(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Alt+D", cx)));
             // which programs hold these open (the reason a delete or a move says another program uses a file)
-            let held = items.to_vec();
-            v.push(Item::action(t!("Kullanan programlar"), icon(L::Lock), act(me, move |v, w, cx| v.show_lockers(held.clone(), w, cx))));
+            let held = items.clone();
+            v.push(Item::action(t!("Kullanan programlar"), icon(L::Lock), act(me, move |v, w, cx| v.show_lockers(held.to_vec(), w, cx))));
             // past the Recycle Bin, as Shift+Delete (issue 458: it was only the shortcut)
             v.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, |v, w, cx| v.delete_selected(true, w, cx))).hint(crate::keymap_editor::menu_keys("Shift+Del", cx)).enabled(!crate::status_center::has_root(items)));
         }
         if full && mp.create_shortcut && !in_archive {
-            let link_items = items.to_vec();
+            let link_items = items.clone();
             v.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, cx| create_shortcuts(link_items.clone(), cx)));
         }
         // in the normal menu too when several items in a plain folder are selected (issue 3041: the website names this command
         // but only the full menu showed it and Show more options holds the shell rows only)
         let plain_folder = matches!(self.location(), Location::Path(_)) && !rf_win::ftp::is_ftp(dir) && rf_win::network::server_root(dir).is_none();
         if !self.is_search() && !in_archive && (full || (items.len() > 1 && plain_folder)) {
-            let sel = items.to_vec();
-            v.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))));
+            let sel = items.clone();
+            v.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.to_vec(), cx))));
         }
         if mp.disk_usage && full && single_dir && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_remote(&target_dir) {
             let d = target_dir.clone();
@@ -1005,7 +1011,7 @@ impl FolderView {
             }
         }
         if !items.is_empty() && items.iter().all(|p| rf_win::fileactions::is_font(p)) {
-            let fonts = items.to_vec();
+            let fonts = items.clone();
             v.push(Item::action(t!("Yazı tipini yükle"), icon(L::Type), move |w, cx| {
                 let fonts = fonts.clone();
                 let title = format!("{} {}", t!("Yazı tipi yükleniyor:"), crate::i18n::items(fonts.len()));
@@ -1032,9 +1038,9 @@ impl FolderView {
         // Print, for files a program on this PC has a print command for (issue 1125; a switch in Settings, off by default). Looked up
         // for a short selection only: each file's type is asked.
         if mp.print && !in_archive && !items.is_empty() && items.len() <= 32 && items.iter().all(|p| p.is_file() && rf_win::fileactions::can_print(p)) {
-            let files = items.to_vec();
+            let files = items.clone();
             v.push(Item::action(t!("Yazdır"), icon(L::Printer), move |_, _| {
-                let files = files.clone();
+                let files = files.to_vec();
                 rf_win::sta::run(move |owner| {
                     if let Err(e) = rf_win::fileactions::print(owner, files, cursor()) {
                         log::warn!("print: {e:#}");
@@ -1047,10 +1053,10 @@ impl FolderView {
         // The listing already read the mode with the size, so the menu does not touch the disk on the interface thread.
         #[cfg(target_os = "linux")]
         if !in_archive && let Some(all_exec) = self.selection_all_executable(items, cx) {
-            let paths = items.to_vec();
+            let paths = items.clone();
             let label = if all_exec { t!("Çalıştırma iznini kaldır") } else { t!("Çalıştırılabilir yap") };
             v.push(
-                Item::action(label, icon(L::Play), act(me, move |v, w, cx| v.toggle_executable(paths.clone(), !all_exec, w, cx)))
+                Item::action(label, icon(L::Play), act(me, move |v, w, cx| v.toggle_executable(paths.to_vec(), !all_exec, w, cx)))
                     .checked(all_exec),
             );
         }
@@ -1061,7 +1067,7 @@ impl FolderView {
         if mp.compress && !in_archive {
             let compress_icon = icon(L::Archive);
             let quick = cx.global::<crate::settings::Settings>().quick_compress;
-            let quick_items = items.to_vec();
+            let quick_items = items.clone();
             let sub_items = compress_menu(items);
             // (a click on the row compresses at once in the format chosen in Settings; hovering shows the other ways)
             v.push(match quick_compress_format(quick) {
@@ -1101,7 +1107,7 @@ impl FolderView {
         raise(&mut v, extract_from, &mut type_at);
         // in a tag's view: take that tag off here, without going to the item's folder (issue 469)
         if let rf_core::history::Location::Tag(id) = self.location().clone() {
-            let paths = items.to_vec();
+            let paths = items.clone();
             v.push(Item::action(t!("Etiketi kaldır"), icon(L::Tag), act(me, move |this, _, cx| {
                 crate::tags::update(cx, |t| {
                     let on: Vec<PathBuf> = paths.iter().filter(|p| t.has(p, id)).cloned().collect();
@@ -1116,7 +1122,7 @@ impl FolderView {
             if !matches!(self.location(), rf_core::history::Location::Tag(_))
                 && cx.global::<crate::tags::Tags>().0.any_tagged(items)
             {
-                let paths = items.to_vec();
+                let paths = items.clone();
                 v.push(Item::action(t!("Tüm etiketleri kaldır"), icon(L::Tag), act(me, move |_, _, cx| {
                     crate::tags::update(cx, |t| t.clear(&paths));
                     cx.notify();
@@ -1127,15 +1133,15 @@ impl FolderView {
             v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, true, self.is_compared(), cx)));
         }
         if full && mp.shelf && !in_archive {
-            let shelf_items = items.to_vec();
-            v.push(Item::action(t!("Rafa ekle"), icon(L::Inbox), act(me, move |_, _, cx| cx.emit(FolderEvent::AddToShelf(shelf_items.clone())))).hint(crate::keymap_editor::menu_keys("Ctrl+Shift+S", cx)));
+            let shelf_items = items.clone();
+            v.push(Item::action(t!("Rafa ekle"), icon(L::Inbox), act(me, move |_, _, cx| cx.emit(FolderEvent::AddToShelf(shelf_items.to_vec())))).hint(crate::keymap_editor::menu_keys("Ctrl+Shift+S", cx)));
         }
         if !in_archive && crate::ferry::running(cx) {
             v.push(Item::sub(t!("Ferry ile gönder"), icon(L::Send), crate::ferry::menu_items(items, cx)));
         }
         if !self.is_search() && !in_archive && crate::bulk_rename::can_bulk_rename(items) {
-            let b = items.to_vec();
-            v.push(Item::action(t!("Toplu yeniden adlandır…"), icon(L::PencilLine), act(me, move |_, _, cx| cx.emit(FolderEvent::BulkRename(b.clone())))).hint("F2"));
+            let b = items.clone();
+            v.push(Item::action(t!("Toplu yeniden adlandır…"), icon(L::PencilLine), act(me, move |_, _, cx| cx.emit(FolderEvent::BulkRename(b.to_vec())))).hint("F2"));
         }
         // "Move to a folder": the selection into one of this folder's own folders, or into a new one made for it, without opening
         // the folder or cutting and pasting. Only in a plain folder: search results come from many folders, and an FTP server or a
@@ -1144,11 +1150,11 @@ impl FolderView {
             v.push(Item::sub(t!("Klasöre taşı"), icon(L::FolderInput), self.move_to_items(me, dir, items)));
         }
         if self.dual && !in_archive {
-            let (c, m) = (items.to_vec(), items.to_vec());
+            let (c, m) = (items.clone(), items.clone());
             v.push(
-                Item::action(t!("Diğer panele kopyala"), icon(L::CopyPlus), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Copy, c.clone()))))
+                Item::action(t!("Diğer panele kopyala"), icon(L::CopyPlus), act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Copy, c.to_vec()))))
                     .hint(crate::keymap_editor::menu_keys("Shift+F5", cx))
-                    .side(L::MoveRight, t!("Diğer panele taşı"), false, act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, m.clone())))),
+                    .side(L::MoveRight, t!("Diğer panele taşı"), false, act(me, move |_, _, cx| cx.emit(FolderEvent::ToOtherPane(Transfer::Move, m.to_vec())))),
             );
         }
         if single_dir && mp.terminal && can_open_terminal(&target_dir) {
@@ -1171,11 +1177,11 @@ impl FolderView {
         if self.home_target().is_some() {
             // Home's recent items: take one off this list (issue 2360). The file stays, and Windows' own recent items are left
             // alone; the item comes back when it is used again, as with "Clear" above the list.
-            let gone: Vec<PathBuf> = items.to_vec();
+            let gone = items.clone();
             v.push(Item::action(t!("Son kullanılanlardan kaldır"), icon(L::ListX), move |_, cx| {
                 let at = crate::places::now_ms_pub();
                 crate::settings::update(cx, |s| {
-                    for p in &gone {
+                    for p in gone.iter() {
                         if let Some(e) = s.recent_removed.iter_mut().find(|(q, _)| q == p) {
                             e.1 = at;
                         } else {
@@ -1215,11 +1221,11 @@ impl FolderView {
     /// The rows of "Klasöre taşı": a new folder for the selection (made, filled and then named in the list, as "Seçimle klasör
     /// oluştur" does), any other folder (discussion 2799), then the folders the list shows here. From the loaded listing, so opening
     /// the menu reads nothing from the disk; the move itself goes through the Status Center (progress, the same-name question, Undo).
-    fn move_to_items(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf]) -> Vec<Item> {
-        let (sel, any) = (items.to_vec(), items.to_vec());
+    fn move_to_items(&self, me: &Me, dir: &std::path::Path, items: &SharedPaths) -> Vec<Item> {
+        let (sel, any) = (items.clone(), items.clone());
         let mut v = vec![
-            Item::action(t!("Yeni klasör"), icon(L::FolderPlus), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))),
-            Item::action(t!("Klasör seç…"), icon(L::FolderSearch), move |_, cx| crate::status_center::move_pick(cx, any.clone())),
+            Item::action(t!("Yeni klasör"), icon(L::FolderPlus), act(me, move |v, _, cx| v.folder_with_selection(sel.to_vec(), cx))),
+            Item::action(t!("Klasör seç…"), icon(L::FolderSearch), move |_, cx| crate::status_center::move_pick(cx, any.to_vec())),
         ];
         let shown = self.visible.iter().map(|&ei| self.entry(ei)).filter(|e| e.is_dir()).map(|e| &*e.name);
         let targets = move_targets(shown, items);
@@ -1228,8 +1234,8 @@ impl FolderView {
         }
         let folder = MenuIcon::Tinted(L::Folder, crate::theme::kind_color(crate::icons::Category::Folder, true));
         for name in targets {
-            let (sources, dest) = (items.to_vec(), dir.join(&name));
-            v.push(Item::action(name, folder.clone(), move |_, cx| crate::status_center::transfer(cx, Transfer::Move, sources.clone(), dest.clone())));
+            let (sources, dest) = (items.clone(), dir.join(&name));
+            v.push(Item::action(name, folder.clone(), move |_, cx| crate::status_center::transfer(cx, Transfer::Move, sources.to_vec(), dest.clone())));
         }
         v
     }
@@ -1649,7 +1655,7 @@ impl FolderView {
                 return;
             }
             BarMenu::Compress => {
-                let sel = self.selection_paths();
+                let sel: SharedPaths = self.selection_paths().into();
                 if sel.is_empty() {
                     return;
                 }
@@ -1658,9 +1664,9 @@ impl FolderView {
             BarMenu::Extract => {
                 // inside an archive: the archive that is open (its members are not files to extract one by one)
                 if let Some(archive) = self.location().path().and_then(crate::archive_view::open_archive_by_name) {
-                    extract_menu(&[archive])
+                    extract_menu(&SharedPaths::from(vec![archive]))
                 } else {
-                    let sel = self.selection_paths();
+                    let sel: SharedPaths = self.selection_paths().into();
                     if sel.is_empty() || !sel.iter().all(|p| rf_archive::is_supported(p)) {
                         return;
                     }
@@ -1668,7 +1674,7 @@ impl FolderView {
                 }
             }
             BarMenu::Ferry => {
-                let sel = self.selection_paths();
+                let sel: SharedPaths = self.selection_paths().into();
                 // (members of an archive have no file of their own to send, as in the right-click menu)
                 if sel.is_empty() || sel.iter().any(|p| crate::archive_view::split(p).is_some() && !p.exists()) {
                     return;
@@ -1901,14 +1907,14 @@ fn select_items(me: &Me, has_selection: bool, compared: bool, cx: &App) -> Vec<I
     v
 }
 
-fn tag_items(me: &Me, items: &[PathBuf], cx: &App) -> Vec<Item> {
+fn tag_items(me: &Me, items: &SharedPaths, cx: &App) -> Vec<Item> {
     let store = &cx.global::<crate::tags::Tags>().0;
     store
         .defs
         .iter()
         .map(|d| {
             let all = items.iter().all(|p| store.has(p, d.id));
-            let (paths, id) = (items.to_vec(), d.id);
+            let (paths, id) = (items.clone(), d.id);
             let color = crate::tags::color(d.color);
             Item::action(crate::i18n::td(&d.name), MenuIcon::Dot(color), act(me, move |_, _, cx| {
                 crate::tags::update(cx, |t| t.toggle(&paths, id));
@@ -1943,7 +1949,7 @@ fn archive_stem(items: &[PathBuf]) -> Option<(PathBuf, String)> {
 /// The "Dönüştür" submenu's rows for `items`, or None when the converter has nothing for them. One kind of file at a time, in this
 /// order: pictures (and one PDF of them), archives, text and documents, PDF pages, tables, audio, video. The right-click menu and
 /// the convert ring (`convert_ring`) both take their rows from here.
-pub(crate) fn convert_rows(items: &[PathBuf]) -> Option<Vec<Item>> {
+pub(crate) fn convert_rows(items: &SharedPaths) -> Option<Vec<Item>> {
     let targets = convert_targets(items);
     if !targets.is_empty() {
         let mut rows = convert_menu(items, &targets);
@@ -1996,7 +2002,7 @@ fn convert_targets(items: &[PathBuf]) -> Vec<rf_convert::PictureFormat> {
 
 /// The "Resimleri dönüştür" submenu's rows for `folders`: every picture format, since what is in them is read only when one is
 /// chosen. None for a folder that has no path of its own (on a phone, on an FTP server).
-fn folder_convert_rows(folders: &[PathBuf]) -> Option<Vec<Item>> {
+fn folder_convert_rows(folders: &SharedPaths) -> Option<Vec<Item>> {
     if folders.is_empty() || !folders.iter().all(|p| p.is_absolute() && !rf_win::ftp::is_remote(p)) {
         return None;
     }
@@ -2054,11 +2060,11 @@ fn audio_convert_targets(items: &[PathBuf]) -> Vec<rf_convert::AudioFormat> {
 }
 
 /// The "Dönüştür" submenu of audio files: one row a target format; Shift+click asks for the bitrate, rate, channels and the rest first.
-fn audio_convert_menu(items: &[PathBuf], targets: &[rf_convert::AudioFormat]) -> Vec<Item> {
+fn audio_convert_menu(items: &SharedPaths, targets: &[rf_convert::AudioFormat]) -> Vec<Item> {
     let mut rows: Vec<Item> = targets
         .iter()
         .map(|&format| {
-            let items = items.to_vec();
+            let items = items.clone();
             Item::action(format.label(), icon(L::FileMusic), move |window, cx| {
                 if shift_down() {
                     audio_options_dialog(items.clone(), format, window, cx);
@@ -2066,7 +2072,7 @@ fn audio_convert_menu(items: &[PathBuf], targets: &[rf_convert::AudioFormat]) ->
                     let options = crate::convert_defaults::rows(cx, &format!("audio:{}", format.label()), 5)
                         .map(|v| audio_options(v[0], v[1], v[2], v[3], v[4]))
                         .unwrap_or_default();
-                    crate::status_center::convert_audio(cx, items.clone(), format, options);
+                    crate::status_center::convert_audio(cx, items.to_vec(), format, options);
                 }
             })
         })
@@ -2074,7 +2080,7 @@ fn audio_convert_menu(items: &[PathBuf], targets: &[rf_convert::AudioFormat]) ->
     // the format the files are in already, with its options first, as for pictures (issue 2847: an MP3 at a lower bitrate)
     let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
     if let Some(own) = rf_convert::audio_own_format(exts.iter().map(String::as_str)) {
-        let items = items.to_vec();
+        let items = items.clone();
         rows.push(Item::action(format!("{}…", own.label()), icon(L::FileMusic), move |window, cx| audio_options_dialog(items.clone(), own, window, cx)));
     }
     rows.push(Item::Separator);
@@ -2132,7 +2138,7 @@ mod audio_convert_tests {
 }
 
 /// Shift+click on a target of "Dönüştür" for audio: the bitrate, sample rate, channels, bit depth and tags, then the conversion.
-fn audio_options_dialog(items: Vec<PathBuf>, format: rf_convert::AudioFormat, window: &mut Window, cx: &mut App) {
+fn audio_options_dialog(items: SharedPaths, format: rf_convert::AudioFormat, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Choice, Kind};
     let cell = || std::rc::Rc::new(std::cell::Cell::new(0usize));
     let (bitrate, rate, channels, bits, tags) = (std::rc::Rc::new(std::cell::Cell::new(3usize)), cell(), cell(), cell(), cell());
@@ -2167,7 +2173,7 @@ fn audio_options_dialog(items: Vec<PathBuf>, format: rf_convert::AudioFormat, wi
         if keep.get() {
             crate::convert_defaults::save(cx, &key, &[&bitrate, &rate, &channels, &bits, &tags]);
         }
-        crate::status_center::convert_audio(cx, items.clone(), format, audio_options(bitrate.get(), rate.get(), channels.get(), bits.get(), tags.get()));
+        crate::status_center::convert_audio(cx, items.to_vec(), format, audio_options(bitrate.get(), rate.get(), channels.get(), bits.get(), tags.get()));
         Ok(())
     });
     let cancel = Button::new(t!("İptal"), Kind::Normal, |_, _, _| Ok(()));
@@ -2176,19 +2182,19 @@ fn audio_options_dialog(items: Vec<PathBuf>, format: rf_convert::AudioFormat, wi
 
 
 /// The document family's rows (PDF, DOCX, and text from a DOCX / EPUB / ODT): one conversion of each selected file, beside it.
-fn document_menu(items: &[PathBuf], targets: &[rf_convert::DocFormat]) -> Vec<Item> {
+fn document_menu(items: &SharedPaths, targets: &[rf_convert::DocFormat]) -> Vec<Item> {
     targets
         .iter()
         .map(|&format| {
-            let items = items.to_vec();
-            Item::action(format.label().to_string(), icon(L::FileText), move |_, cx| crate::convert_documents::convert_documents(cx, items.clone(), format))
+            let items = items.clone();
+            Item::action(format.label().to_string(), icon(L::FileText), move |_, cx| crate::convert_documents::convert_documents(cx, items.to_vec(), format))
         })
         .collect()
 }
 
 /// A selection of pictures into a PDF: one file with a page a picture, in the selection's name order (and, for more than one
 /// picture, a PDF each). Shift+click asks for the quality first.
-fn picture_pdf_rows(items: &[PathBuf]) -> Vec<Item> {
+fn picture_pdf_rows(items: &SharedPaths) -> Vec<Item> {
     let mut rows = Vec::new();
     for one_file in [true, false] {
         if !one_file && items.len() < 2 {
@@ -2199,12 +2205,12 @@ fn picture_pdf_rows(items: &[PathBuf]) -> Vec<Item> {
             (true, true) => t!("PDF (tek dosya)").to_string(),
             (true, false) => t!("PDF (her resim ayrı)").to_string(),
         };
-        let items = items.to_vec();
+        let items = items.clone();
         rows.push(Item::action(label, icon(L::FileText), move |window, cx| {
             if shift_down() {
-                crate::convert_documents::pictures_pdf_options_dialog(items.clone(), one_file, window, cx);
+                crate::convert_documents::pictures_pdf_options_dialog(items.to_vec(), one_file, window, cx);
             } else {
-                crate::convert_documents::convert_pictures_to_pdf(cx, items.clone(), crate::convert_documents::pictures_pdf_defaults(cx), one_file);
+                crate::convert_documents::convert_pictures_to_pdf(cx, items.to_vec(), crate::convert_documents::pictures_pdf_defaults(cx), one_file);
             }
         }));
     }
@@ -2212,17 +2218,17 @@ fn picture_pdf_rows(items: &[PathBuf]) -> Vec<Item> {
 }
 
 /// The pages of PDFs as pictures, one file a page (Shift+click: the resolution first).
-fn pdf_pages_menu(items: &[PathBuf]) -> Vec<Item> {
+fn pdf_pages_menu(items: &SharedPaths) -> Vec<Item> {
     let mut rows: Vec<Item> = crate::convert_documents::PAGE_FORMATS
         .iter()
         .map(|&format| {
-            let items = items.to_vec();
+            let items = items.clone();
             Item::action(t!("{format} (her sayfa ayrı)").replace("{format}", format.label()), icon(L::FileImage), move |window, cx| {
                 if shift_down() {
-                    crate::convert_documents::pdf_pages_options_dialog(items.clone(), format, window, cx);
+                    crate::convert_documents::pdf_pages_options_dialog(items.to_vec(), format, window, cx);
                 } else {
                     let (options, dpi) = crate::convert_documents::pdf_pages_defaults(cx, format);
-                    crate::convert_documents::convert_pdf_pages(cx, items.clone(), format, options, dpi);
+                    crate::convert_documents::convert_pdf_pages(cx, items.to_vec(), format, options, dpi);
                 }
             })
         })
@@ -2241,18 +2247,18 @@ fn table_convert_targets(items: &[PathBuf]) -> Vec<rf_convert::TableFormat> {
 
 /// The "Dönüştür" submenu of tables: one row a target format. A click converts every selected file beside itself; with Shift held
 /// the formats that have a choice (CSV's separator, JSON's layout) ask first. The last row says so.
-fn table_convert_menu(items: &[PathBuf], targets: &[rf_convert::TableFormat]) -> Vec<Item> {
+fn table_convert_menu(items: &SharedPaths, targets: &[rf_convert::TableFormat]) -> Vec<Item> {
     use rf_convert::TableFormat as F;
     let mut rows: Vec<Item> = targets
         .iter()
         .map(|&format| {
-            let items = items.to_vec();
+            let items = items.clone();
             Item::action(format.label().to_string(), icon(L::FileSpreadsheet), move |window, cx| {
                 if shift_down() && matches!(format, F::Csv | F::Json) {
                     table_options_dialog(items.clone(), format, window, cx);
                 } else {
                     let options = crate::convert_defaults::rows(cx, &format!("table:{}", format.label()), 1).map(|v| table_options(format, v[0])).unwrap_or_default();
-                    crate::status_center::convert_tables(cx, items.clone(), format, options);
+                    crate::status_center::convert_tables(cx, items.to_vec(), format, options);
                 }
             })
         })
@@ -2263,7 +2269,7 @@ fn table_convert_menu(items: &[PathBuf], targets: &[rf_convert::TableFormat]) ->
 }
 
 /// Shift+click on CSV or JSON in a table's "Dönüştür": the separator or the layout, then the conversion.
-fn table_options_dialog(items: Vec<PathBuf>, format: rf_convert::TableFormat, window: &mut Window, cx: &mut App) {
+fn table_options_dialog(items: SharedPaths, format: rf_convert::TableFormat, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Choice, Kind};
     let pick = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let (label, options): (SharedString, Vec<SharedString>) = if format == rf_convert::TableFormat::Csv {
@@ -2280,7 +2286,7 @@ fn table_options_dialog(items: Vec<PathBuf>, format: rf_convert::TableFormat, wi
         if keep.get() {
             crate::convert_defaults::save(cx, &key, &[&pick]);
         }
-        crate::status_center::convert_tables(cx, items.clone(), format, table_options(format, pick.get()));
+        crate::status_center::convert_tables(cx, items.to_vec(), format, table_options(format, pick.get()));
         Ok(())
     });
     let cancel = Button::new(t!("İptal"), Kind::Normal, |_, _, _| Ok(()));
@@ -2293,27 +2299,27 @@ fn table_options(format: rf_convert::TableFormat, pick: usize) -> rf_convert::Ta
     rf_convert::TableOptions { semicolon: second && format == rf_convert::TableFormat::Csv, compact_json: second && format == rf_convert::TableFormat::Json }
 }
 
-fn text_convert_menu(items: &[PathBuf], targets: &[rf_convert::TextFormat]) -> Vec<Item> {
+fn text_convert_menu(items: &SharedPaths, targets: &[rf_convert::TextFormat]) -> Vec<Item> {
     targets
         .iter()
         .map(|&format| {
-            let items = items.to_vec();
-            Item::action(format.label().to_string(), icon(L::FileText), move |_, cx| crate::status_center::convert_texts(cx, items.clone(), format))
+            let items = items.clone();
+            Item::action(format.label().to_string(), icon(L::FileText), move |_, cx| crate::status_center::convert_texts(cx, items.to_vec(), format))
         })
         .collect()
 }
 
-fn archive_convert_menu(items: &[PathBuf], targets: &[rf_archive::Format]) -> Vec<Item> {
+fn archive_convert_menu(items: &SharedPaths, targets: &[rf_archive::Format]) -> Vec<Item> {
     targets
         .iter()
         .map(|&format| {
-            let items = items.to_vec();
+            let items = items.clone();
             let label = match format {
                 rf_archive::Format::Zip => "ZIP".to_string(),
                 other => other.extension().to_string(),
             };
             Item::action(label, icon(L::FileArchive), move |_, cx| {
-                crate::status_center::convert_archives(cx, items.clone(), format)
+                crate::status_center::convert_archives(cx, items.to_vec(), format)
             })
         })
         .collect()
@@ -2321,11 +2327,11 @@ fn archive_convert_menu(items: &[PathBuf], targets: &[rf_archive::Format]) -> Ve
 
 /// One row a target format. A click converts every picture of `items` (pictures, or folders of them), next to its original, as the
 /// options last chosen say; a click with Shift held asks for the options first (quality, size).
-fn picture_format_rows(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
+fn picture_format_rows(items: &SharedPaths, targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
     targets
         .iter()
         .map(|&format| {
-            let items = items.to_vec();
+            let items = items.clone();
             Item::action(format.label(), icon(L::FileImage), move |window, cx| {
                 if shift_down() {
                     convert_options_dialog(items.clone(), format, window, cx);
@@ -2333,7 +2339,7 @@ fn picture_format_rows(items: &[PathBuf], targets: &[rf_convert::PictureFormat])
                     let options = crate::convert_defaults::rows(cx, &convert_key(format), 4)
                         .map(|v| convert_options(format, v[0], v[1], v[2], v[3]))
                         .unwrap_or_default();
-                    crate::status_center::convert_pictures(cx, items.clone(), format, options);
+                    crate::status_center::convert_pictures(cx, items.to_vec(), format, options);
                 }
             })
         })
@@ -2346,13 +2352,13 @@ fn options_hint() -> [Item; 2] {
 }
 
 /// The "Dönüştür" submenu of pictures: the formats, then the one they are in already.
-fn convert_menu(items: &[PathBuf], targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
+fn convert_menu(items: &SharedPaths, targets: &[rf_convert::PictureFormat]) -> Vec<Item> {
     let mut rows = picture_format_rows(items, targets);
     // the format the files are in already (issue 2847: a smaller JPEG of a JPEG). It always asks for the options first, hence the "…":
     // at the usual ones the copy would only be the same again, a little worse
     let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
     if let Some(own) = rf_convert::picture_own_format(exts.iter().map(String::as_str)) {
-        let items = items.to_vec();
+        let items = items.clone();
         rows.push(Item::action(format!("{}…", own.label()), icon(L::FileImage), move |window, cx| convert_options_dialog(items.clone(), own, window, cx)));
     }
     rows.extend(options_hint());
@@ -2413,10 +2419,10 @@ mod convert_tests {
     #[test]
     fn a_folder_is_offered_every_picture_format() {
         let here = std::env::temp_dir();
-        let rows = folder_convert_rows(&[here.join("a"), here.join("b.png")]).unwrap();
+        let rows = folder_convert_rows(&vec![here.join("a"), here.join("b.png")].into()).unwrap();
         assert_eq!(rows.len(), rf_convert::PictureFormat::ALL.len() + 2);
-        assert!(folder_convert_rows(&[here, "ftp://nas/photos".into()]).is_none());
-        assert!(folder_convert_rows(&[]).is_none());
+        assert!(folder_convert_rows(&vec![here, "ftp://nas/photos".into()].into()).is_none());
+        assert!(folder_convert_rows(&Vec::new().into()).is_none());
     }
 
     #[test]
@@ -2443,7 +2449,7 @@ mod convert_tests {
 }
 
 /// Shift+click on a target of "Dönüştür": the quality (for a format that has one) and the longest side, then the conversion.
-fn convert_options_dialog(items: Vec<PathBuf>, format: rf_convert::PictureFormat, window: &mut Window, cx: &mut App) {
+fn convert_options_dialog(items: SharedPaths, format: rf_convert::PictureFormat, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Choice, Kind};
     let quality = std::rc::Rc::new(std::cell::Cell::new(3usize));
     let side = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -2484,7 +2490,7 @@ fn convert_options_dialog(items: Vec<PathBuf>, format: rf_convert::PictureFormat
         if keep.get() {
             crate::convert_defaults::save(cx, &key, &[&quality, &side, &metadata, &frames]);
         }
-        crate::status_center::convert_pictures(cx, items.clone(), format, convert_options(format, quality.get(), side.get(), metadata.get(), frames.get()));
+        crate::status_center::convert_pictures(cx, items.to_vec(), format, convert_options(format, quality.get(), side.get(), metadata.get(), frames.get()));
         Ok(())
     });
     let cancel = Button::new(t!("İptal"), Kind::Normal, |_, _, _| Ok(()));
@@ -2493,10 +2499,10 @@ fn convert_options_dialog(items: Vec<PathBuf>, format: rf_convert::PictureFormat
 
 /// The "Sıkıştır" submenu for `items`: the archive dialog, then ZIP, 7z and (with WinRAR) RAR at once. Also the toolbar's Compress
 /// button's menu (discussion 677).
-pub(crate) fn compress_menu(items: &[PathBuf]) -> Vec<Item> {
-    let zip_items = items.to_vec();
-    let z7_items = items.to_vec();
-    let dlg_items = items.to_vec();
+pub(crate) fn compress_menu(items: &SharedPaths) -> Vec<Item> {
+    let zip_items = items.clone();
+    let z7_items = items.clone();
+    let dlg_items = items.clone();
     vec![
         Item::action(t!("Arşiv oluştur…"), icon(L::Archive), move |w, cx| create_archive_dialog(dlg_items.clone(), w, cx)),
         Item::Separator,
@@ -2505,11 +2511,11 @@ pub(crate) fn compress_menu(items: &[PathBuf]) -> Vec<Item> {
     ]
     .into_iter()
     .chain(crate::archive_view::winrar().is_some().then(|| {
-        let rar_items = items.to_vec();
+        let rar_items = items.clone();
         Item::action(t!("RAR olarak sıkıştır"), icon(L::FileArchive), move |_, cx| {
             if let Some((dir, stem)) = archive_stem(&rar_items) {
                 let dest = rf_win::fileops::unique_name(&dir, &stem, ".rar");
-                crate::status_center::compress_rar(cx, rar_items.clone(), dest, 5, None);
+                crate::status_center::compress_rar(cx, rar_items.to_vec(), dest, 5, None);
             }
         })
     }))
@@ -2530,12 +2536,12 @@ pub(crate) fn quick_extract_to(q: crate::settings::QuickExtract) -> Option<crate
 
 /// The "Çıkar" submenu for archives `items`: here, smartly, into a folder of its name, or to a folder chosen. Also the toolbar's
 /// Extract button's menu (discussion 677).
-fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
+fn extract_menu(items: &SharedPaths) -> Vec<Item> {
     use crate::status_center::ExtractTo;
-    let list = items.to_vec();
+    let list = items.clone();
     let act = |label: String, ic: L, to: ExtractTo| {
         let list = list.clone();
-        Item::action(label, icon(ic), move |_, cx| crate::status_center::extract_to(cx, list.clone(), to.clone()))
+        Item::action(label, icon(ic), move |_, cx| crate::status_center::extract_to(cx, list.to_vec(), to.clone()))
     };
     let named = if items.len() > 1 {
         t!("Her birini kendi klasörüne çıkar").to_string()
@@ -2548,13 +2554,13 @@ fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
         act(t!("Buraya çıkar").to_string(), L::FolderDown, ExtractTo::Here),
         act(t!("Akıllı çıkar").to_string(), L::Zap, ExtractTo::Smart),
         act(named, L::FolderInput, ExtractTo::Named),
-        Item::action(t!("Şuraya çıkar…"), icon(L::FolderSearch), move |_, cx| crate::status_center::extract_pick(cx, pick.clone())),
+        Item::action(t!("Şuraya çıkar…"), icon(L::FolderSearch), move |_, cx| crate::status_center::extract_pick(cx, pick.to_vec())),
     ]
 }
 
 /// The "Çıkar" row for archives `items`: the submenu above, and a click on the row itself extracts at once, as a click on "Sıkıştır"
 /// compresses (Settings › Files and folders). In a file window's menu and in the desktop's.
-pub(crate) fn extract_item(items: &[PathBuf], cx: &App) -> Item {
+pub(crate) fn extract_item(items: &SharedPaths, cx: &App) -> Item {
     use crate::settings::QuickExtract as X;
     use crate::status_center::ExtractTo;
     let sub_items = extract_menu(items);
@@ -2564,22 +2570,22 @@ pub(crate) fn extract_item(items: &[PathBuf], cx: &App) -> Item {
         X::Smart => ExtractTo::Smart,
         X::Here => ExtractTo::Here,
     };
-    let list = items.to_vec();
-    Item::sub_click(t!("Çıkar"), icon(L::FolderOutput), sub_items, move |_, cx| crate::status_center::extract_to(cx, list.clone(), to.clone()))
+    let list = items.clone();
+    Item::sub_click(t!("Çıkar"), icon(L::FolderOutput), sub_items, move |_, cx| crate::status_center::extract_to(cx, list.to_vec(), to.clone()))
 }
 
 /// The "Çıkar" row for `items` inside `archive`, which is open like a folder: only they come out, beside the archive or into a folder
 /// chosen. They are copied out as F5 copies them, so names already there are asked about and a password is asked for.
-fn extract_members_item(items: &[PathBuf], archive: &std::path::Path, cx: &App) -> Item {
+fn extract_members_item(items: &SharedPaths, archive: &std::path::Path, cx: &App) -> Item {
     // (beside the archive, where "Buraya çıkar" puts the whole of it: the open place itself is inside the file)
     let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-    let list = items.to_vec();
-    let here = move |_: &mut Window, cx: &mut App| crate::status_center::transfer(cx, Transfer::Copy, list.clone(), dir.clone());
-    let pick = items.to_vec();
+    let list = items.clone();
+    let here = move |_: &mut Window, cx: &mut App| crate::status_center::transfer(cx, Transfer::Copy, list.to_vec(), dir.clone());
+    let pick = items.clone();
     let sub_items = vec![
         Item::action(t!("Buraya çıkar"), icon(L::FolderDown), here.clone()),
         Item::action(t!("Şuraya çıkar…"), icon(L::FolderSearch), move |_, cx| {
-            crate::status_center::copy_pick_titled(cx, pick.clone(), t!("Çıkarılacak klasör").to_string())
+            crate::status_center::copy_pick_titled(cx, pick.to_vec(), t!("Çıkarılacak klasör").to_string())
         }),
     ];
     // (a click on the row extracts at once only with "Buraya çıkar" chosen in Settings: the other ways make a folder for a whole archive)
@@ -2604,28 +2610,28 @@ pub(crate) fn quick_compress_format(q: crate::settings::QuickCompress) -> Option
     }
 }
 
-pub(crate) fn quick_compress(cx: &mut App, items: Vec<PathBuf>, format: Option<rf_archive::Format>) {
+pub(crate) fn quick_compress(cx: &mut App, items: SharedPaths, format: Option<rf_archive::Format>) {
     match format {
         Some(f) => compress(cx, items, f),
         None => {
             if let Some((dir, stem)) = archive_stem(&items) {
                 let dest = rf_win::fileops::unique_name(&dir, &stem, ".rar");
-                crate::status_center::compress_rar(cx, items, dest, 5, None);
+                crate::status_center::compress_rar(cx, items.to_vec(), dest, 5, None);
             }
         }
     }
 }
 
-fn compress(cx: &mut App, items: Vec<PathBuf>, format: rf_archive::Format) {
+fn compress(cx: &mut App, items: SharedPaths, format: rf_archive::Format) {
     let Some((dir, stem)) = archive_stem(&items) else { return };
     let dest = dir.join(format!("{stem}.{}", format.extension()));
-    crate::status_center::compress(cx, items, dest, format);
+    crate::status_center::compress(cx, items.to_vec(), dest, format);
 }
 
 /// Files' "Create archive" dialog (see `archive_dialog`), for the archive beside the first item.
-fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+fn create_archive_dialog(items: SharedPaths, window: &mut Window, cx: &mut App) {
     let Some((dir, stem)) = archive_stem(&items) else { return };
-    crate::archive_dialog::show(items, dir, stem, window, cx);
+    crate::archive_dialog::show(items.to_vec(), dir, stem, window, cx);
 }
 
 /// Whether a terminal can start in `dir`: not on an FTP site, not on a server's list of shares (`\\server`), and not in an archive
@@ -2715,7 +2721,7 @@ pub(crate) fn open_terminal_on_click(d: PathBuf, m: &Modifiers) {
 
 /// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut"; "<name>.lnk" with Settings › Short names
 /// for new shortcuts. The first one that could not be made is told, as for a new folder.
-fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
+fn create_shortcuts(items: SharedPaths, cx: &mut App) {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
         rf_win::shell::ensure_com();
@@ -2723,7 +2729,7 @@ fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
         let mut made = Vec::new();
         let mut failed = None;
         let mut refused: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for target in items {
+        for target in items.iter().cloned() {
             let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
             let base = crate::ops::short_shortcut_name(&target).unwrap_or_else(|| format!("{} - {}", name.to_string_lossy(), t!("Kısayol")));
             let mut link = parent.join(format!("{base}{end}"));
@@ -3513,8 +3519,8 @@ fn drive_icons(drives: Vec<(PathBuf, String, L)>, images: Option<&Entity<crate::
 
 /// The "Send to" submenu: the SendTo folder's entries, then the removable and network drives, as Explorer's menu has them. A click
 /// drops the items on the entry (a copy or a link, never a move), on the shell's worker thread.
-fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, MenuIcon)>, items: Vec<PathBuf>) -> Pending {
-    let send = |target: PathBuf, items: Vec<PathBuf>| {
+fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, MenuIcon)>, items: SharedPaths) -> Pending {
+    let send = |target: PathBuf, items: SharedPaths| {
         move |_: &mut Window, _: &mut App| {
             let (target, items) = (target.clone(), items.clone());
             rf_win::sta::run(move |owner| {
@@ -3552,7 +3558,7 @@ fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, MenuIco
 /// submenu the shell fills when it opens, at the end of that work, which is what left it on
 /// "Loading…" (issue 2115).
 /// `others` (Linux): the programs of "Choose another app", which is then their submenu.
-fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: Vec<rf_win::openwith::App>, others: Vec<rf_win::openwith::App>, items: Vec<PathBuf>, cx: &mut App) -> Pending {
+fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: Vec<rf_win::openwith::App>, others: Vec<rf_win::openwith::App>, items: SharedPaths, cx: &mut App) -> Pending {
     let mut rows: Vec<Item> = own
         .into_iter()
         .map(|(program, picture)| {
@@ -3582,14 +3588,14 @@ fn open_with_pending(me: &Me, own: Vec<OwnProgram>, ext: Option<String>, apps: V
 }
 
 /// One program's row of "Open with": it opens `items` with that program.
-fn open_with_row(app: &rf_win::openwith::App, ext: String, items: Vec<PathBuf>, cx: &mut App) -> Item {
+fn open_with_row(app: &rf_win::openwith::App, ext: String, items: SharedPaths, cx: &mut App) -> Item {
     // (opened by the handler's identity, never by its name: two programs can share one, issue 3725)
     let id = app.id.clone();
     let picture = app.icon.as_ref().map(|i| fluent_menu::shell_menu_icon(i, cx)).unwrap_or_else(|| icon(L::AppWindow));
     Item::action(app.name.clone(), picture, move |_, cx| {
         let (ext, id, items) = (ext.clone(), id.clone(), items.clone());
         // an item inside an archive is extracted first (issue 2995)
-        crate::archive_view::with_real_items(cx, items, move |real| {
+        crate::archive_view::with_real_items(cx, items.to_vec(), move |real| {
             rf_win::sta::run(move |_| {
                 match rf_win::openwith::invoke(&ext, &id, &real) {
                     Ok(()) => real.iter().for_each(|f| rf_win::openrules::note_opened(f)),
@@ -3966,7 +3972,7 @@ impl FolderView {
         let target = match items.as_slice() {
             [] => ShellTarget::Background(PathBuf::from(&parsing)),
             [one] => ShellTarget::One(one.clone()),
-            _ => ShellTarget::Items(items),
+            _ => ShellTarget::Items(items.into()),
         };
         let (tx, rx) = oneshot::channel();
         rf_win::sta::run_menu(move |owner| {

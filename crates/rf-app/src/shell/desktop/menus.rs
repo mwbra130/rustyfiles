@@ -92,17 +92,18 @@ fn item_of(me: &Me, cmd: ItemCmd, paths: &[PathBuf], cx: &App) -> Item {
         // hovering shows the archive dialog and the other formats
         ItemCmd::Compress => {
             let quick = cx.global::<crate::settings::Settings>().quick_compress;
-            let quick_items = paths.to_vec();
-            let sub_items = crate::ctx_menu::compress_menu(paths);
+            let paths: crate::ctx_menu::SharedPaths = paths.into();
+            let quick_items = paths.clone();
+            let sub_items = crate::ctx_menu::compress_menu(&paths);
             match crate::ctx_menu::quick_compress_format(quick) {
                 Some(f) => Item::sub_click(t!("Sıkıştır"), icon(L::Archive), sub_items, move |_, cx| crate::ctx_menu::quick_compress(cx, quick_items.clone(), f)),
                 None => Item::sub(t!("Sıkıştır"), icon(L::Archive), sub_items),
             }
         }
-        ItemCmd::Extract => crate::ctx_menu::extract_item(paths, cx),
+        ItemCmd::Extract => crate::ctx_menu::extract_item(&paths.into(), cx),
         ItemCmd::SetBackground => crate::ctx_menu::background_item(paths.first().cloned().unwrap_or_default()),
         // the same Ferry submenu a file window has (issue 8104)
-        ItemCmd::Ferry => Item::sub(t!("Ferry ile gönder"), icon(L::Send), crate::ferry::menu_items(paths, cx)),
+        ItemCmd::Ferry => Item::sub(t!("Ferry ile gönder"), icon(L::Send), crate::ferry::menu_items(&paths.into(), cx)),
         ItemCmd::Properties => Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)),
     }
 }
@@ -242,7 +243,7 @@ impl DesktopView {
                 match paths.len() {
                     0 => None,
                     1 => Some(ShellTarget::One(paths[0].clone())),
-                    _ => Some(ShellTarget::Items(paths)),
+                    _ => Some(ShellTarget::Items(paths.into())),
                 }
             }
             _ => None,

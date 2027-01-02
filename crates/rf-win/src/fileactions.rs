@@ -114,7 +114,7 @@ pub fn print(owner: windows::Win32::Foundation::HWND, files: Vec<PathBuf>, scree
     let (own, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| has_verb(p, "print"));
     let mut result = Ok(());
     if !own.is_empty() {
-        result = crate::ctxmenu::invoke_verb(owner, &crate::ctxmenu::ShellTarget::Items(own), "print", screen);
+        result = crate::ctxmenu::invoke_verb(owner, &crate::ctxmenu::ShellTarget::Items(own.into()), "print", screen);
     }
     for p in others {
         // (one file that fails does not keep the rest from the printer)
