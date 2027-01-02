@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, SystemTime};
@@ -40,8 +41,24 @@ impl Member {
     }
 }
 
+/// A member on its way to the writer: a tar's own, or one of the list built before anything was written, shared with a 7z's writer.
+pub(crate) enum MemberRef {
+    Own(Member),
+    Shared(Arc<Member>),
+}
+
+impl std::ops::Deref for MemberRef {
+    type Target = Member;
+    fn deref(&self) -> &Member {
+        match self {
+            MemberRef::Own(m) => m,
+            MemberRef::Shared(m) => m,
+        }
+    }
+}
+
 enum Msg {
-    Member(Member),
+    Member(MemberRef),
     Data(Vec<u8>),
     End,
 }
@@ -70,21 +87,28 @@ pub(crate) fn convert(
     let requested = dir.join(format!("{stem}.{}", format.extension()));
     let (dest, _writing) = claim_path(&requested, false);
     let part_path = crate::part_path(&dest);
-    // listed first, so names are checked before anything is written; a 7z needs the list too (a tar is read twice for it)
-    let (list, total, base) = match &src {
+    // listed first, so names are checked before anything is written; a 7z needs the list too (a tar is read twice for it).
+    // The source thread is handed the members built here, so it does not build them (and a RAR's copies) a second time.
+    let (list, total, base, plan) = match &src {
         Source::Own(a, rar) => {
             let names = names::Names::of(a);
-            let mut list = a.entries().iter().map(|e| own_member(&names, e, *rar)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect::<Vec<_>>();
-            // (their data comes last, in the same order: [`CopySink`])
-            list.extend(turns(own_copies(&names, a.entries(), *rar)?).into_iter().flatten().flat_map(|(_, names)| names));
-            let total = list.iter().map(|m| m.size).fold(0u64, u64::saturating_add);
-            (list, total, 0)
+            let members = a.entries().iter().map(|e| own_member(&names, e, *rar).map(|m| m.map(Arc::new))).collect::<Result<Vec<_>>>()?;
+            let copies = own_copies(&names, a.entries(), *rar)?;
+            let total = members.iter().flatten().map(|m| m.size).chain(copies.iter().map(|(_, m)| m.size)).fold(0u64, u64::saturating_add);
+            // only a 7z's writer needs the members as one list (their data comes last, in the same order: [`CopySink`]);
+            // it shares the members the source sends, rather than either side building its own
+            let list = if format == Format::SevenZ {
+                members.iter().flatten().cloned().chain(turns(copies.clone(), |m| m.size).into_iter().flatten().flat_map(|(_, names)| names)).collect()
+            } else {
+                Vec::new()
+            };
+            (list, total, 0, Some(OwnPlan { members, copies }))
         }
         Source::Tar(kind) if format == Format::SevenZ => {
             let len = source_len(archive)?;
-            (tar_list(*kind, archive, len * 2, progress, cancelled)?, len * 2, len)
+            (tar_list(*kind, archive, len * 2, progress, cancelled)?, len * 2, len, None)
         }
-        Source::Tar(_) => (Vec::new(), source_len(archive)?, 0),
+        Source::Tar(_) => (Vec::new(), source_len(archive)?, 0, None),
     };
     let file = create_part(&part_path).with_context(|| crate::tr::tr("Oluşturulamadı: {path}").replace("{path}", &part_path.display().to_string()))?;
     let mut part = Part::One(file, part_path.clone());
@@ -111,7 +135,7 @@ pub(crate) fn convert(
     let mut ctx = CompressCtx { progress: &mut quiet, cancelled, done: 0, total: 0, last_emit: 0, was_cancelled: false, current: String::new() };
     let (src, packed, stop) = (&src, &packed, &stop);
     let res = std::thread::scope(|sc| {
-        let source = sc.spawn(move || src.send(archive, tx, packed, stop));
+        let source = sc.spawn(move || src.send(archive, tx, packed, stop, plan));
         let written = match format {
             Format::Zip => zipwrite::write_stream(&mut s, &mut part, level, &mut ctx),
             Format::SevenZ => write_7z(&list, &mut s, &mut part, level),
@@ -179,6 +203,13 @@ fn through_folder(
     Ok(Converted { path: made.path, links_left_out })
 }
 
+/// An archive our own reader reads, listed before anything is written: each entry's member (`None` for one left out),
+/// and a RAR's copies. Handed to the source thread, which sends these instead of building them again.
+struct OwnPlan {
+    members: Vec<Option<Arc<Member>>>,
+    copies: Vec<(usize, Arc<Member>)>,
+}
+
 /// What the members are read from.
 enum Source {
     /// ZIP, 7z or RAR (`true`) through our own reader: decoded in order, every checksum verified.
@@ -206,21 +237,19 @@ impl Source {
 
     /// Sends the members and their data in order, until the end or until the writer is gone (it says so with `stop` too). The number of
     /// links that could not be sent.
-    fn send(&self, archive: &Path, tx: SyncSender<Msg>, packed: &AtomicU64, stop: &AtomicBool) -> Result<u64> {
+    fn send(&self, archive: &Path, tx: SyncSender<Msg>, packed: &AtomicU64, stop: &AtomicBool, plan: Option<OwnPlan>) -> Result<u64> {
         match self {
-            Source::Own(a, rar) => {
-                let mut sink = ChanSink { tx, names: names::Names::of(a), rar: *rar, left_out: 0, buf: Vec::new(), open: false, gone: false, error: None };
+            Source::Own(a, _) => {
+                let plan = plan.expect("an archive our own reader reads was listed first");
+                let mut sink = ChanSink { tx, entries: a.entries(), members: plan.members, left_out: 0, buf: Vec::new(), open: false, gone: false };
                 let r = a.extract(&mut sink);
                 if sink.gone {
                     return Ok(0);
                 }
-                if let Some(e) = sink.error {
-                    return Err(e);
-                }
                 r.map_err(own::map_err)?;
-                let same = own_copies(&sink.names, a.entries(), *rar)?;
+                let same = plan.copies;
                 let left_out = sink.left_out - same.len() as u64;
-                for left in turns(same) {
+                for left in turns(same, |m| m.size) {
                     let mut again = CopySink { out: &mut sink, entries: a.entries(), left, now: Vec::new(), held: Vec::new(), stop, done: false };
                     let r = a.extract(&mut again);
                     let done = again.done;
@@ -243,7 +272,7 @@ impl Source {
                 };
                 let mut each = |m: Member, data: &mut dyn Read, read: &Cell<u64>| {
                     let is_dir = m.is_dir;
-                    put(Msg::Member(m))?;
+                    put(Msg::Member(MemberRef::Own(m)))?;
                     while !is_dir {
                         let mut chunk = Vec::with_capacity(CHUNK);
                         let n = (&mut *data).take(CHUNK as u64).read_to_end(&mut chunk).context(crate::tr::tr("Tar girdisi okunamadı"))?;
@@ -257,7 +286,7 @@ impl Source {
                     put(Msg::End)
                 };
                 let r = tar_walk(*kind, archive, &mut each).and_then(|linked| {
-                    tar_again(*kind, archive, turns(linked.same), stop, &mut each)?;
+                    tar_again(*kind, archive, turns(linked.same, |m| m.size), stop, &mut each)?;
                     Ok(linked.left_out)
                 });
                 if gone.get() { Ok(0) } else { r }
@@ -280,7 +309,7 @@ fn own_member(names: &names::Names, e: &rarchive::Entry, rar: bool) -> Result<Op
 /// The files a RAR 5 stores as "the same as that one" ([`own::Copies`]), each with the place of the member that has its content.
 ///
 /// WHY (issue #8555): the reader hands them over as links that say nothing, so they were left out here, though an extraction writes them.
-fn own_copies(names: &names::Names, entries: &[rarchive::Entry], rar: bool) -> Result<Vec<(usize, Member)>> {
+fn own_copies(names: &names::Names, entries: &[rarchive::Entry], rar: bool) -> Result<Vec<(usize, Arc<Member>)>> {
     if !rar {
         return Ok(Vec::new());
     }
@@ -291,7 +320,7 @@ fn own_copies(names: &names::Names, entries: &[rarchive::Entry], rar: bool) -> R
         let e = &entries[copy];
         let Some(rel) = sanitize(&names.of_entry(e))? else { continue };
         let m = Member { name: path_name(&rel), is_dir: false, size: entries[source].size, mtime: own::mtime(e), mode: links::mode_of(links::attributes_of_rar(&entries[source])), link: false };
-        same.push((source, m));
+        same.push((source, Arc::new(m)));
     }
     Ok(same)
 }
@@ -302,20 +331,20 @@ fn path_name(rel: &Path) -> String {
 }
 
 /// Hands what rarchive decodes to the channel, in chunks of [`CHUNK`].
-struct ChanSink {
+struct ChanSink<'a> {
     tx: SyncSender<Msg>,
-    names: names::Names,
-    rar: bool,
+    entries: &'a [rarchive::Entry],
+    /// The members built before anything was written, by their entry's place in the archive.
+    members: Vec<Option<Arc<Member>>>,
     /// Links that say nowhere what they point to.
     left_out: u64,
     buf: Vec<u8>,
     /// A member was sent and its end is still to come.
     open: bool,
     gone: bool,
-    error: Option<anyhow::Error>,
 }
 
-impl ChanSink {
+impl ChanSink<'_> {
     fn put(&mut self, m: Msg) -> io::Result<()> {
         self.tx.send(m).map_err(|_| {
             self.gone = true;
@@ -324,20 +353,13 @@ impl ChanSink {
     }
 }
 
-impl rarchive::Sink for ChanSink {
+impl rarchive::Sink for ChanSink<'_> {
     fn begin(&mut self, e: &rarchive::Entry) -> io::Result<bool> {
-        let m = match own_member(&self.names, e, self.rar) {
-            Ok(Some(m)) => m,
-            Ok(None) => {
-                self.left_out += u64::from(e.is_link);
-                return Ok(false);
-            }
-            Err(x) => {
-                self.error = Some(x);
-                return Err(io::Error::other("stopped"));
-            }
+        let Some(m) = self.entries.element_offset(e).and_then(|i| self.members.get_mut(i).and_then(Option::take)) else {
+            self.left_out += u64::from(e.is_link);
+            return Ok(false);
         };
-        self.put(Msg::Member(m))?;
+        self.put(Msg::Member(MemberRef::Shared(m)))?;
         self.open = true;
         Ok(true)
     }
@@ -364,20 +386,20 @@ impl rarchive::Sink for ChanSink {
 }
 
 /// Reads a RAR again for the files in it that are the same as another one ([`own_copies`]): their content goes to `out` under their names.
-struct CopySink<'a> {
-    out: &'a mut ChanSink,
-    entries: &'a [rarchive::Entry],
+struct CopySink<'a, 'b> {
+    out: &'a mut ChanSink<'b>,
+    entries: &'b [rarchive::Entry],
     /// The members still to come whose content is wanted, by their place in the archive, and the names it goes under.
-    left: BTreeMap<usize, Vec<Member>>,
+    left: BTreeMap<usize, Vec<Arc<Member>>>,
     /// The names for the member being read, and its data when they are several.
-    now: Vec<Member>,
+    now: Vec<Arc<Member>>,
     held: Vec<u8>,
     stop: &'a AtomicBool,
     /// Nothing is left to read, so the reader was told to stop.
     done: bool,
 }
 
-impl rarchive::Sink for CopySink<'_> {
+impl rarchive::Sink for CopySink<'_, '_> {
     fn begin(&mut self, e: &rarchive::Entry) -> io::Result<bool> {
         self.done = self.left.is_empty();
         self.out.gone |= self.stop.load(Ordering::Relaxed);
@@ -387,7 +409,7 @@ impl rarchive::Sink for CopySink<'_> {
         let Some(names) = self.entries.element_offset(e).and_then(|i| self.left.remove(&i)) else { return Ok(false) };
         self.now = names;
         if self.now.len() == 1 {
-            self.out.put(Msg::Member(self.now.remove(0)))?;
+            self.out.put(Msg::Member(MemberRef::Shared(self.now.remove(0))))?;
             self.out.open = true;
         }
         Ok(true)
@@ -403,7 +425,7 @@ impl rarchive::Sink for CopySink<'_> {
 
     fn end(&mut self, e: &rarchive::Entry) -> io::Result<()> {
         for m in std::mem::take(&mut self.now) {
-            self.out.put(Msg::Member(m))?;
+            self.out.put(Msg::Member(MemberRef::Shared(m)))?;
             for chunk in self.held.chunks(CHUNK) {
                 self.out.put(Msg::Data(chunk.to_vec()))?;
             }
@@ -495,12 +517,12 @@ fn tar_walk(kind: Kind, archive: &Path, each: &mut dyn FnMut(Member, &mut dyn Re
 
 /// The order the second names go into the new archive: for each time the tar is read again, the places of the files and their names.
 /// A small file gets all of its names at once, a big one ([`HELD`]) one name each time.
-fn turns(same: Vec<(usize, Member)>) -> Vec<BTreeMap<usize, Vec<Member>>> {
-    let mut turns: Vec<BTreeMap<usize, Vec<Member>>> = Vec::new();
+fn turns<T>(same: Vec<(usize, T)>, size: impl Fn(&T) -> u64) -> Vec<BTreeMap<usize, Vec<T>>> {
+    let mut turns: Vec<BTreeMap<usize, Vec<T>>> = Vec::new();
     let mut had: HashMap<usize, usize> = HashMap::new();
     for (at, m) in same {
         let mut turn = 0;
-        if m.size > HELD {
+        if size(&m) > HELD {
             let n = had.entry(at).or_default();
             (turn, *n) = (*n, *n + 1);
         }
@@ -558,7 +580,7 @@ fn tar_again(
 }
 
 /// A tar's members, for a 7z: the first half of the progress, `total` being both halves.
-fn tar_list(kind: Kind, archive: &Path, total: u64, progress: &mut dyn FnMut(Progress), cancelled: &dyn Fn() -> bool) -> Result<Vec<Member>> {
+fn tar_list(kind: Kind, archive: &Path, total: u64, progress: &mut dyn FnMut(Progress), cancelled: &dyn Fn() -> bool) -> Result<Vec<Arc<Member>>> {
     let mut list = Vec::new();
     let mut buf = vec![0u8; CHUNK];
     let mut last = 0u64;
@@ -576,11 +598,11 @@ fn tar_list(kind: Kind, archive: &Path, total: u64, progress: &mut dyn FnMut(Pro
                 break;
             }
         }
-        list.push(m);
+        list.push(Arc::new(m));
         Ok(())
     })?;
     // (their data comes last, in the same order: `tar_again`)
-    list.extend(turns(linked.same).into_iter().flatten().flat_map(|(_, names)| names));
+    list.extend(turns(linked.same, |m| m.size).into_iter().flatten().flat_map(|(_, names)| names).map(Arc::new));
     Ok(list)
 }
 
@@ -608,7 +630,7 @@ pub(crate) struct Stream<'a> {
 
 impl Stream<'_> {
     /// The next member, past whatever of the current one was not read.
-    pub(crate) fn next_member(&mut self) -> Result<Option<Member>> {
+    pub(crate) fn next_member(&mut self) -> Result<Option<MemberRef>> {
         let mut skip = vec![0u8; if self.left > 0 { CHUNK } else { 0 }];
         while self.left > 0 || !self.ended {
             if self.read(&mut skip)? == 0 && self.left > 0 {
@@ -734,7 +756,7 @@ fn tar_members<W: Write>(w: W, s: &mut Stream) -> Result<W> {
 }
 
 /// 7z as `compress` writes it: folders and empty files first, the rest solid in blocks, LZMA2 on several threads.
-fn write_7z(list: &[Member], s: &mut Stream, part: &mut Part, level: u32) -> Result<()> {
+fn write_7z(list: &[Arc<Member>], s: &mut Stream, part: &mut Part, level: u32) -> Result<()> {
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter, NtTime, SourceReader};
     let entry = |m: &Member| {
         let mut e = if m.is_dir { ArchiveEntry::new_directory(&m.name) } else { ArchiveEntry::new_file(&m.name) };
@@ -755,7 +777,7 @@ fn write_7z(list: &[Member], s: &mut Stream, part: &mut Part, level: u32) -> Res
     for m in list.iter().filter(|m| m.is_dir || m.size == 0) {
         sw.push_archive_entry::<&[u8]>(entry(m), None).map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
     }
-    let files: Vec<&Member> = list.iter().filter(|m| !m.is_dir && m.size > 0).collect();
+    let files: Vec<&Arc<Member>> = list.iter().filter(|m| !m.is_dir && m.size > 0).collect();
     let cell = RefCell::new(&mut *s);
     let mut start = 0;
     while start < files.len() {
@@ -767,7 +789,7 @@ fn write_7z(list: &[Member], s: &mut Stream, part: &mut Part, level: u32) -> Res
         }
         let block = &files[start..end];
         let entries: Vec<ArchiveEntry> = block.iter().map(|m| entry(m)).collect();
-        let readers: Vec<SourceReader<Next>> = block.iter().map(|m| SourceReader::new(Next { s: &cell, m, started: false })).collect();
+        let readers: Vec<SourceReader<Next>> = block.iter().map(|m| SourceReader::new(Next { s: &cell, m: *m, started: false })).collect();
         sw.push_archive_entries(entries, readers).map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
         start = end;
     }
@@ -785,7 +807,7 @@ fn write_7z(list: &[Member], s: &mut Stream, part: &mut Part, level: u32) -> Res
 /// One member of a 7z solid block: the stream's next member with data, which has to be `m`.
 struct Next<'a, 'b> {
     s: &'a RefCell<&'a mut Stream<'b>>,
-    m: &'a Member,
+    m: &'a Arc<Member>,
     started: bool,
 }
 
