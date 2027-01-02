@@ -223,7 +223,7 @@ impl Filter {
     /// cache nor compares the query text for every name.
     pub fn prepare(&self) -> PreparedFilter<'_> {
         let query = (!self.query.is_empty()).then(|| Query::new(&self.query));
-        let patterns = folded_patterns(&self.patterns).collect();
+        let patterns: Vec<String> = folded_patterns(&self.patterns).collect();
         let patterns_match_all = patterns.iter().any(|p| p == "*" || p == "*.*");
         PreparedFilter { filter: self, query, patterns, patterns_match_all }
     }
