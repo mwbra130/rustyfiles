@@ -516,10 +516,10 @@ fn stream_big<W: Write + Seek>(out: &mut Out<W>, w: &mut Written, src: &mut dyn 
     let header = local_header(w, true);
     out.put(&header)?;
     let data_start = out.pos;
-    let mut crc = crc32fast::Hasher::new();
     let mut buf = vec![0u8; 1 << 20];
-    let mut size = 0u64;
-    let mut feed = |sink: &mut dyn Write| -> Result<()> {
+    // ParDeflate checksums what it compresses, so only a stored file is checksummed here
+    let mut feed = |sink: &mut dyn Write, mut crc: Option<&mut crc32fast::Hasher>| -> Result<u64> {
+        let mut size = 0u64;
         loop {
             if (ctx.cancelled)() {
                 ctx.was_cancelled = true;
@@ -527,27 +527,32 @@ fn stream_big<W: Write + Seek>(out: &mut Out<W>, w: &mut Written, src: &mut dyn 
             }
             let k = src.read(&mut buf).with_context(|| crate::tr::tr("Okunamadı: {path}").replace("{path}", shown))?;
             if k == 0 {
-                return Ok(());
+                return Ok(size);
             }
-            crc.update(&buf[..k]);
+            if let Some(crc) = crc.as_mut() {
+                crc.update(&buf[..k]);
+            }
             sink.write_all(&buf[..k])?;
             size += k as u64;
             ctx.done += k as u64;
             ctx.emit(false);
         }
     };
-    if level == 0 {
-        feed(&mut out.w)?;
+    let (crc, size) = if level == 0 {
+        let mut crc = crc32fast::Hasher::new();
+        let size = feed(&mut out.w, Some(&mut crc))?;
+        (crc.finalize(), size)
     } else {
         let mut enc = crate::pardeflate::ParDeflate::new(&mut out.w, level);
-        feed(&mut enc)?;
-        enc.finish()?;
-    }
+        feed(&mut enc, None)?;
+        let (_, totals) = enc.finish()?;
+        (totals.crc, totals.size)
+    };
     // where the encoder stopped = the end of the data
     out.w.flush()?;
     let end = out.w.seek(SeekFrom::Current(0))?;
     out.pos = end;
-    (w.crc, w.size, w.packed) = (crc.finalize(), size, end - data_start);
+    (w.crc, w.size, w.packed) = (crc, size, end - data_start);
     let patched = local_header(w, true);
     debug_assert_eq!(patched.len(), header.len());
     out.w.seek(SeekFrom::Start(w.offset))?;
@@ -687,6 +692,57 @@ mod tests {
             let (mut p, c) = (|_| {}, || false);
             write_at(&items(&root), &arch, level, &mut ctx(&mut p, &c), false).unwrap();
             check(&arch, &root);
+        }
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    /// A streamed file (over the in-memory limit) carries its checksum and size in the local
+    /// header and the central directory, stored and deflated alike.
+    #[test]
+    fn a_streamed_file_carries_its_checksum_in_both_headers() {
+        let b = base("streamed-crc");
+        let root = b.join("kaynak");
+        fs::create_dir_all(&root).unwrap();
+        // compressible words, then bytes that do not compress: several ParDeflate blocks
+        let mut data = Vec::new();
+        while data.len() < 150_000 {
+            data.extend_from_slice(format!("gökyüzü ışıl ışıl {} ", data.len() % 997).as_bytes());
+        }
+        data.extend((0..150_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8));
+        fs::write(root.join("büyük.bin"), &data).unwrap();
+        let crc = crc32fast::hash(&data);
+        let u16_at = |a: &[u8], at: usize| u16::from_le_bytes(a[at..at + 2].try_into().unwrap()) as usize;
+        let u32_at = |a: &[u8], at: usize| u32::from_le_bytes(a[at..at + 4].try_into().unwrap());
+        for level in [0, 5] {
+            let (arch, again) = (b.join(format!("s{level}.zip")), b.join(format!("s{level}-again.zip")));
+            let (mut p, c) = (|_| {}, || false);
+            write_at(&items(&root), &arch, level, &mut ctx(&mut p, &c), false).unwrap();
+            write_at(&items(&root), &again, level, &mut ctx(&mut p, &c), false).unwrap();
+            let a = fs::read(&arch).unwrap();
+            if level == 0 {
+                assert_eq!(a, fs::read(&again).unwrap(), "stored: the same archive twice");
+            }
+            let method = if level == 0 { STORED } else { DEFLATE };
+            // the big file's local header: the one whose name ends in büyük.bin
+            let local = (0..a.len() - 4)
+                .filter(|&i| a[i..i + 4] == [0x50, 0x4b, 3, 4])
+                .find(|&i| i + 30 <= a.len() && a.get(i + 30..i + 30 + u16_at(&a, i + 26)).is_some_and(|n| n.ends_with("büyük.bin".as_bytes())))
+                .unwrap();
+            assert_eq!(u16_at(&a, local + 8), method as usize, "level {level}: local method");
+            assert_eq!(u32_at(&a, local + 14), crc, "level {level}: local checksum");
+            let central = (0..a.len() - 4)
+                .filter(|&i| a[i..i + 4] == [0x50, 0x4b, 1, 2])
+                .find(|&i| i + 46 <= a.len() && a.get(i + 46..i + 46 + u16_at(&a, i + 28)).is_some_and(|n| n.ends_with("büyük.bin".as_bytes())))
+                .unwrap();
+            assert_eq!(u16_at(&a, central + 10), method as usize, "level {level}: central method");
+            assert_eq!(u32_at(&a, central + 16), crc, "level {level}: central checksum");
+            assert_eq!(u32_at(&a, central + 24) as usize, data.len(), "level {level}: central size");
+            // and it reads back whole, which checks the checksum again on the way out
+            let mut za = zip::ZipArchive::new(io::Cursor::new(&a)).unwrap();
+            let mut f = za.by_name("kaynak/büyük.bin").unwrap();
+            let mut got = Vec::new();
+            f.read_to_end(&mut got).unwrap();
+            assert_eq!(got, data, "level {level}");
         }
         let _ = fs::remove_dir_all(&b);
     }
