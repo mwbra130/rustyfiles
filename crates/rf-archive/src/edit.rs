@@ -15,6 +15,7 @@
 //! The password in [`Options`] is only used to *read* encrypted content and to keep an already
 //! protected archive protected; an unprotected archive is never encrypted by an edit.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -60,8 +61,25 @@ pub fn is_editable(path: &Path) -> bool {
 }
 
 /// Canonical form of an inner path: `/` separated, no empty / `.` components, no edge slashes.
-fn norm(name: &str) -> String {
-    name.replace('\\', "/").split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/")
+/// A name already in that form (nearly every stored name) is borrowed, not rebuilt.
+fn norm(name: &str) -> Cow<'_, str> {
+    let bytes = name.as_bytes();
+    let mut start = 0;
+    for i in 0..=bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' {
+            let comp = &bytes[start..i];
+            if (comp.is_empty() && !name.is_empty()) || comp == b"." {
+                break;
+            }
+            start = i + 1;
+            if i == bytes.len() {
+                return Cow::Borrowed(name);
+            }
+        } else if bytes[i] == b'\\' {
+            break;
+        }
+    }
+    Cow::Owned(name.replace('\\', "/").split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/"))
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -158,13 +176,14 @@ fn add_targets(archive: &Path, inner: &str, opts: &Options) -> Result<AddTargets
         let top = rel.split('/').next().unwrap();
         targets.folded.entry(top.to_lowercase()).or_insert_with(|| top.to_string());
         if rel == top {
-            e.path = join(inner, top);
-            targets.exact.insert(top.to_string(), e);
+            let top = top.to_string();
+            e.path = join(inner, &top);
+            targets.exact.insert(top, e);
         } else {
             targets.exact.entry(top.to_string()).or_insert_with(|| crate::ArchiveEntry {
                 path: join(inner, top), size: 0, packed: 0, is_dir: true, modified_ms: 0, encrypted: false, is_link: false,
             });
-            targets.below.push((n, e.is_dir));
+            targets.below.push((n.into_owned(), e.is_dir));
         }
     }
     Ok(targets)
@@ -230,7 +249,8 @@ fn member_among(entries: &[crate::ArchiveEntry], inner: &str) -> Option<Member> 
     let below = format!("{at}/");
     let mut found = None;
     for e in entries {
-        let n = norm(&e.path).to_lowercase();
+        let stored = norm(&e.path);
+        let n = stored.to_lowercase();
         if n.starts_with(&below) {
             return None;
         }
@@ -238,7 +258,7 @@ fn member_among(entries: &[crate::ArchiveEntry], inner: &str) -> Option<Member> 
             if found.is_some() || e.is_dir || e.is_link {
                 return None;
             }
-            found = Some(Member { path: norm(&e.path), size: e.size, modified_ms: e.modified_ms });
+            found = Some(Member { path: stored.into_owned(), size: e.size, modified_ms: e.modified_ms });
         }
     }
     found
@@ -426,7 +446,7 @@ fn add_waited(
     let added_files = items.iter().filter(|i| !i.is_dir).count() as u64;
     let added_dirs = items.iter().filter(|i| i.is_dir).count() as u64;
     // A ZIP can hold "Photos", "Photos/" and "Photos/one.jpg". Replacing the file must leave the other two alone.
-    let removed = |name: &str, is_dir: bool| Ok(!is_dir && replaced_files.contains(&norm(name)));
+    let removed = |name: &str, is_dir: bool| Ok(!is_dir && replaced_files.contains(&*norm(name)));
     let info = rewrite(archive, opts, &removed, &|_| None, items, progress, cancelled)?;
     Ok(EditStats { added_files, added_dirs, renamed, removed: info.removed, archive_bytes: info.archive_bytes })
 }
@@ -444,7 +464,7 @@ pub fn delete(
 ) -> Result<EditStats> {
     ensure_editable(archive)?;
     let _editing = Editing::wait(archive, cancelled)?;
-    let paths: HashMap<_, _> = inner_paths.iter().map(|p| norm(p)).filter(|p| !p.is_empty())
+    let paths: HashMap<_, _> = inner_paths.iter().map(|p| norm(p).into_owned()).filter(|p| !p.is_empty())
         .map(|p| (p, Cell::new(None))).collect();
     if paths.is_empty() {
         bail!(crate::tr::tr("Silinecek öğe yok"));
@@ -453,7 +473,7 @@ pub fn delete(
     // one row, even when the only sign of the folder is "Photos/Trip/one.jpg".
     let removed = |name: &str, is_dir: bool| {
         let n = norm(name);
-        let mut path = n.as_str();
+        let mut path: &str = &n;
         let mut found = false;
         loop {
             if let Some(seen) = paths.get(path) {
@@ -486,22 +506,45 @@ fn valid_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Every name that exists in the archive (lower-cased), including the folders entries imply.
-fn existing_names(archive: &Path, opts: &Options) -> Result<(HashSet<String>, Vec<String>)> {
-    let mut taken = HashSet::new();
+/// Whether `name` lower-cases to `lower`, which is already lower case.
+fn lower_eq(name: &str, lower: &str) -> bool {
+    // Lowering letter by letter differs from lowering the whole name only for a final sigma,
+    // so fold that one letter, then check a name that matches exactly as the set used to.
+    let folded = name.chars().flat_map(|c| c.to_lowercase()).map(|c| if c == '\u{03c2}' { '\u{03c3}' } else { c });
+    folded.eq(lower.chars().map(|c| if c == '\u{03c2}' { '\u{03c3}' } else { c })) && name.to_lowercase() == lower
+}
+
+/// The names that exist in the archive, and whether `wanted` (already lower case) is one of
+/// them, counting the folders entries imply. Only that one name is ever asked about, so it is
+/// checked during the walk instead of building a set of every name and folder, lower-cased.
+fn existing_names(archive: &Path, opts: &Options, wanted: Option<&str>, keep_raw: bool) -> Result<(bool, Vec<String>)> {
+    let mut taken = false;
     let mut raw = Vec::new();
+    // A name or an implied folder can only be `wanted` at the same depth:
+    // lower-casing never makes or removes a `/`.
+    let depth = wanted.map(|w| w.matches('/').count());
     for e in super::list_with(archive, opts)? {
-        let mut n = norm(&e.path);
-        let mut acc = String::new();
-        for comp in n.split('/') {
-            acc = join(&acc, comp);
-            taken.insert(acc.to_lowercase());
+        let mut n = norm(&e.path).into_owned();
+        if !taken && let (Some(wanted), Some(depth)) = (wanted, depth) {
+            let mut d = 0;
+            for (i, _) in n.match_indices('/') {
+                if d == depth && lower_eq(&n[..i], wanted) {
+                    taken = true;
+                    break;
+                }
+                d += 1;
+            }
+            if !taken && d == depth && lower_eq(&n, wanted) {
+                taken = true;
+            }
         }
-        // Keep a folder distinct from a file of the same name even when stored without a slash.
-        if e.is_dir {
-            n.push('/');
+        if keep_raw {
+            // Keep a folder distinct from a file of the same name even when stored without a slash.
+            if e.is_dir {
+                n.push('/');
+            }
+            raw.push(n);
         }
-        raw.push(n);
     }
     Ok((taken, raw))
 }
@@ -527,15 +570,28 @@ pub fn rename(
     if from.is_empty() {
         bail!(crate::tr::tr("Öğe bulunamadı"));
     }
-    let (taken, raw) = existing_names(archive, opts)?;
     let prefix = format!("{from}/");
-    let file = raw.contains(&from);
-    let folder = raw.iter().any(|n| n.starts_with(&prefix));
+    let parent = from.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    let new_from = join(parent, to_name);
+    let case_only = new_from.to_lowercase() == from.to_lowercase();
+    let wanted = (!case_only).then(|| new_from.to_lowercase());
+    let (taken, raw) = existing_names(archive, opts, wanted.as_deref(), true)?;
+    // One walk over the names answers all three questions below, not one walk each.
+    let new_prefix = format!("{new_from}/");
+    let (mut file, mut folder, mut case_taken) = (false, false, false);
+    for n in &raw {
+        file |= n == &*from;
+        folder |= n.starts_with(&prefix);
+        if case_only {
+            case_taken |= n == &new_from || n.starts_with(&new_prefix);
+        }
+        if file && folder && (!case_only || case_taken) {
+            break;
+        }
+    }
     if !file && !folder {
         bail!(crate::tr::tr("Öğe bulunamadı"));
     }
-    let parent = from.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-    let new_from = join(parent, to_name);
     if new_from == from {
         return Ok(EditStats { archive_bytes: fs::metadata(archive).map(|m| m.len()).unwrap_or(0), ..Default::default() });
     }
@@ -544,13 +600,7 @@ pub fn rename(
     }
     // Docs and docs can both be there (#5103), even with no entries of their own.
     // A change of case must not merge one folder into the other.
-    let key = new_from.to_lowercase();
-    let occupied = if key == from.to_lowercase() {
-        let new_prefix = format!("{new_from}/");
-        raw.iter().any(|n| n == &new_from || n.starts_with(&new_prefix))
-    } else {
-        taken.contains(&key)
-    };
+    let occupied = if case_only { case_taken } else { taken };
     if occupied {
         bail!(crate::tr::tr("Bu adda bir öğe zaten var"));
     }
@@ -587,8 +637,8 @@ pub fn create_dir(
         sanitize(&inner)?;
     }
     let full = join(&inner, name);
-    let (taken, _) = existing_names(archive, opts)?;
-    if taken.contains(&full.to_lowercase()) {
+    let (taken, _) = existing_names(archive, opts, Some(&full.to_lowercase()), false)?;
+    if taken {
         bail!(crate::tr::tr("Bu adda bir öğe zaten var"));
     }
     // The shared writers take an on-disk source for the metadata; use a scratch directory.
@@ -823,13 +873,21 @@ fn rewrite_zip(
     let names = names::Names::of_zip(&mut za);
     let mut encrypted = false;
     let mut keep_bytes = 0u64;
+    // What the first pass learns about each entry, by index: its name, whether it goes, and
+    // whether its code page was guessed. The writing pass below used to open every entry,
+    // decode its name and ask `removed` all over again.
+    let mut entries: Vec<(String, bool, bool)> = Vec::with_capacity(za.len());
     for i in 0..za.len() {
         let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
         encrypted |= f.encrypted();
-        let name = names.name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
-        if !removed(&name, f.is_dir())? {
+        let fallback = f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?;
+        let guessed = names.guessed(f.name_raw(), &fallback);
+        let name = names.name(f.name_raw(), fallback).into_owned();
+        let gone = removed(&name, f.is_dir())?;
+        if !gone {
             keep_bytes = keep_bytes.saturating_add(f.compressed_size());
         }
+        entries.push((name, gone, guessed));
     }
     // The zip crate holds one entry for a name, so writing drops every other file of that name, which the listing shows. Only an
     // edit that takes them all out goes on.
@@ -851,19 +909,18 @@ fn rewrite_zip(
     let pw = if encrypted { super::zip_password(&mut za, opts) } else { None };
     let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, output));
     let mut n_removed = 0u64;
-    for i in 0..za.len() {
+    for (i, (name, gone, guessed)) in entries.into_iter().enumerate() {
         check(ctx)?;
-        let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
-        let name = names.name(f.name_raw(), f.name().context(crate::tr::tr("Zip girdi adı çözülemedi"))?).into_owned();
-        if removed(&name, f.is_dir())? {
+        if gone {
             n_removed += 1;
             continue;
         }
+        let f = za.by_index_raw(i).context(crate::tr::tr("Zip girdisi okunamadı"))?;
         let csize = f.compressed_size();
         match map(&name) {
             Some(new) => zw.raw_copy_file_rename(f, new.as_str()).context(crate::tr::tr("Zip girdisi kopyalanamadı"))?,
             // names whose code page was guessed are stored as UTF-8: the names left after the edit may be too few to guess from again
-            None if names.guessed(f.name_raw(), &f.name().unwrap_or_default()) => {
+            None if guessed => {
                 zw.raw_copy_file_rename(f, name.as_str()).context(crate::tr::tr("Zip girdisi kopyalanamadı"))?
             }
             None => zw.raw_copy_file(f).context(crate::tr::tr("Zip girdisi kopyalanamadı"))?,
@@ -1333,7 +1390,7 @@ fn tar_copy<W: Write>(
         // (what the list does not show was not asked about: an added item takes the place of the entry of its name)
         let listed = t.is_file() || t.is_dir() || t.is_contiguous() || t.is_gnu_sparse() || t.is_symlink() || t.is_hard_link();
         let gone = !record && removed(&name, t.is_dir())?;
-        if !record && (gone || !listed && added.contains(norm(&name).as_str())) {
+        if !record && (gone || !listed && added.contains(&*norm(&name))) {
             n_removed += gone as u64;
             if !t.is_dir() {
                 contents.insert(tar_key(&old_name), of.unwrap_or_else(|| to.map_or(Content::Left(i), Content::At)));
@@ -1667,7 +1724,7 @@ mod tests {
     }
 
     fn names(arch: &Path, o: &Options) -> Vec<String> {
-        let mut v: Vec<String> = list_with(arch, o).unwrap().iter().map(|e| norm(&e.path)).collect();
+        let mut v: Vec<String> = list_with(arch, o).unwrap().iter().map(|e| norm(&e.path).into_owned()).collect();
         v.sort();
         v
     }
@@ -1962,7 +2019,7 @@ mod tests {
         }
         fs::write(&arch, &bytes).unwrap();
         let folders = || -> Vec<(String, bool)> {
-            let mut v: Vec<_> = list_with(&arch, &opts(None)).unwrap().into_iter().map(|e| (norm(&e.path), e.is_dir)).collect();
+            let mut v: Vec<_> = list_with(&arch, &opts(None)).unwrap().into_iter().map(|e| (norm(&e.path).into_owned(), e.is_dir)).collect();
             v.sort();
             v
         };
@@ -2149,7 +2206,7 @@ mod tests {
             let st = add_with(&arch, &odd, "", &o, &|_| crate::Taken::Replace, &mut |_| {}, &|| false).unwrap();
             assert_eq!((st.removed, st.renamed), (0, 2), "{ext}: {st:?}");
             assert_eq!(read().len(), 15, "{ext}");
-            let now: Vec<String> = list_with(&arch, &o).unwrap().iter().map(|e| norm(&e.path)).collect();
+            let now: Vec<String> = list_with(&arch, &o).unwrap().iter().map(|e| norm(&e.path).into_owned()).collect();
             assert!(["Photos (3)", "list", "list (2)/z"].iter().all(|p| now.iter().any(|n| n == p)), "{ext}: {now:?}");
             let _ = fs::remove_dir_all(&out);
         }
