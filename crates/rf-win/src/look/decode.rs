@@ -91,6 +91,13 @@ fn shrink_raw_preview(img: RgbaImage, max_side: u32) -> RgbaImage {
     shrink_fast(img, max_side, false, fast_image_resize::FilterType::Bilinear)
 }
 
+/// Only the orientation tag, for a size question: every field was formatted for display
+/// and then thrown away by the caller.
+fn exif_orientation(raw: &[u8]) -> u8 {
+    let Ok(ex) = exif::Reader::new().read_raw(raw.to_vec()) else { return 1 };
+    ex.get_field(exif::Tag::Orientation, exif::In::PRIMARY).and_then(|f| f.value.get_uint(0)).map_or(1, |v| v.clamp(1, 8) as u8)
+}
+
 fn exif_fields(raw: &[u8], default_orientation: u8) -> (u8, Vec<(String, String)>, bool) {
     let Ok(ex) = exif::Reader::new().read_raw(raw.to_vec()) else {
         return (default_orientation, Vec::new(), false);
@@ -992,7 +999,7 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
                 let (w, h) = d.dimensions();
                 // (a TIFF has no EXIF block here; its orientation is one of its own tags)
                 let o = match d.exif_metadata().ok().flatten() {
-                    Some(raw) => exif_fields(&raw, 1).0,
+                    Some(raw) => exif_orientation(&raw),
                     None => d.orientation().map_or(1, |o| o.to_exif()),
                 };
                 return Some(if (5..=8).contains(&o) { (h, w) } else { (w, h) });
