@@ -98,6 +98,18 @@ fn header(h: &[u8; 26]) -> Option<Header> {
 /// Most bytes a whole picture may take as RGBA (what the image crate allows one picture).
 const WHOLE_MAX: u64 = 512 << 20;
 
+/// Windows' own print profile, for the CMYK files that carry none of their own (or one Windows cannot use): Photoshop shows those in
+/// its print colours too, and without any profile green ink came out as a neon green (issue 8377).
+fn print_profile() -> Option<&'static [u8]> {
+    static PROFILE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    PROFILE
+        .get_or_init(|| {
+            let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            std::fs::read(Path::new(&windows).join("System32/spool/drivers/color/RSWOP.icm")).ok()
+        })
+        .as_deref()
+}
+
 /// The merged image at its full size, its transparency with it, out of the whole file's bytes (DirectLook, the converter).
 ///
 /// The `psd` crate did this before. It cut the file up by the lengths it found there without asking whether they fit, so a damaged
@@ -166,9 +178,10 @@ pub fn whole(b: &[u8]) -> Option<RgbaImage> {
         }
     }
     // the print colours, as in [`merged`] (issue 8377): 255 is no ink in the file, 0 for Windows
-    if let Some(icc) = profile {
+    if hd.mode == 4 {
         out.iter_mut().for_each(|v| *v = 255 - *v);
-        if let Some(rgba) = crate::pane_picture::profile_to_srgb(&icc, hd.width, hd.height, &out, 8) {
+        let convert = |icc: &[u8]| crate::pane_picture::profile_to_srgb(icc, hd.width, hd.height, &out, 8);
+        if let Some(rgba) = profile.as_deref().and_then(convert).or_else(|| print_profile().and_then(convert)) {
             return RgbaImage::from_raw(hd.width, hd.height, rgba);
         }
         out.iter_mut().for_each(|v| *v = 255 - *v);
@@ -419,7 +432,7 @@ fn merged(f: &mut File, start: u64, hd: &Header, size: u32, profile: Option<&[u8
         }
     }
 
-    if let Some(icc) = profile {
+    for icc in profile.into_iter().chain((planes == 4).then(print_profile).flatten()) {
         if wide && let Some(img) = matrix::convert(icc, &out, ow as u32, oh as u32) {
             if detailed && size < 2048 {
                 let fit = |n: usize| ((n * size as usize + w.max(h) / 2) / w.max(h)).max(1) as u32;
@@ -539,7 +552,9 @@ mod tests {
         assert_eq!(px(&small(3, 3, 8, &[0, 0, 1, 2, 3, 4, 5, 6])), Some(vec![1, 3, 5, 255, 2, 4, 6, 255]));
         assert_eq!(px(&small(3, 4, 8, &[0, 0, 1, 2, 3, 4, 5, 6, 7, 8])), Some(vec![1, 3, 5, 7, 2, 4, 6, 8]), "with transparency");
         assert_eq!(px(&small(1, 1, 16, &[0, 0, 9, 1, 8, 2])), Some(vec![9, 9, 9, 255, 8, 8, 8, 255]));
-        assert_eq!(px(&small(4, 4, 8, &[0, 0, 255, 0, 255, 0, 255, 0, 255, 255])), Some(vec![255, 255, 255, 255, 0, 0, 0, 255]));
+        // (bare paper, then all three coloured inks: a dark brown in print, black where there is no print profile)
+        let inks = px(&small(4, 4, 8, &[0, 0, 255, 0, 255, 0, 255, 0, 255, 255])).unwrap();
+        assert!(inks[..3].iter().all(|v| *v > 250) && inks[4..7].iter().all(|v| *v < 90) && inks[3] == 255 && inks[7] == 255, "{inks:?}");
         // rows of 3 bytes (two as they are) and 2 bytes (one repeated)
         assert_eq!(px(&small(3, 3, 8, &[0, 1, 0, 3, 0, 2, 0, 2, 1, 7, 8, 255, 4, 255, 5])), Some(vec![7, 4, 5, 255, 8, 4, 5, 255]));
     }
@@ -744,12 +759,9 @@ mod tests {
             // (the thumbnail's way, then the full-size one)
             for img in [decode(&v).unwrap(), whole(&v).unwrap()] {
                 let (cyan, paper) = (img.get_pixel(0, 0).0, img.get_pixel(1, 0).0);
-                if tagged {
-                    assert!(cyan[0] < 90 && (120..=200).contains(&cyan[1]) && cyan[2] > 180 && cyan[2] < 250, "{depth}: {cyan:?}");
-                    assert!(paper[..3].iter().all(|c| *c > 235), "{depth}: {paper:?}");
-                } else {
-                    assert_eq!((cyan, paper), ([0, 255, 255, 255], [255; 4]));
-                }
+                // (a file without a profile takes this same one)
+                assert!(cyan[0] < 90 && (120..=200).contains(&cyan[1]) && cyan[2] > 180 && cyan[2] < 250, "{depth} {tagged}: {cyan:?}");
+                assert!(paper[..3].iter().all(|c| *c > 235), "{depth} {tagged}: {paper:?}");
             }
         }
     }

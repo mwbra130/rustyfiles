@@ -330,6 +330,29 @@ pub fn is_left_click_menu(hwnd: isize) -> bool {
     }
 }
 
+/// Whether a window of this size (device px on a screen of `scale`) is a program's small window, such as OneDrive's or a mail
+/// program's: wider and taller than a tray menu is.
+pub fn flyout_size(width: i32, height: i32, scale: f32) -> bool {
+    const MIN: (f32, f32) = (340., 400.);
+    width as f32 >= MIN.0 * scale && height as f32 >= MIN.1 * scale
+}
+
+/// Whether `hwnd` is on the screen in the size of a flyout ([`flyout_size`]). By its styles such a window looks like a menu a
+/// program draws itself, so the panel of hidden icons stayed open over OneDrive's window (issue 9369).
+pub fn is_flyout(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
+    let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
+    let mut r = windows::Win32::Foundation::RECT::default();
+    // SAFETY: plain reads of a window's state; a handle that is gone gives "not visible".
+    unsafe {
+        if hwnd == 0 || !IsWindowVisible(h).as_bool() || GetWindowRect(h, &mut r).is_err() {
+            return false;
+        }
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(h);
+        flyout_size(r.right - r.left, r.bottom - r.top, if dpi == 0 { 1. } else { dpi as f32 / 96. })
+    }
+}
+
 /// Whether the thread that owns `hwnd` is showing a classic menu now (what most tray icons open on a right click).
 pub fn in_menu_mode(hwnd: isize) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
@@ -688,6 +711,8 @@ mod tests {
         assert!(!menu_like_styles(popup | caption, 0), "a title bar: a window, not a menu");
         assert!(!menu_like_styles(0, 0), "an ordinary overlapped window");
         assert!(!menu_like_styles(popup, app), "it asks for a taskbar button");
+        assert!(flyout_size(360, 640, 1.) && flyout_size(540, 960, 1.5), "OneDrive's window");
+        assert!(!flyout_size(260, 700, 1.) && !flyout_size(420, 320, 1.) && !flyout_size(400, 700, 1.5), "a long or a wide menu");
         // a window that is no window shows no menu
         assert!(!in_menu_mode(0) && !in_menu_mode(0x7FFF_FFF1));
     }

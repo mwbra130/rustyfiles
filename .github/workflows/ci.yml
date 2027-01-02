@@ -7,6 +7,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+# One pull request per person at a time; their others wait for it. All runs of the repository share the account's 40 runners: on
+# 2027-01-02 more than 200 pull requests opened in one night by one person kept everybody else's tests, and the removal of harmful
+# comments (moderate.yml), waiting for hours. Up to 100 runs of a person wait, more are cancelled by GitHub and can be started again
+# by hand. A run started by hand has a group of its own and waits for nobody.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.user.login || github.run_id }}
+  queue: max
+
 jobs:
   test:
     runs-on: windows-latest
@@ -24,6 +32,9 @@ jobs:
   build:
     # The release build on a runner of its own, beside the tests: after them on the same runner it added ~20 minutes to every run
     # (the tests' debug build is no help to it, the release profile compiles everything again).
+    # Not for a pull request: the two release builds were more than half of its runner time. They run before anything reaches main,
+    # in the run that the maintainer starts by hand for the merged branch.
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +54,8 @@ jobs:
 
   build-arm64:
     # Windows on ARM: cross-compiled on the x64 runner, so it is built but not tested (the tests above cover the shared code).
-    # ring needs clang for this target; the runner image has LLVM on its PATH.
+    # ring needs clang for this target; the runner image has LLVM on its PATH. (Not for a pull request, as `build` above.)
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

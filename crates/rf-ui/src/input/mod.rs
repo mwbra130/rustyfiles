@@ -47,6 +47,10 @@ impl InputEvent {
 #[derive(Clone, Default)]
 struct Value {
     text: SharedString,
+    /// The text's length in UTF-16 units, worked out on first ask and kept until the text is replaced
+    /// through `set_text` (the only way it changes). Equal to the byte length exactly when the text is
+    /// ASCII, so this one number answers both IME questions without rescanning the text.
+    units: std::cell::Cell<Option<usize>>,
     anchor: usize,
     head: usize,
     extra: Option<Box<[(usize, usize)]>>,

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::sort::natural_cmp;
+use crate::sort::sort_by_names;
 
 pub type NodeId = u32;
 
@@ -221,6 +221,37 @@ pub struct KeyResult {
     pub changed: bool,
 }
 
+/// A node by its root's key and its own: one folder can be in the tree twice (the profile folder is a root and also lies under its
+/// drive), and the two are open or closed on their own.
+type Spot = (String, String);
+
+/// What one tab had open, closed and selected in the tree (discussion 8743). Folders by their keys, so a tab that is not in front
+/// holds no node, no listing and no watcher.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenState {
+    open: HashSet<Spot>,
+    /// Closed by hand, and when: the follow rule still leaves these closed for a while.
+    closed: HashMap<Spot, u64>,
+    selected: Option<Spot>,
+    selected_key: Option<String>,
+    cursor: Option<Spot>,
+}
+
+impl OpenState {
+    /// These folders are about to be deleted, moved or renamed: the tab must not open them, or a folder in them, when it comes to the
+    /// front (issue 1236, see [`NavTree::collapse_under`]).
+    pub fn close_under(&mut self, roots: &[PathBuf]) {
+        let roots: Vec<String> = roots.iter().map(|r| norm(r)).filter(|r| !r.is_empty()).collect();
+        self.open.retain(|(_, key)| !roots.iter().any(|r| is_under(r, key)));
+    }
+
+    /// Drive `letter` is about to be ejected: see [`NavTree::collapse_drive`] (issue 1212).
+    pub fn close_drive(&mut self, letter: char) {
+        let drive = norm(Path::new(&format!("{letter}:")));
+        self.open.retain(|(_, key)| !is_under(&drive, key));
+    }
+}
+
 #[derive(Default)]
 pub struct NavTree {
     nodes: Vec<Node>,
@@ -229,6 +260,8 @@ pub struct NavTree {
     /// Several nodes can stand for one folder (the profile folder is a root and also lies under its drive).
     index: HashMap<String, Vec<NodeId>>,
     rows: Vec<Row>,
+    /// The walk's stack, kept between rebuilds so expanding a branch does not allocate it again.
+    stack: Vec<(NodeId, u16)>,
     filter: TreeFilter,
     next_gen: u32,
     expand_seq: u64,
@@ -246,6 +279,13 @@ pub struct NavTree {
     budget_override: Option<usize>,
     /// How many more folders the star key may open (it stops there on a large tree).
     open_all_left: usize,
+    /// Folders of the tab in front that are open but not in the tree yet: each opens once the folder above it is listed.
+    reopen: HashSet<Spot>,
+    /// The selected folder of the tab in front, while it is not in the tree yet.
+    reselect: Option<Spot>,
+    /// Folders and drives let go of for a deletion, a move, a rename or an eject, and when: the tab that comes to the front meanwhile
+    /// must not open them either (see [`Self::restore`]).
+    released: Vec<(String, u64)>,
 }
 
 /// The key a path is compared by: lower case, backslashes, no verbatim prefix, no trailing
@@ -254,16 +294,23 @@ pub struct NavTree {
 pub fn norm(p: &Path) -> String {
     let s = p.to_string_lossy();
     if cfg!(target_os = "linux") && s.starts_with('/') {
-        return s.replace('/', "\\").trim_end_matches('\\').to_string();
+        let mut out: String = s.chars().map(|c| if c == '/' { '\\' } else { c }).collect();
+        let keep = out.trim_end_matches('\\').len();
+        out.truncate(keep);
+        return out;
     }
     let s = s.strip_prefix(r"\\?\").filter(|r| !r.starts_with("UNC\\")).unwrap_or(&s);
-    let t = s.replace('/', "\\").to_lowercase();
-    let t = t.trim_end_matches('\\');
-    if t.len() == 2 && t.ends_with(':') {
-        format!("{t}\\")
+    let mut t = if s.is_ascii() {
+        String::from_utf8(s.bytes().map(|b| if b == b'/' { b'\\' } else { b.to_ascii_lowercase() }).collect()).unwrap_or_default()
     } else {
-        t.to_string()
+        s.replace('/', "\\").to_lowercase()
+    };
+    let keep = t.trim_end_matches('\\').len();
+    t.truncate(keep);
+    if t.len() == 2 && t.ends_with(':') {
+        t.push('\\');
     }
+    t
 }
 
 /// A name in the folder whose key is `parent_key`, as [`norm`] writes it. (Of the keys, only those of a Linux disk are empty,
@@ -415,7 +462,11 @@ impl NavTree {
 
     fn sort_children(&mut self, id: NodeId) {
         let mut kids = std::mem::take(&mut self.nodes[id as usize].children);
-        kids.sort_by(|&a, &b| natural_cmp(self.nodes[a as usize].shown(), self.nodes[b as usize].shown()));
+        // each child's key made once, instead of comparing names at every step of the sort
+        let names: Vec<&str> = kids.iter().map(|&k| self.nodes[k as usize].shown()).collect();
+        let mut order: Vec<u32> = (0..kids.len() as u32).collect();
+        sort_by_names(&names, &mut order);
+        kids = order.iter().map(|&i| kids[i as usize]).collect();
         self.nodes[id as usize].children = kids;
     }
 
@@ -463,8 +514,21 @@ impl NavTree {
     }
 
     fn rebuild(&mut self) {
-        let mut rows = Vec::with_capacity(self.rows.len().max(64));
-        let mut stack: Vec<(NodeId, u16)> = self.roots.iter().rev().map(|&r| (r, 0)).collect();
+        // only the entries the old rows set are cleared: the rest already say "no row", however many dead nodes there are
+        for r in &self.rows {
+            if r.kind == RowKind::Node && (r.id as usize) < self.row_of.len() {
+                self.row_of[r.id as usize] = u32::MAX;
+            }
+        }
+        if self.row_of.len() < self.nodes.len() {
+            self.row_of.resize(self.nodes.len(), u32::MAX);
+        }
+        // the row list and the walk's stack are refilled, not allocated again on every expand, collapse and watcher update
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.clear();
+        let mut stack = std::mem::take(&mut self.stack);
+        stack.clear();
+        stack.extend(self.roots.iter().rev().map(|&r| (r, 0)));
         while let Some((id, depth)) = stack.pop() {
             rows.push(Row { id, depth, kind: RowKind::Node });
             let n = &self.nodes[id as usize];
@@ -481,14 +545,13 @@ impl NavTree {
                 }
             }
         }
-        self.row_of.clear();
-        self.row_of.resize(self.nodes.len(), u32::MAX);
         for (i, r) in rows.iter().enumerate() {
             if r.kind == RowKind::Node {
                 self.row_of[r.id as usize] = i as u32;
             }
         }
         self.rows = rows;
+        self.stack = stack;
         if let Some(c) = self.cursor
             && !self.live(c)
         {
@@ -612,6 +675,10 @@ impl NavTree {
         let was = self.nodes[id as usize].expanded;
         self.expand_seq += 1;
         let seq = self.expand_seq;
+        if by_user && !self.released.is_empty() {
+            let key = &self.nodes[id as usize].key;
+            self.released.retain(|(r, _)| !is_under(r, key));
+        }
         {
             let n = &mut self.nodes[id as usize];
             n.expanded = true;
@@ -693,6 +760,7 @@ impl NavTree {
         let open: Vec<NodeId> = (0..self.nodes.len() as NodeId)
             .filter(|&id| self.live(id) && self.nodes[id as usize].expanded)
             .collect();
+        self.reopen.clear();
         if open.is_empty() {
             return false;
         }
@@ -720,6 +788,9 @@ impl NavTree {
         let open: Vec<NodeId> = (0..self.nodes.len() as NodeId)
             .filter(|&id| self.live(id) && self.nodes[id as usize].expanded && on_drive(&self.nodes[id as usize].path))
             .collect();
+        self.reopen.retain(|(_, key)| !on_drive(Path::new(key)));
+        self.forget_released(now_ms);
+        self.released.push((norm(Path::new(&format!("{letter}:"))), now_ms));
         if open.is_empty() {
             return false;
         }
@@ -763,6 +834,9 @@ impl NavTree {
                 n.live && n.expanded && under(&n.key)
             })
             .collect();
+        self.reopen.retain(|(_, key)| !under(key));
+        self.forget_released(now_ms);
+        self.released.extend(roots.iter().map(|r| (norm(Path::new(r)), now_ms)));
         if open.is_empty() {
             return false;
         }
@@ -790,6 +864,8 @@ impl NavTree {
                 n.live && n.expanded && !(is_under(&n.key, &key) && self.root_of(id) == keep)
             })
             .collect();
+        let keep_key = self.nodes[keep as usize].key.clone();
+        self.reopen.retain(|(root, k)| *root == keep_key && is_under(k, &key));
         if others.is_empty() {
             return false;
         }
@@ -813,6 +889,145 @@ impl NavTree {
     /// The root closest to the folder `key` (the profile folder wins over its drive).
     fn root_for(&self, key: &str) -> Option<NodeId> {
         self.roots.iter().copied().filter(|&r| is_under(&self.nodes[r as usize].key, key)).max_by_key(|&r| self.nodes[r as usize].key.len())
+    }
+
+    fn forget_released(&mut self, now_ms: u64) {
+        self.released.retain(|(_, t)| now_ms.saturating_sub(*t) < COLLAPSE_GRACE_MS);
+    }
+
+    fn spot(&self, id: NodeId) -> Spot {
+        (self.nodes[self.root_of(id) as usize].key.clone(), self.nodes[id as usize].key.clone())
+    }
+
+    fn at_spot(&self, spot: &Spot) -> Option<NodeId> {
+        self.index.get(&spot.1)?.iter().copied().find(|&id| self.live(id) && self.nodes[self.root_of(id) as usize].key == spot.0)
+    }
+
+    /// What is open, closed by hand and selected now, for the tab that leaves the front (see [`Self::restore`]).
+    pub fn open_state(&self, now_ms: u64) -> OpenState {
+        let mut s = OpenState {
+            open: self.reopen.clone(),
+            closed: HashMap::new(),
+            selected: self.selected_id().map(|id| self.spot(id)).or_else(|| self.reselect.clone()),
+            selected_key: self.selected_key.clone(),
+            cursor: self.cursor.filter(|&id| self.live(id)).map(|id| self.spot(id)),
+        };
+        for id in 0..self.nodes.len() as NodeId {
+            let n = &self.nodes[id as usize];
+            if !n.live {
+                continue;
+            }
+            if n.expanded {
+                s.open.insert(self.spot(id));
+            } else if let Some(t) = n.user_collapsed_ms.filter(|&t| now_ms.saturating_sub(t) < COLLAPSE_GRACE_MS) {
+                s.closed.insert(self.spot(id), t);
+            }
+        }
+        s
+    }
+
+    /// Makes the tree what `state` says, for the tab that comes to the front (discussion 8743). The listings stay: folders that are
+    /// open in both tabs cost nothing, and a folder that opens is listed again quietly, because nothing watched it while it was
+    /// closed. A folder that is not in the tree yet opens when its listing comes.
+    pub fn restore(&mut self, state: &OpenState, now_ms: u64) -> Vec<LoadRequest> {
+        self.reveal = None;
+        self.scroll_pending = false;
+        self.open_all_left = 0;
+        for id in 0..self.nodes.len() as NodeId {
+            if !self.live(id) {
+                continue;
+            }
+            let (expanded, marked) = {
+                let n = &mut self.nodes[id as usize];
+                n.open_below = 0;
+                (n.expanded, n.user_collapsed_ms.is_some())
+            };
+            // (most nodes are closed and were never touched: no key is built for those)
+            if expanded && !state.open.contains(&self.spot(id)) {
+                self.nodes[id as usize].expanded = false;
+            }
+            if marked {
+                self.nodes[id as usize].user_collapsed_ms = None;
+            }
+        }
+        for (spot, t) in &state.closed {
+            // (a time that is still to come is of a tree that has been made anew since, whose clock began earlier)
+            if *t <= now_ms
+                && let Some(id) = self.at_spot(spot)
+            {
+                self.nodes[id as usize].user_collapsed_ms = Some(*t);
+            }
+        }
+        // an eject or a deletion that is still running: the follow rule would open the folder for this tab, and its watcher would hold
+        // it (issues 1212 and 1236)
+        self.forget_released(now_ms);
+        for (key, t) in &self.released {
+            let roots = self.roots.iter().copied().filter(|&r| is_under(key, &self.nodes[r as usize].key));
+            let ids: Vec<NodeId> = self.index.get(key).into_iter().flatten().copied().chain(roots).collect();
+            for id in ids {
+                self.nodes[id as usize].user_collapsed_ms = Some(*t);
+            }
+        }
+        self.selected = None;
+        self.selected_key = state.selected_key.clone();
+        self.reselect = state.selected.clone();
+        self.cursor = state.cursor.as_ref().and_then(|s| self.at_spot(s));
+        self.reopen = state.open.clone();
+        let reqs = self.reopen_listed(now_ms);
+        self.trim();
+        self.rebuild();
+        reqs
+    }
+
+    /// Whether folders of the tab in front are still to be opened, or the walk to its open folder is not over.
+    pub fn settling(&self) -> bool {
+        self.any_loading() || self.reveal.is_some()
+    }
+
+    /// Whether the walk to the open folder, or the scroll at its end, is still to come.
+    pub fn following(&self) -> bool {
+        self.reveal.is_some() || self.scroll_pending
+    }
+
+    /// Opens the folders of [`Self::restore`] that are in the tree by now, and forgets those that turned out to be gone.
+    fn reopen_listed(&mut self, now_ms: u64) -> Vec<LoadRequest> {
+        let mut reqs = Vec::new();
+        // the upper folders first: opening one lists the open folders below it again, and none is asked for twice
+        let mut spots: Vec<Spot> = std::mem::take(&mut self.reopen).into_iter().collect();
+        spots.sort_unstable_by_key(|(_, key)| key.len());
+        for spot in spots {
+            if let Some(id) = self.at_spot(&spot) {
+                if !self.nodes[id as usize].expanded {
+                    reqs.extend(self.expand_node(id, now_ms, false));
+                }
+            } else if self.may_come(&spot) {
+                self.reopen.insert(spot);
+            }
+        }
+        if let Some(spot) = self.reselect.take() {
+            match self.at_spot(&spot) {
+                Some(id) => self.selected = Some(id),
+                None if self.may_come(&spot) => self.reselect = Some(spot),
+                None => {}
+            }
+        }
+        reqs
+    }
+
+    /// Whether a folder that is not in the tree may still be listed: not when the closest folder above it that is in the tree was
+    /// listed without it, nor when its root is gone.
+    fn may_come(&self, (root, key): &Spot) -> bool {
+        let mut above = key.as_str();
+        while let Some(cut) = above.rfind('\\') {
+            above = &above[..cut];
+            // (a drive root's key keeps its separator)
+            let at = if above.ends_with(':') { format!("{above}\\") } else { above.to_string() };
+            if let Some(id) = self.at_spot(&(root.clone(), at)) {
+                let n = &self.nodes[id as usize];
+                return n.load != Load::Loaded || n.inflight;
+            }
+        }
+        false
     }
 
     /// Whether any folder (a root too) is open (the menu offers "Collapse all folders" then).
@@ -871,6 +1086,9 @@ impl NavTree {
                 }
             }
         }
+        if !self.reopen.is_empty() || self.reselect.is_some() {
+            reqs.extend(self.reopen_listed(now_ms));
+        }
         self.rebuild();
         reqs.extend(self.pump(now_ms));
         reqs
@@ -885,7 +1103,9 @@ impl NavTree {
             self.repath_below(id);
         }
         let n = &mut self.nodes[id as usize];
-        n.label = it.label.clone();
+        if n.label != it.label {
+            n.label = it.label.clone();
+        }
         n.hidden = it.hidden;
         n.system = it.system;
         n.own_icon = it.own_icon;
@@ -936,13 +1156,15 @@ impl NavTree {
         let parent_key = self.nodes[id as usize].key.clone();
         let mut by_name: HashMap<String, NodeId> = old.iter().map(|&c| (name_in(&parent_key, &self.nodes[c as usize].name), c)).collect();
         let mut kids = Vec::with_capacity(items.len());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(items.len());
         for it in &items {
             let lk = name_in(&parent_key, &it.name);
-            if !seen.insert(lk.clone()) {
+            if seen.contains(&lk) {
                 continue;
             }
-            match by_name.remove(&lk) {
+            let old_child = by_name.remove(&lk);
+            seen.insert(lk);
+            match old_child {
                 Some(c) => {
                     self.apply_item(c, it);
                     kids.push(c);
@@ -1132,6 +1354,7 @@ impl NavTree {
     /// With `open_branch` off (the follow setting is off) nothing is opened or listed and the view is not scrolled: the folder
     /// is marked only if its row is in the tree already.
     pub fn follow(&mut self, target: Option<&Path>, now_ms: u64, open_branch: bool) -> Vec<LoadRequest> {
+        self.reselect = None;
         match target {
             None => {
                 self.selected = None;
@@ -1160,6 +1383,7 @@ impl NavTree {
         }
         self.selected = Some(id);
         self.selected_key = Some(self.nodes[id as usize].key.clone());
+        self.reselect = None;
         self.reveal = None;
         self.scroll_pending = false;
         self.cursor = Some(id);
@@ -2601,5 +2825,193 @@ mod tests {
         assert_eq!(uniq.len(), 3);
         let shown: Vec<String> = labels(&t).into_iter().filter(|(d, _)| *d == 1).map(|(_, n)| n).collect();
         assert_eq!(shown, ["b_new", "E", "z_new"]);
+    }
+
+    /// Answers requests, and the ones the answers ask for, until none is left.
+    fn answer_all(t: &mut NavTree, mut todo: Vec<LoadRequest>, now: u64) -> usize {
+        let (d, mut n) = (disk(), 0);
+        while let Some(r) = todo.pop() {
+            todo.extend(answer(t, &r, &d, now));
+            n += 1;
+            assert!(n < 50);
+        }
+        n
+    }
+
+    fn open(t: &mut NavTree, path: &str, now: u64) {
+        let id = id_of(t, path);
+        assert!(!t.nodes[id as usize].expanded, "{path} is closed before it is opened");
+        let reqs = t.toggle(id, now);
+        answer_all(t, reqs, now);
+    }
+
+    /// Discussion 8743: each tab finds the tree as it left it.
+    #[test]
+    fn each_tab_gets_back_its_own_open_folders_and_selection() {
+        let mut t = tree();
+        follow_all(&mut t, r"C:\Windows", 0);
+        open(&mut t, r"C:\Windows", 0);
+        let (first, first_rows) = (t.open_state(0), labels(&t));
+
+        // a new tab starts with a closed tree
+        let reqs = t.restore(&OpenState::default(), 100);
+        assert!(reqs.is_empty());
+        assert_eq!(labels(&t).len(), 3, "only the roots");
+        assert_eq!(t.marked_row(), None);
+        assert!(t.watch_set().is_empty(), "nothing is watched for a tab that is not in front");
+        follow_all(&mut t, r"C:\Users\ali\Documents", 100);
+        let (second, second_rows) = (t.open_state(100), labels(&t));
+        assert_ne!(first_rows, second_rows);
+
+        let reqs = t.restore(&first, 200);
+        assert_eq!(labels(&t), first_rows, "what was listed shows at once");
+        answer_all(&mut t, reqs, 200);
+        assert_eq!(labels(&t), first_rows);
+        assert_eq!(t.selected_id(), Some(id_of(&t, r"C:\Windows")));
+
+        let reqs = t.restore(&second, 300);
+        answer_all(&mut t, reqs, 300);
+        assert_eq!(labels(&t), second_rows);
+        assert_eq!(t.open_state(300), second, "nothing is lost on the way");
+    }
+
+    /// The branches of a tab that is not in front can be freed (`trim`), or the tab can come from a tree that was made anew.
+    #[test]
+    fn folders_that_are_not_listed_yet_open_as_their_listings_come() {
+        let mut t = tree();
+        follow_all(&mut t, r"C:\Users\ali\Documents", 0);
+        open(&mut t, r"C:\", 0);
+        open(&mut t, r"C:\Users", 0);
+        let want = t.open_state(0);
+        let rows = labels(&t);
+
+        let mut fresh = tree();
+        let reqs = fresh.restore(&want, 0);
+        assert!(fresh.settling());
+        assert_eq!(fresh.open_state(0), want, "left again before the listings came, the tab keeps what it had");
+        answer_all(&mut fresh, reqs, 0);
+        assert_eq!(labels(&fresh), rows);
+        assert!(fresh.reopen.is_empty() && !fresh.settling());
+        assert!(fresh.marked_row().is_some_and(|(_, own)| own));
+    }
+
+    #[test]
+    fn a_folder_closed_by_hand_stays_closed_only_in_its_tab() {
+        let mut t = tree();
+        follow_all(&mut t, r"D:\", 0);
+        open(&mut t, r"C:\", 0);
+        let c = id_of(&t, r"C:\");
+        t.toggle(c, 1_000);
+        let first = t.open_state(1_000);
+
+        t.restore(&OpenState::default(), 2_000);
+        follow_all(&mut t, r"C:\Windows", 2_000);
+        assert!(t.nodes[c as usize].expanded, "the other tab opens the branch to its own folder");
+
+        t.restore(&first, 3_000);
+        assert!(!t.nodes[c as usize].expanded);
+        follow_all(&mut t, r"C:\Windows", 4_000);
+        assert!(!t.nodes[c as usize].expanded, "closed by hand three seconds ago");
+    }
+
+    #[test]
+    fn the_profile_folder_and_its_copy_under_the_drive_open_on_their_own() {
+        let mut t = tree();
+        open(&mut t, r"C:\", 0);
+        open(&mut t, r"C:\Users", 0);
+        let under_drive = *t.index[&norm(Path::new(r"C:\Users\ali"))].iter().find(|&&i| t.nodes[i as usize].root.is_none()).unwrap();
+        let reqs = t.toggle(under_drive, 0);
+        answer_all(&mut t, reqs, 0);
+        t.select_node(under_drive);
+        let (state, rows) = (t.open_state(0), labels(&t));
+        t.restore(&OpenState::default(), 0);
+        let reqs = t.restore(&state, 0);
+        answer_all(&mut t, reqs, 0);
+        assert_eq!(labels(&t), rows, "the profile folder's own row stays closed");
+        assert_eq!(t.selected_id(), Some(under_drive));
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_or_about_to_go_is_not_opened_again() {
+        let mut t = tree();
+        open(&mut t, r"C:\", 0);
+        open(&mut t, r"C:\Windows", 0);
+        open(&mut t, r"C:\Users", 0);
+        let mut state = t.open_state(0);
+        // deleted, moved or renamed from another tab (issue 1236)
+        state.close_under(&[PathBuf::from(r"C:\Windows\")]);
+        t.restore(&OpenState::default(), 0);
+        t.restore(&state, 0);
+        assert!(!t.nodes[id_of(&t, r"C:\Windows") as usize].expanded);
+        assert!(t.nodes[id_of(&t, r"C:\Users") as usize].expanded);
+        // the whole drive is ejected (issue 1212)
+        state.close_drive('C');
+        assert!(state.open.is_empty());
+
+        // gone since: the listing of the folder above does not have it
+        let mut gone = OpenState::default();
+        gone.open.insert((r"c:\".into(), r"c:\".into()));
+        gone.open.insert((r"c:\".into(), r"c:\old\deep".into()));
+        gone.open.insert((r"x:\".into(), r"x:\stick".into()));
+        let mut t = tree();
+        let reqs = t.restore(&gone, 0);
+        answer_all(&mut t, reqs, 0);
+        assert!(t.reopen.is_empty(), "{:?}", t.reopen);
+    }
+
+    /// The tree of a pinned folder is made anew when its setting is turned off and on, and its clock starts again.
+    #[test]
+    fn a_time_from_an_older_tree_does_not_keep_a_folder_closed() {
+        let mut t = tree();
+        follow_all(&mut t, r"D:\", 0);
+        open(&mut t, r"C:\", 0);
+        let c = id_of(&t, r"C:\");
+        t.toggle(c, 10_000_000);
+        let state = t.open_state(10_000_000);
+
+        let mut anew = tree();
+        anew.restore(&state, 1_000);
+        follow_all(&mut anew, r"C:\Windows", 1_000);
+        assert!(anew.marked_row().is_some_and(|(_, own)| own), "the branch opens");
+    }
+
+    /// Issue 1212: the tab that comes to the front while a drive is being ejected must not hold it again.
+    #[test]
+    fn a_drive_being_ejected_stays_closed_in_the_next_tab() {
+        let mut t = tree();
+        follow_all(&mut t, r"D:\", 0);
+        t.collapse_drive('C', 1_000);
+        t.restore(&OpenState::default(), 2_000);
+        follow_all(&mut t, r"C:\Windows", 2_000);
+        assert!(t.watch_set().is_empty(), "{:?}", t.watch_set());
+
+        // the eject failed and the user opens the drive by hand
+        open(&mut t, r"C:\", 3_000);
+        t.restore(&OpenState::default(), 4_000);
+        follow_all(&mut t, r"C:\Windows", 4_000);
+        assert!(t.marked_row().is_some_and(|(_, own)| own));
+
+        // or some time has gone by
+        t.collapse_drive('C', 5_000);
+        t.restore(&OpenState::default(), 5_000 + COLLAPSE_GRACE_MS);
+        follow_all(&mut t, r"C:\Windows", 5_000 + COLLAPSE_GRACE_MS);
+        assert!(t.marked_row().is_some_and(|(_, own)| own));
+    }
+
+    /// Issue 1236: the same for a folder that is being deleted, moved or renamed.
+    #[test]
+    fn a_folder_being_deleted_stays_closed_in_the_next_tab() {
+        let mut t = tree();
+        follow_all(&mut t, r"C:\Users\ali\Documents", 0);
+        open(&mut t, r"C:\", 0);
+        t.collapse_under(&[PathBuf::from(r"C:\Users")], 1_000);
+        t.restore(&OpenState::default(), 2_000);
+        let users = id_of_any(&t, r"C:\Users");
+        assert!(t.nodes[users as usize].user_collapsed_ms.is_some());
+        assert!(t.nodes[id_of(&t, r"C:\") as usize].user_collapsed_ms.is_none(), "only what goes");
+    }
+
+    fn id_of_any(t: &NavTree, path: &str) -> NodeId {
+        t.index[&norm(Path::new(path))][0]
     }
 }

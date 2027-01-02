@@ -186,12 +186,22 @@ impl PopupGlass {
     /// [`start_panel`](Self::start_panel) for a popup of the dock: with "Flat background" on there is no glass, the popup keeps its
     /// solid fill ([`dock_panel_fill`]).
     pub fn start_dock_panel(hwnd: isize, dark: bool) -> PopupGlass {
+        Self::round_first(hwnd);
         Self::flat_or(hwnd, || Self::start_panel(hwnd, dark))
     }
 
     /// [`start_panel_thin_rim`](Self::start_panel_thin_rim) for a popup of the dock, see [`start_dock_panel`](Self::start_dock_panel).
     pub fn start_dock_panel_thin_rim(hwnd: isize, dark: bool, rim_cap: f32) -> PopupGlass {
+        Self::round_first(hwnd);
         Self::flat_or(hwnd, || Self::start_panel_thin_rim(hwnd, dark, rim_cap))
+    }
+
+    /// The dock's popups ask for round corners whether or not they get glass: with a solid Dock nothing else asked for them, and the
+    /// panels and the hover preview were square (issue 9391).
+    fn round_first(hwnd: isize) {
+        if hwnd != 0 {
+            rf_win::window::set_round_corners(hwnd);
+        }
     }
 
     /// [`start_dock_panel`](Self::start_dock_panel) for a panel of an island (Start, the calendar...) that opens in a window of its own,
@@ -199,10 +209,10 @@ impl PopupGlass {
     /// follows them. (A panel that grows out of an island cuts its own, `grow_host.rs`. Menus, tips and the panels of others keep theirs.)
     pub fn start_island_panel(hwnd: isize, dark: bool) -> PopupGlass {
         let radius = rf_win::dock::layout::panel_radius();
-        if hwnd != 0 && radius != rf_win::dock::layout::PANEL_RADIUS {
+        if hwnd != 0 {
             rf_win::window::set_corners_near(hwnd, radius);
         }
-        Self::start_dock_panel(hwnd, dark)
+        Self::flat_or(hwnd, || Self::start_panel(hwnd, dark))
     }
 
     /// [`start_panel_shaped`](Self::start_panel_shaped) for a popup of the dock, see [`start_dock_panel`](Self::start_dock_panel).

@@ -182,16 +182,38 @@ pub fn front_out_of_reach() -> bool {
         return false;
     }
     // SAFETY: plain queries of the window in front.
-    let pid = unsafe {
+    let (hwnd, pid) = unsafe {
         let front = GetForegroundWindow();
         if front.0.is_null() {
             return false;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(front, Some(&mut pid));
-        pid
+        (front.0 as isize, pid)
     };
-    pid != 0 && pid != std::process::id() && elevation_of(Some(pid)).unwrap_or(true)
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    // Asked every heartbeat beat, and a process's elevation cannot change: the answer for the same window and process is
+    // kept, so the process and its token are opened once per foreground change, not four times a second. The pair is the
+    // key, as in the winkey remote cache; a stronger key would mean opening the process, which is the cost being saved.
+    static FRONT: std::sync::Mutex<Option<(isize, u32, bool)>> = std::sync::Mutex::new(None);
+    match FRONT.lock() {
+        Ok(mut cache) => front_answer(&mut cache, hwnd, pid, || elevation_of(Some(pid)).unwrap_or(true)),
+        Err(_) => elevation_of(Some(pid)).unwrap_or(true),
+    }
+}
+
+/// The kept answer for `(hwnd, pid)`, asking only when the window in front changed. Pure.
+fn front_answer(cache: &mut Option<(isize, u32, bool)>, hwnd: isize, pid: u32, ask: impl FnOnce() -> bool) -> bool {
+    if let Some((known_hwnd, known_pid, answer)) = *cache {
+        if known_hwnd == hwnd && known_pid == pid {
+            return answer;
+        }
+    }
+    let answer = ask();
+    *cache = Some((hwnd, pid, answer));
+    answer
 }
 
 /// Whether the process `pid` (this one for `None`) runs elevated: `None` when its token cannot be read.
@@ -643,5 +665,18 @@ mod app_tests {
         };
         dies.join().unwrap();
         assert!(wait_until_gone(&what));
+    }
+
+    #[test]
+    fn the_front_answer_is_asked_once_per_window_and_process() {
+        use std::cell::Cell;
+        let mut cache = None;
+        let asks = Cell::new(0);
+        assert!(front_answer(&mut cache, 10, 100, || { asks.set(asks.get() + 1); true }));
+        assert!(front_answer(&mut cache, 10, 100, || { asks.set(asks.get() + 1); false }), "the same window and process: the kept answer");
+        assert_eq!(asks.get(), 1);
+        assert!(!front_answer(&mut cache, 11, 100, || { asks.set(asks.get() + 1); false }), "another window is asked afresh");
+        assert!(front_answer(&mut cache, 11, 101, || { asks.set(asks.get() + 1); true }), "another process is asked afresh");
+        assert_eq!(asks.get(), 3);
     }
 }

@@ -5,7 +5,7 @@
 //! and value units as Windows so settings, sorting, grouping, and the built-in Duration column work
 //! identically across platforms without adding any dependencies.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use rf_core::media_duration::MediaProbe;
-use rf_core::propcols::{PropCell, PropKind, PropValue};
+use rf_core::propcols::{Category, PropCell, PropKind, PropValue, category_of_ext};
 
 pub const COMMENT: &str = "System.Comment";
 pub const LINK_TARGET: &str = "System.Link.TargetParsingPath";
@@ -184,8 +184,9 @@ impl PropSource for SystemSource {
             return Ok(cells);
         }
 
-        if want_media {
-            fill_media_cells(path, names, &mut cells);
+        let video = || path.extension().and_then(|e| e.to_str()).and_then(category_of_ext) == Some(Category::Video);
+        if want_media || (want_any(&[IMG_DIMENSIONS]) && video()) {
+            fill_media_cells(path, names, &mut cells, lmd.is_file().then(|| lmd.len()));
         }
         if want_pic && has_picture_ext(path)
             && let Some(pic) = crate::platform::props::picture_info(path)
@@ -276,6 +277,13 @@ fn fill_video_cells(names: &[Arc<str>], cells: &mut [PropCell], probe: &MediaPro
     if let Some(h) = probe.height {
         set_cell(names, cells, FRAME_HEIGHT, int_cell(h.to_string(), u64::from(h)));
     }
+    // Share the Dimensions column with pictures (issue 8808).
+    if names.iter().any(|n| &**n == IMG_DIMENSIONS)
+        && let (Some(w), Some(h)) = (probe.width, probe.height)
+        && w > 0 && h > 0
+    {
+        set_cell(names, cells, IMG_DIMENSIONS, text_cell(&format!("{w} × {h}")));
+    }
     if let Some(f) = probe.frame_rate_milli {
         set_cell(names, cells, FRAME_RATE, int_cell(frame_rate_text(f), u64::from(f)));
     }
@@ -287,9 +295,11 @@ fn fill_video_cells(names: &[Arc<str>], cells: &mut [PropCell], probe: &MediaPro
     }
 }
 
-fn fill_media_cells(path: &Path, names: &[Arc<str>], cells: &mut [PropCell]) {
+fn fill_media_cells(path: &Path, names: &[Arc<str>], cells: &mut [PropCell], known_size: Option<u64>) {
     if has_video_probe_ext(path) {
-        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        // The caller already statted the file; only a link needs asking again,
+        // for the size of what it points at.
+        let size = known_size.unwrap_or_else(|| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
         let probe = rf_core::media_duration::probe(path);
         fill_video_cells(names, cells, &probe, size);
     } else if has_audio_ext(path)
@@ -323,7 +333,20 @@ fn read_xdg_comment(path: &Path) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Owner names by uid, asked once each: a folder of 10,000 files with one owner was 10,000
+/// system lookups. A renamed account keeps its old name here until the app restarts.
+static OWNER_NAMES: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+
 fn owner_name(uid: u32) -> Option<String> {
+    if let Some(name) = OWNER_NAMES.lock().as_ref().and_then(|names| names.get(&uid)) {
+        return Some(name.clone());
+    }
+    let name = owner_name_uncached(uid)?;
+    OWNER_NAMES.lock().get_or_insert_with(HashMap::new).insert(uid, name.clone());
+    Some(name)
+}
+
+fn owner_name_uncached(uid: u32) -> Option<String> {
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut buf = vec![0u8; 1024];
     let mut result: *mut libc::passwd = std::ptr::null_mut();
@@ -625,6 +648,18 @@ mod tests {
         assert_eq!(done.job.path, PathBuf::from("/tmp/a"));
         assert_eq!(done.result.unwrap()[0].text.as_ref(), "ok");
         assert_eq!(src.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn video_dimensions_need_both_sides() {
+        let names = [Arc::from(IMG_DIMENSIONS)];
+        let mut cells = [PropCell::empty()];
+        let mut probe = MediaProbe { width: Some(1920), ..Default::default() };
+        fill_video_cells(&names, &mut cells, &probe, 0);
+        assert!(cells[0].value.is_empty());
+        probe.height = Some(1080);
+        fill_video_cells(&names, &mut cells, &probe, 0);
+        assert_eq!(cells[0], text_cell("1920 × 1080"));
     }
 
     #[test]

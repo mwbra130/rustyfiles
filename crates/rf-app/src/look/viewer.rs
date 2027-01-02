@@ -37,7 +37,9 @@ impl Probe {
         let mut head = Vec::new();
         if meta.as_ref().is_some_and(|m| m.is_file()) {
             if let Ok(f) = std::fs::File::open(path) {
-                let _ = f.take(HEAD_LEN as u64).read_to_end(&mut head);
+                // (whether an Illustrator file has its artwork in it is told by its page, which comes after a long header)
+                let most = if Probe::ext_of(path) == "ai" { rf_win::design::XMP_SCAN } else { HEAD_LEN };
+                let _ = f.take(most as u64).read_to_end(&mut head);
             }
         }
         Probe { path: path.to_path_buf(), ext: Probe::ext_of(path), head, is_dir, exists: meta.is_some() }

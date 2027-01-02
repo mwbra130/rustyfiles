@@ -125,6 +125,9 @@ fn may_have_exclusion_list() -> bool {
 /// Reads `graphicsCaptureWithoutBorder`. READ only (`CheckAccess`): `RequestAccessAsync` may put a consent prompt on the screen and is
 /// never called.
 pub(super) fn access() -> Access {
+    if asked_for_duplication() {
+        return Access::Not("RUSTYFILES_GLASS_CAPTURE=duplication".into());
+    }
     if !may_have_exclusion_list() {
         return Access::Not("this Windows has no capture session that leaves windows out (it needs Windows 11 24H2)".into());
     }
@@ -143,6 +146,14 @@ pub(super) fn access() -> Access {
         }
         Err(e) => Access::Unreadable(format!("the screenshot border permission cannot be read: {e}")),
     }
+}
+
+/// `RUSTYFILES_GLASS_CAPTURE=duplication`, read once: the glass takes the screen through Desktop Duplication also where a session is
+/// allowed. WHY: on a user's PC the whole system slows down while the glass is on, and its own drawing costs next to nothing there
+/// (0.1 to 0.4 ms a draw, a few draws a second). This tells the cost of the session itself from the rest.
+fn asked_for_duplication() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("RUSTYFILES_GLASS_CAPTURE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("duplication")))
 }
 
 /// The choice of backend. The session backend is wanted when the permission is `Allowed` AND `probe` (a session on the first monitor that

@@ -166,6 +166,15 @@ impl<'a, T> Pool<'a, T> {
         self.room.notify_all();
     }
 
+    /// Sends the workers home. Under the lock: a worker that had just looked at the flag, and not begun to wait for room yet, missed the
+    /// call, and a cancelled ZIP then waited for that worker for ever.
+    fn stop(&self) {
+        let d = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop.store(true, Ordering::Relaxed);
+        drop(d);
+        self.room.notify_all();
+    }
+
     /// Waits for item `i`'s result, polling `cancelled` meanwhile.
     fn take(&self, i: usize, cancelled: &dyn Fn() -> bool) -> Option<Result<T>> {
         wait_for(&self.done, &self.ready, i, cancelled)
@@ -367,8 +376,7 @@ pub(crate) fn write(items: &[Item], part: &mut crate::Part, level: u32, ctx: &mu
             Ok(())
         })();
         // workers stop at their next file (after an error / cancel), or ran out of work
-        pool.stop.store(true, Ordering::Relaxed);
-        pool.room.notify_all();
+        pool.stop();
         r
     });
     res?;
@@ -590,8 +598,7 @@ pub(crate) fn write_aes(items: &[Item], part: &mut crate::Part, level: u32, pass
             }
             Ok(())
         })();
-        pool.stop.store(true, Ordering::Relaxed);
-        pool.room.notify_all();
+        pool.stop();
         r
     })?;
     zw.finish()?.flush()?;
@@ -675,6 +682,21 @@ mod tests {
         let _ = fs::remove_dir_all(&b);
         fs::create_dir_all(&b).unwrap();
         b
+    }
+
+    #[test]
+    fn the_workers_are_not_sent_home_while_one_is_about_to_wait() {
+        let nothing = |_: &Item| Ok(());
+        let pool = Pool::new(&[], &nothing);
+        std::thread::scope(|s| {
+            let about_to_wait = pool.dispatch.lock().unwrap();
+            let stopping = s.spawn(|| pool.stop());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!pool.stop.load(Ordering::Relaxed));
+            drop(about_to_wait);
+            stopping.join().unwrap();
+            assert!(pool.stop.load(Ordering::Relaxed));
+        });
     }
 
     #[test]

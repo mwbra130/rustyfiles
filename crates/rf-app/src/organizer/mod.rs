@@ -122,30 +122,60 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut RulesFile)) {
 
 /// The rules follow a folder renamed or moved in rustyfiles, as the pins do (`places::pins_follow`): the (old, new) paths of one batch.
 pub fn follow(cx: &mut App, pairs: &[(PathBuf, PathBuf)]) {
-    let mut rules = state(cx).file.rules.clone();
-    if followed(&mut rules, pairs) {
+    // A read-only pass first: the rules are cloned only when one will actually move.
+    if would_follow(&state(cx).file.rules, pairs) {
+        let mut rules = state(cx).file.rules.clone();
+        followed(&mut rules, pairs);
         update(cx, move |file| file.rules = rules);
     }
+}
+
+/// The pairs by their old path: the last of a repeated old path wins, as the longest-match scan had it.
+fn pair_map(pairs: &[(PathBuf, PathBuf)]) -> std::collections::HashMap<&Path, &Path> {
+    pairs.iter().map(|(from, to)| (from.as_path(), to.as_path())).collect()
+}
+
+/// Where `old` goes under the pairs: the nearest renamed folder above it (or itself), found by walking its parents.
+fn goes(old: &Path, map: &std::collections::HashMap<&Path, &Path>) -> Option<PathBuf> {
+    old.ancestors().find_map(|a| {
+        map.get(a).map(|to| {
+            let rest = old.strip_prefix(a).unwrap_or(Path::new(""));
+            if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) }
+        })
+    })
+}
+
+/// Whether any rule would follow `pairs`, without touching the rules.
+fn would_follow(rules: &[Rule], pairs: &[(PathBuf, PathBuf)]) -> bool {
+    use rf_core::organize::Action;
+    let map = pair_map(pairs);
+    rules.iter().any(|rule| {
+        goes(&rule.folder, &map).is_some()
+            || match &rule.action {
+                Action::MoveTo { folder } => goes(folder, &map).is_some(),
+                Action::MoveToTemplate { template } => {
+                    let before = template.matches(['{', '}']).count();
+                    goes(Path::new(template), &map).is_some_and(|p| p.to_string_lossy().matches(['{', '}']).count() == before)
+                }
+                _ => false,
+            }
+    })
 }
 
 /// [`follow`] on the rules themselves: the folder a rule looks at and the one it moves to. Whether any did. Every path is looked up
 /// once, so two folders may take each other's names.
 fn followed(rules: &mut [Rule], pairs: &[(PathBuf, PathBuf)]) -> bool {
     use rf_core::organize::Action;
-    let goes = |old: &Path| {
-        // (the nearest one, when a folder and something in it were both renamed)
-        let (from, to) = pairs.iter().filter(|(from, _)| old.starts_with(from)).max_by_key(|(from, _)| from.as_os_str().len())?;
-        crate::places::pins_after(&[old.to_path_buf()], from, Some(to))?.pop()
-    };
+    let map = pair_map(pairs);
     let mut changed = false;
     for rule in rules {
-        if let Some(new) = goes(&rule.folder) {
+        if let Some(new) = goes(&rule.folder, &map) {
             rule.folder = new;
             changed = true;
         }
         match &mut rule.action {
             Action::MoveTo { folder } => {
-                if let Some(new) = goes(folder) {
+                if let Some(new) = goes(folder, &map) {
                     *folder = new;
                     changed = true;
                 }
@@ -153,7 +183,7 @@ fn followed(rules: &mut [Rule], pairs: &[(PathBuf, PathBuf)]) -> bool {
             Action::MoveToTemplate { template } => {
                 // (a brace in the folder's new name would be read as a placeholder: the rule stays as it was)
                 let before = template.matches(['{', '}']).count();
-                if let Some(new) = goes(Path::new(template)).map(|p| p.to_string_lossy().into_owned()).filter(|t| t.matches(['{', '}']).count() == before) {
+                if let Some(new) = goes(Path::new(template), &map).map(|p| p.to_string_lossy().into_owned()).filter(|t| t.matches(['{', '}']).count() == before) {
                     *template = new;
                     changed = true;
                 }
@@ -244,18 +274,24 @@ pub fn protected() -> ProtectedPaths {
 /// the path really leads to (a junction or symbolic link, a `subst` drive, 8.3 short names such as
 /// `C:\PROGRA~1`), which the text alone would not give away.
 pub fn refusal(protected: &ProtectedPaths, folder: &Path, subfolders: bool) -> Option<rf_core::organize::Refusal> {
+    refusal_with_real(protected, &real_places(protected), folder, subfolders)
+}
+
+/// [`refusal`] with the protected places' real paths already resolved: a page or plan checking many rules
+/// resolves them once, not once per rule per frame. The folder itself is still resolved on every check.
+pub fn refusal_with_real(protected: &ProtectedPaths, real_protected: &ProtectedPaths, folder: &Path, subfolders: bool) -> Option<rf_core::organize::Refusal> {
     protected.refuse(folder, subfolders).or_else(|| {
         let real = std::fs::canonicalize(folder).ok()?;
         // The real path is compared with the protected places as they are written AND as their own real paths: a protected place can
         // be written in another spelling than the one the system resolves to (a short 8.3 name such as C:\Users\RUNNER~1, which is
         // what %TEMP% holds on some machines; a place that is itself reached through a link), and then the two texts never meet.
-        protected.refuse(&real, subfolders).or_else(|| real_places(protected).refuse(&real, subfolders))
+        protected.refuse(&real, subfolders).or_else(|| real_protected.refuse(&real, subfolders))
     })
 }
 
 /// The protected places with every path replaced by the real path the system resolves it to (a place that cannot be resolved, for
 /// example because it does not exist, stays as it is written).
-fn real_places(p: &ProtectedPaths) -> ProtectedPaths {
+pub fn real_places(p: &ProtectedPaths) -> ProtectedPaths {
     let real = |x: &PathBuf| std::fs::canonicalize(x).unwrap_or_else(|_| x.clone());
     ProtectedPaths {
         windows: p.windows.as_ref().map(real),
@@ -286,36 +322,55 @@ pub enum Source {
 
 /// Collects the facts and makes the plan. Blocking: run it off the UI thread.
 pub fn make_plan(rules: &[Rule], source: &Source, skip: &std::collections::HashSet<String>, protected: &ProtectedPaths, cancelled: &dyn Fn() -> bool) -> Plan {
+    if cancelled() {
+        return Plan::default();
+    }
     // A rule whose folder is protected only once the path is resolved is left out here and reported
     // like the others the engine refuses.
     let mut rules: Vec<Rule> = rules.to_vec();
     let mut resolved: Vec<(u32, String, rf_core::organize::Unusable)> = Vec::new();
+    let real_protected = real_places(protected);
     for r in rules.iter_mut().filter(|r| r.enabled) {
+        if cancelled() {
+            return Plan::default();
+        }
         if protected.refuse(&r.folder, r.subfolders).is_none()
-            && let Some(why) = refusal(protected, &r.folder, r.subfolders)
+            && let Some(why) = refusal_with_real(protected, &real_protected, &r.folder, r.subfolders)
         {
             resolved.push((r.id, r.name.clone(), rf_core::organize::Unusable::Refused(why)));
             r.enabled = false;
         }
     }
     let mut facts: Vec<FileFact> = match source {
-        Source::Scan { root, subfolders } if refusal(protected, root, *subfolders).is_none() => rf_win::organize::scan(root, *subfolders, classify, protected, cancelled),
+        Source::Scan { root, subfolders } if refusal_with_real(protected, &real_protected, root, *subfolders).is_none() => rf_win::organize::scan(root, *subfolders, classify, protected, cancelled),
         Source::Scan { .. } => Vec::new(),
-        Source::Paths(paths) => rf_win::organize::facts_for_paths(paths, classify),
+        Source::Paths(paths) => {
+            let mut facts = Vec::new();
+            for batch in paths.chunks(32) {
+                if cancelled() {
+                    return Plan::default();
+                }
+                facts.extend(rf_win::organize::facts_for_paths(batch, classify));
+            }
+            facts
+        }
     };
+    if cancelled() {
+        return Plan::default();
+    }
     if !skip.is_empty() {
         facts.retain(|f| !skip.contains(&norm(&f.path)));
     }
-    let mut plan = plan_facts(&rules, &facts, protected);
+    let mut plan = plan_facts(&rules, &facts, protected, cancelled);
     plan.unusable.extend(resolved);
     plan
 }
 
-pub fn plan_facts(rules: &[Rule], facts: &[FileFact], protected: &ProtectedPaths) -> Plan {
+pub fn plan_facts(rules: &[Rule], facts: &[FileFact], protected: &ProtectedPaths, cancelled: &dyn Fn() -> bool) -> Plan {
     let exists = |p: &Path| rf_win::organize::exists(p);
     let mut ctx = PlanContext::new(now_ms(), classify, &exists, protected);
     ctx.kind_labels = kind_labels();
-    rf_core::organize::plan(rules, facts, &ctx)
+    rf_core::organize::plan::plan_with_cancel(rules, facts, &ctx, cancelled)
 }
 
 /// A new rule for the editor to start from: nothing chosen yet but the folder.
@@ -343,9 +398,16 @@ pub fn rules_of_folder(file: &RulesFile, dir: &Path) -> Vec<Rule> {
     file.rules.iter().filter(|r| r.enabled && norm(&r.folder) == d).cloned().collect()
 }
 
+/// Does the folder have an enabled rule? The menu only needs the yes or no, so this stops at the
+/// first match instead of cloning every matching rule the way [`rules_of_folder`] does.
+fn any_rules_for(file: &RulesFile, dir: &Path) -> bool {
+    let d = norm(dir);
+    file.rules.iter().any(|r| r.enabled && norm(&r.folder) == d)
+}
+
 /// Does the folder have rules? (The folder background menu offers "Klasörü düzenle" if so.)
 pub fn has_rules_for(dir: &Path, cx: &mut App) -> bool {
-    !rules_of_folder(&state(cx).file, dir).is_empty()
+    any_rules_for(&state(cx).file, dir)
 }
 
 // ---------------------------------------------------------------- the screens
@@ -466,7 +528,16 @@ pub fn not_a_folder(window: &mut Window, cx: &mut App) {
 // ---------------------------------------------------------------- running
 
 /// What is done on the UI thread when a run is over.
-pub type Finished = Box<dyn FnOnce(&rf_win::organize::Report, &mut App)>;
+pub type Finished = Box<dyn FnOnce(&rf_win::organize::Report, rf_win::organize::RunOutcome, &mut App)>;
+
+/// Combines the runner's report with Status Center's completion flag so cancellation is never lost.
+fn run_outcome(rep: &rf_win::organize::Report, ok: bool) -> rf_win::organize::RunOutcome {
+    let mut outcome = rep.outcome();
+    if !ok && rep.failed.is_empty() {
+        outcome.cancelled = true;
+    }
+    outcome
+}
 
 pub struct RunSpec {
     pub steps: Vec<Step>,
@@ -516,11 +587,11 @@ pub fn start_run(spec: RunSpec, cx: &mut App) {
             }
             Ok(!cancelled)
         },
-        Some(Box::new(move |_ok, cx| {
+        Some(Box::new(move |ok, cx| {
             let Some(rep) = result.lock().unwrap().take() else { return };
             finish(id_for_done.get(), &rep, automatic, cx);
             if let Some(f) = on_finished {
-                f(&rep, cx);
+                f(&rep, run_outcome(&rep, ok), cx);
             }
         })),
     );

@@ -35,6 +35,20 @@ pub fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
+/// The temporary file beside one being replaced. Keep the old spelling when it fits so an interrupted copy can find it.
+pub(crate) fn replacement_part(path: &Path, prefix: &str, tag: &str) -> PathBuf {
+    use rf_core::organize::plan::MAX_NAME_UNITS;
+    let leaf = path.file_name().unwrap_or_default();
+    let name = format!("{prefix}{}.{tag}.rfpart", leaf.to_string_lossy());
+    if name.len() <= MAX_NAME_UNITS || name.encode_utf16().count() <= MAX_NAME_UNITS {
+        return path.with_file_name(name);
+    }
+    // The final name can fit even when the temporary one cannot (#6639). Two names can differ only at
+    // the end, so use the whole name and the job's tag. A resumed copy must get the same name again.
+    let bytes: Vec<u8> = leaf.encode_wide().chain([0]).chain(tag.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    path.with_file_name(format!("{prefix}rf-{}.rfpart", blake3::hash(&bytes).to_hex()))
+}
+
 /// Adds the `\\?\` prefix so paths longer than MAX_PATH work. With that prefix Windows
 /// takes the path literally, so `/` separators are turned into backslashes first.
 pub fn long_path(p: &Path) -> Vec<u16> {
@@ -376,6 +390,20 @@ pub(crate) mod twins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_temporary_name_changes_only_when_it_would_be_too_long() {
+        let dir = Path::new(r"Z:\sample");
+        let fits = "é".repeat(255 - "..42.rfpart".len());
+        assert_eq!(replacement_part(&dir.join(&fits), ".", "42"), dir.join(format!(".{fits}.42.rfpart")));
+        let long = dir.join(format!("{fits}a"));
+        let part = replacement_part(&long, ".", "42");
+        assert_eq!(part.parent(), Some(dir));
+        assert!(part.file_name().unwrap().encode_wide().count() <= 255);
+        assert_eq!(part, replacement_part(&long, ".", "42"));
+        assert_ne!(part, replacement_part(&long, ".", "43"));
+        assert_ne!(part, replacement_part(&dir.join(format!("{fits}b")), ".", "42"));
+    }
 
     /// Cleans up a temp folder through its `\\?\` path even if a test panics (issue 5076).
     struct TempDir(PathBuf);

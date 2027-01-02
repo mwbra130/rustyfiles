@@ -3310,21 +3310,25 @@ fn autohide_step(cx: &mut App) -> bool {
             let kept = (busy && d.id == active) || wanting || searching;
             let band = band_thickness_for(unit, side_unit, edge.is_vertical(), false);
             let near = over_band(layout::edge_axes(rect, edge), (px, py), band);
-            cover_areas.push(match &d.geo {
-                Some(g) if for_windows && cover_matters(d.tucked, near, kept) => [g.islands.left, g.islands.middle, g.islands.right][g.merged as usize..].to_vec(),
-                _ => Vec::new(),
-            });
+            if for_windows {
+                cover_areas.push(match &d.geo {
+                    Some(g) if cover_matters(d.tucked, near, kept) => [g.islands.left, g.islands.middle, g.islands.right][g.merged as usize..].to_vec(),
+                    _ => Vec::new(),
+                });
+            }
             (d.id, rect, band, !for_windows, kept)
         })
         .collect();
-    let windows = rf_win::dock::covered::windows_over(&cover_areas);
+    // (with hiding not only for windows, no window is looked for and every dock counts as covered below)
+    let windows = if for_windows { rf_win::dock::covered::windows_over(&cover_areas) } else { Vec::new() };
     // Each dock answers for its own monitor: with hiding only for windows a window over one dock
     // tucks that dock alone and the dock on the next monitor stays up while nothing covers it
     // (issue 4667). Without that setting every dock already counts as covered above.
     let now = Instant::now();
     let mut changed = Vec::new();
     let Some(h) = host_mut(cx) else { return false };
-    for ((id, r, band, always, kept), window) in looks.into_iter().zip(windows) {
+    for (ix, (id, r, band, always, kept)) in looks.into_iter().enumerate() {
+        let window = windows.get(ix).copied().unwrap_or(false);
         let covered = always || window;
         let Some(d) = h.docks.iter_mut().find(|d| d.id == id) else { continue };
         let r = layout::edge_axes(r, edge);
@@ -3761,7 +3765,7 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     }
     let mut fresh = fresh;
     // (the compact tray: the strip is laid out again when the switch changed)
-    super::tray_strip::apply_compact(fresh.dock_tray_compact, fresh.dock_tray_two_rows, fresh.dock_tray_chevron_left, cx);
+    super::tray_strip::apply_compact(fresh.dock_tray_compact, fresh.dock_tray_wide, fresh.dock_tray_two_rows, fresh.dock_tray_chevron_left, cx);
     // (the same for "show all tray icons": the strip has no cap then, and the island grows to the left as far as its icons need)
     super::tray_strip::apply_all_icons(fresh.dock_tray_all_icons, cx);
     // A size slider that is being dragged (or just was) is ahead of the file: the file may hold an earlier step of the same drag.
@@ -4503,6 +4507,11 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
                     }
                     Command::Reload => cx.update(reload),
                     Command::Snip => cx.update(crate::snip::start),
+                    Command::Start => {
+                        if !cx.update(super::toggle_start) {
+                            log::warn!("start: asked for with {}, but the panel could not be opened", control::START_ARG);
+                        }
+                    }
                     Command::ToggleNotifications => cx.update(|cx| super::panel::toggle_notifications_on(MonId::HOME, cx)),
                     Command::ToggleCalendar => cx.update(|cx| super::panel::toggle_calendar_on(MonId::HOME, cx)),
                     Command::ToggleStart => cx.update(|cx| super::panel::toggle_start_on(MonId::HOME, cx)),

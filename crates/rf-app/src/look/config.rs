@@ -173,9 +173,11 @@ impl LookSettings {
 /// Ayarı değiştirir: diskteki güncel hâli okunur (öteki süreç de yazmış olabilir), değişiklik
 /// uygulanır, kaydedilir; bu süreçteki kopya güncellenir.
 pub fn update(cx: &mut App, f: impl FnOnce(&mut LookSettings)) {
+    let one = CHANGING.lock();
     let mut s = LookSettings::load();
     f(&mut s);
     let failed = path().and_then(|p| s.save_to(&p).err().map(|e| (p, e)));
+    drop(one);
     cx.set_global(s);
     cx.refresh_windows();
     // (the page reads the file again, so a change that was not written seems to do nothing: say why)
@@ -185,6 +187,38 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut LookSettings)) {
             let _ = w.update(cx, |_, window, cx| crate::prompt::notice(t!("DirectLook"), text, window, cx));
         }
     }
+}
+
+/// The player's volume: this process has it at once, the file a moment later and off the interface thread. WHY: every step of the
+/// wheel and every pixel of the slider read and wrote `directlook.toml` and drew all windows again, which a slow disk turned into
+/// stutter (issue 9434).
+pub fn set_volume(cx: &mut App, volume: f32) {
+    get(cx);
+    cx.global_mut::<LookSettings>().look_volume = volume;
+    if UNSAVED_VOLUME.lock().replace(volume).is_some() {
+        return; // (the save that waits takes this one)
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+        cx.background_executor().spawn(async { save_volume_now() }).await;
+    })
+    .detach();
+}
+
+/// The volume [`set_volume`] has not written yet.
+static UNSAVED_VOLUME: parking_lot::Mutex<Option<f32>> = parking_lot::Mutex::new(None);
+
+/// One reads, changes and writes the file at a time: the volume's save must not put back what [`update`] has just changed.
+static CHANGING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Writes the volume that waits, if one does (also right before DirectLook ends).
+pub fn save_volume_now() {
+    let _one = CHANGING.lock();
+    let Some(volume) = UNSAVED_VOLUME.lock().take() else { return };
+    let mut s = LookSettings::load();
+    s.look_volume = volume;
+    // (a failure is logged by `save_to`)
+    s.save();
 }
 
 /// Bu süreçteki kopya (yoksa diskten okunur).

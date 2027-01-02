@@ -78,6 +78,8 @@ fn waits_for_glass(starting: bool, waited: Duration) -> bool {
 }
 
 pub struct SwitcherView {
+    /// Set when the list holds one monitor's windows only: a window moved off it leaves the list.
+    pub(super) only_monitor: Option<isize>,
     hwnd: isize,
     wid: WindowId,
     window_handle: AnyWindowHandle,
@@ -225,6 +227,7 @@ impl SwitcherView {
             _reveal: None,
             hooked,
             moving_until: None,
+            only_monitor: None,
             icon_px,
             icons: HashMap::new(),
             _tasks: Vec::new(),
@@ -475,8 +478,18 @@ impl SwitcherView {
                     rf_win::dock::panel::show_at(me, this.layout.window);
                 }
                 if moved {
-                    this.show_pictures();
-                    cx.notify();
+                    let left = this.only_monitor.is_some_and(|m| rf_win::dock::monitors::monitor_of_window(hwnd).is_some_and(|now| now != m));
+                    match left.then(|| this.session.items().iter().position(|it| it.hwnd == hwnd)).flatten() {
+                        Some(i) => {
+                            if matches!(this.session.close_at(i), Step::Close(..)) {
+                                this.refit(cx);
+                            }
+                        }
+                        None => {
+                            this.show_pictures();
+                            cx.notify();
+                        }
+                    }
                 } else {
                     log::info!("switcher: could not move window {hwnd:#x} to display {number}");
                 }
@@ -542,6 +555,11 @@ impl SwitcherView {
         if std::env::var_os("RUSTYFILES_SWITCHER_DRY_CLOSE").is_none() {
             rf_win::dock::winops::close_window(rf_win::dock::winops::WinRef { hwnd, pid });
         }
+        self.refit(cx);
+    }
+
+    /// Lays the cards out again after one has left the list; closes the switcher when none is left.
+    fn refit(&mut self, cx: &mut Context<Self>) {
         if self.session.is_empty() {
             return self.finish(Closing::Cancelled, cx);
         }
