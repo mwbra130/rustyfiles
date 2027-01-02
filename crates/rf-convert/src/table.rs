@@ -320,13 +320,19 @@ pub fn read_table(source: &Path) -> Result<Workbook> {
     }
 }
 
-/// An Excel or OpenDocument workbook, every sheet that holds cells (a chart sheet has none and is left out).
+/// An Excel or OpenDocument workbook, every sheet that holds cells (a chart sheet has none and is left out). A worksheet that cannot be
+/// read is an error that names it: it was left out like a chart, and the converted file said nothing of what it lacked.
 fn read_workbook(source: &Path) -> Result<Workbook> {
     use calamine::{Data, Reader};
     let mut wb = calamine::open_workbook_auto(source).map_err(|e| anyhow::anyhow!("not a workbook rustyfiles can read: {e}"))?;
     let mut sheets = Vec::new();
-    for name in wb.sheet_names() {
-        let Ok(range) = wb.worksheet_range(&name) else { continue };
+    let all: Vec<_> = wb.sheets_metadata().iter().map(|s| (s.name.clone(), s.typ == calamine::SheetType::WorkSheet)).collect();
+    for (name, holds_cells) in all {
+        let range = match wb.worksheet_range(&name) {
+            Ok(range) => range,
+            Err(_) if !holds_cells => continue,
+            Err(e) => bail!("the sheet \"{name}\" cannot be read: {e}"),
+        };
         let rows = range
             .rows()
             .map(|row| {
@@ -815,6 +821,34 @@ mod tests {
         let book = read_table(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(book.unwrap()[0].rows, [[Cell::Text("13:30:00".into())]]);
+    }
+
+    #[test]
+    fn a_worksheet_that_cannot_be_read_is_named_and_not_left_out() {
+        use std::io::{Read as _, Write as _};
+        let dir = tmp("badsheet");
+        let sheet = |name: &str| Sheet { name: name.into(), rows: vec![vec![Cell::Text("x".into())]] };
+        let whole = table_out::xlsx(&vec![sheet("Good"), sheet("Lost")]).unwrap();
+        std::fs::write(dir.join("whole.xlsx"), &whole).unwrap();
+        assert_eq!(read_table(&dir.join("whole.xlsx")).unwrap().len(), 2);
+        // the same workbook without the second sheet's own file
+        let mut from = zip::ZipArchive::new(std::io::Cursor::new(whole)).unwrap();
+        let mut to = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..from.len() {
+            let mut member = from.by_index(i).unwrap();
+            let name = member.name().unwrap().into_owned();
+            if name.ends_with("sheet2.xml") {
+                continue;
+            }
+            let mut data = Vec::new();
+            member.read_to_end(&mut data).unwrap();
+            to.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            to.write_all(&data).unwrap();
+        }
+        std::fs::write(dir.join("broken.xlsx"), to.finish().unwrap().into_inner()).unwrap();
+        let read = read_table(&dir.join("broken.xlsx"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read.unwrap_err().to_string().contains("Lost"));
     }
 
     #[test]

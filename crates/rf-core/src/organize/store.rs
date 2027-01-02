@@ -66,15 +66,24 @@ impl RulesFile {
             Ok(mut f) => {
                 f.version = VERSION;
                 // ids must be unique and below next_id, whatever the file says
+                // an id at the top of the range leaves no room for next_id: renumber from 1
+                if f.next_id == u32::MAX || f.rules.iter().any(|r| r.id == u32::MAX) {
+                    for (i, r) in f.rules.iter_mut().enumerate() {
+                        r.id = i as u32 + 1;
+                    }
+                    f.next_id = f.rules.len() as u32 + 1;
+                    f.version = VERSION;
+                    return LoadOutcome::Loaded(f);
+                }
                 let mut seen = std::collections::HashSet::new();
                 let mut next = f.next_id.max(1);
                 for r in &mut f.rules {
                     if r.id == 0 || !seen.insert(r.id) {
                         r.id = next;
-                        next += 1;
+                        next = next.saturating_add(1);
                         seen.insert(r.id);
                     }
-                    next = next.max(r.id + 1);
+                    next = next.max(r.id.saturating_add(1));
                 }
                 f.next_id = next;
                 LoadOutcome::Loaded(f)
@@ -84,15 +93,17 @@ impl RulesFile {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
-        let mut n = LOCK.lock();
-        *n += 1;
+        // serialising and making the folder happen before the lock, as in the tag store
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), *n));
         // never replace the real file with an empty one if serialization fails
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        static LOCK: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), n));
+        let _guard = LOCK.lock();
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
@@ -105,8 +116,11 @@ impl RulesFile {
 
     /// Adds a rule with a fresh id; returns the id.
     pub fn add(&mut self, mut rule: Rule) -> u32 {
-        let id = self.next_id.max(self.rules.iter().map(|r| r.id + 1).max().unwrap_or(1));
-        self.next_id = id + 1;
+        let mut id = self.next_id.max(self.rules.iter().map(|r| r.id.saturating_add(1)).max().unwrap_or(1));
+        if self.rules.iter().any(|r| r.id == id) {
+            id = (1..).find(|i| self.rules.iter().all(|r| r.id != *i)).unwrap_or(1);
+        }
+        self.next_id = id.saturating_add(1);
         rule.id = id;
         self.rules.push(rule);
         id
@@ -273,6 +287,25 @@ mod tests {
         assert_eq!(ids, [5, 6, 7]);
         assert_eq!(f.next_id, 8);
         assert!(f.rules.iter().all(|r| r.enabled && !r.auto && !r.subfolders));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ids_at_the_top_of_the_range_are_renumbered_not_wrapped() {
+        let dir = temp("maxid");
+        for (name, text) in [
+            ("a.json", "{\"version\": 1, \"next_id\": 4294967295, \"rules\": [{\"id\": 4294967295, \"name\": \"a\"}]}"),
+            ("b.json", "{\"version\": 1, \"next_id\": 4294967295, \"rules\": []}"),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            let LoadOutcome::Loaded(mut f) = RulesFile::load(&path) else { panic!() };
+            let id = f.add(Rule::default());
+            let ids: Vec<u32> = f.rules.iter().map(|r| r.id).collect();
+            assert!(ids.iter().all(|&i| i != 0 && i < f.next_id), "{ids:?} next {}", f.next_id);
+            assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), ids.len());
+            assert!(ids.contains(&id));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

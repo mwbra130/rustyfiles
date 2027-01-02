@@ -117,12 +117,18 @@ impl AudioDecoder {
 
     /// Opens one entry of [`Movie::audio_tracks`] (`movie` read from `path`).
     pub fn open_choice(path: &Path, movie: &Movie, choice: &AudioTrack) -> Result<Self> {
-        let first = movie.tracks.get(*choice.members.first().ok_or(Error::Invalid("empty audio choice"))?).ok_or(Error::Invalid("audio choice"))?;
+        Self::open_choice_tracks(path, &movie.tracks, choice)
+    }
+
+    /// [`Self::open_choice`] from tracks kept from an earlier reading of the container, indexed as
+    /// they were in it, so switching tracks does not read the container again.
+    pub fn open_choice_tracks(path: &Path, tracks: &[crate::mp4::Track], choice: &AudioTrack) -> Result<Self> {
+        let first = tracks.get(*choice.members.first().ok_or(Error::Invalid("empty audio choice"))?).ok_or(Error::Invalid("audio choice"))?;
         let mut d = Self::from_track(File::open(path)?, first.clone())?;
         if choice.members.len() > 1 {
             let mut members = Vec::new();
             for &m in &choice.members {
-                let t = movie.tracks.get(m).ok_or(Error::Invalid("audio choice"))?;
+                let t = tracks.get(m).ok_or(Error::Invalid("audio choice"))?;
                 members.push(Member { dec: Self::from_track(File::open(path)?, t.clone())?, buf: Vec::new(), start: 0, ended: false });
             }
             d.info.channels = members.len() as u16;

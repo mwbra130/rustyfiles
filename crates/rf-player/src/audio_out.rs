@@ -213,8 +213,12 @@ mod wasapi {
             unsafe {
                 let Ok(ptr) = self.render.GetBuffer(n as u32) else { return 0 };
                 let out = std::slice::from_raw_parts_mut(ptr as *mut f32, n * ch);
-                for (o, i) in out.iter_mut().zip(interleaved) {
-                    *o = i * self.volume;
+                if self.volume == 1.0 {
+                    out.copy_from_slice(&interleaved[..out.len()]);
+                } else {
+                    for (o, i) in out.iter_mut().zip(interleaved) {
+                        *o = i * self.volume;
+                    }
                 }
                 let _ = self.render.ReleaseBuffer(n as u32, 0);
                 if !self.started && !self.paused {

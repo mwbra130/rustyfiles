@@ -46,13 +46,13 @@ struct State {
     /// Cached `hyperdownload::window_exe().is_some()` keyed by `addons::CHANGES`.
     hd_window_exe: Option<(u64, bool)>,
     hd_window_exe_checking: bool,
-    manifest: Option<Result<Manifest, String>>,
+    manifest: Option<Result<std::rc::Rc<Manifest>, String>>,
     loading: bool,
     busy: HashMap<String, Busy>,
     /// The last thing that went wrong with an add-on (shown under it until the next try).
     errors: HashMap<String, String>,
     /// The themes of the store (`themes.json`), read when the page is first shown.
-    themes: Option<Result<ThemeList, String>>,
+    themes: Option<Result<std::rc::Rc<ThemeList>, String>>,
     themes_loading: bool,
     /// "Refresh" is reading the list now; what went wrong with the last such read (the list shown stays the one read before).
     refreshing: bool,
@@ -138,21 +138,28 @@ enum AddonSort {
 /// (or that is not on GitHub) after those that have them, in the list's order.
 fn sorted_addons(list: &[AddonInfo], mut shown: Vec<usize>, sort: AddonSort, stats: &HashMap<String, addons::Stats>) -> Vec<usize> {
     let number = |i: &usize, pick: fn(&addons::Stats) -> u64| std::cmp::Reverse(stats.get(&list[*i].id).map(pick));
+    // (cached keys: each name is folded, and each number looked up, once instead of per comparison)
     match sort {
         AddonSort::List => {}
-        AddonSort::Downloads => shown.sort_by_key(|i| number(i, |s| s.downloads)),
-        AddonSort::Stars => shown.sort_by_key(|i| number(i, |s| s.stars)),
-        AddonSort::Name => shown.sort_by_key(|&i| rf_core::entry::fold_case(&list[i].name)),
+        AddonSort::Downloads => shown.sort_by_cached_key(|i| number(i, |s| s.downloads)),
+        AddonSort::Stars => shown.sort_by_cached_key(|i| number(i, |s| s.stars)),
+        AddonSort::Name => shown.sort_by_cached_key(|&i| rf_core::entry::fold_case(&list[i].name)),
     }
     shown
 }
 
 /// `shown` (indexes into the list, in the chosen order) with the installed add-ons first, each part in the order it had. The list
 /// grows with every add-on that joins it, and the ones you have, whose settings and updates you come for, were spread through it.
-fn addons_installed_first(list: &[AddonInfo], mut shown: Vec<usize>, installed: &std::collections::HashSet<String>) -> Vec<usize> {
-    // (sort_by_key is stable: within each part the chosen order stays)
-    shown.sort_by_key(|&i| !installed.contains(&list[i].id));
-    shown
+fn addons_installed_first(list: &[AddonInfo], shown: Vec<usize>, installed: &std::collections::HashSet<String>) -> Vec<usize> {
+    // One pass into the two parts, each keeping the chosen order: the same order the stable sort gave,
+    // with one installed check per add-on instead of one per comparison.
+    let mut first = Vec::new();
+    let mut rest = Vec::with_capacity(shown.len());
+    for i in shown {
+        if installed.contains(&list[i].id) { first.push(i) } else { rest.push(i) }
+    }
+    first.extend(rest);
+    first
 }
 
 /// Which add-ons come first is taken again from what is known to be installed now (see `State::addon_first`).
@@ -193,7 +200,7 @@ impl ListRead {
                 st.installed_cache.insert(id, (self.seen, have));
             }
         }
-        st.manifest = Some(Ok(self.manifest));
+        st.manifest = Some(Ok(std::rc::Rc::new(self.manifest)));
         if again {
             start_addon_order(cx);
         }
@@ -338,17 +345,23 @@ fn matching_themes(list: &[ThemeInfo], hay: &[String], query: &str, filter: Them
 /// `hits` (indexes into the list) with the applied theme first, then the other installed ones, then the rest, each part in the list's
 /// order. The store lists about 2000 themes, twelve at a time: a theme installed from far down the list had to be looked for again
 /// (pressing Show more page after page) to apply it again after trying another one.
-fn installed_first(list: &[ThemeInfo], mut hits: Vec<usize>, installed: &std::collections::HashSet<String>, applied: &str) -> Vec<usize> {
-    // (sort_by_key is stable: within each part the list's order stays)
-    hits.sort_by_key(|&i| {
+fn installed_first(list: &[ThemeInfo], hits: Vec<usize>, installed: &std::collections::HashSet<String>, applied: &str) -> Vec<usize> {
+    // One pass into the three parts, each keeping the list's order: the same order the stable sort by part gave,
+    // with one installed check per theme instead of one per comparison.
+    let mut applied_first = Vec::new();
+    let mut installed_rest = Vec::new();
+    let mut others = Vec::with_capacity(hits.len());
+    for i in hits {
         let id = list[i].id.as_str();
-        match (installed.contains(id), id == applied) {
-            (true, true) => 0,
-            (true, false) => 1,
-            (false, _) => 2,
+        if installed.contains(id) {
+            if id == applied { applied_first.push(i) } else { installed_rest.push(i) }
+        } else {
+            others.push(i);
         }
-    });
-    hits
+    }
+    applied_first.extend(installed_rest);
+    applied_first.extend(others);
+    applied_first
 }
 
 /// The order's copy of the installed themes and the applied one is taken again from the live set (see `State::theme_first`).
@@ -1461,7 +1474,7 @@ fn check_one(id: String, cx: &mut App) {
                         st.up_to_date.insert(id.clone());
                     }
                     st.errors.remove(&id);
-                    st.manifest = Some(Ok(m));
+                    st.manifest = Some(Ok(std::rc::Rc::new(m)));
                 }
                 Err(e) => {
                     st.errors.insert(id, e);
@@ -2191,7 +2204,7 @@ fn load_themes(cx: &mut App) {
             .await;
         cx.update(|cx| {
             let (got, have) = match got {
-                Ok((l, have)) => (Ok(l), have),
+                Ok((l, have)) => (Ok(std::rc::Rc::new(l)), have),
                 Err(e) => (Err(e), Default::default()),
             };
             let st = cx.global_mut::<State>();

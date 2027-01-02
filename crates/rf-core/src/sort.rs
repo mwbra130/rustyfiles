@@ -326,8 +326,9 @@ struct NameKeys {
     /// quarter of the time).
     weights: Vec<u32>,
     /// By entry index: where its key starts in `weights` and how long it is; [`NO_KEY`] for the
-    /// entries not being sorted.
-    spans: Vec<(u32, u32)>,
+    /// entries not being sorted. A small subset of a big folder keeps only its own spans, sorted
+    /// by entry index, instead of a slot for every entry in the folder.
+    spans: Spans,
     /// The characters themselves at the places of the weights the platform's collation orders
     /// (`OTHER` and above), which it must be asked with as `natural_cmp` asks it. Beside
     /// `weights`, and empty until a name holds such a character (a folder of Latin names never
@@ -340,13 +341,28 @@ struct NameKeys {
 
 const NO_KEY: (u32, u32) = (u32::MAX, 0);
 
+enum Spans {
+    Dense(Vec<(u32, u32)>),
+    Sparse(Vec<(u32, (u32, u32))>),
+}
+
+impl Spans {
+    fn get(&self, i: u32) -> Option<(u32, u32)> {
+        match self {
+            Spans::Dense(v) => v.get(i as usize).copied(),
+            Spans::Sparse(v) => v.binary_search_by_key(&i, |&(k, _)| k).ok().map(|at| v[at].1),
+        }
+    }
+}
+
 impl NameKeys {
     fn new(entries: &[Entry], idx: &[u32], collate: Option<fn(char, char) -> Ordering>) -> Self {
         // About twenty weights a name (its letters, the stem's end, a digit run's extra
         // weights): room for them made once, instead of the block doubling its way there.
+        let sparse = idx.len().saturating_mul(32) < entries.len();
         let mut keys = NameKeys {
             weights: Vec::new(),
-            spans: vec![NO_KEY; entries.len()],
+            spans: if sparse { Spans::Sparse(Vec::with_capacity(idx.len())) } else { Spans::Dense(vec![NO_KEY; entries.len()]) },
             others: Vec::new(),
             collate,
             turkish: turkish(),
@@ -355,8 +371,15 @@ impl NameKeys {
             keys.weights.reserve(idx.len().saturating_mul(20));
             for &i in idx {
                 if let Some(e) = entries.get(i as usize) {
-                    keys.spans[i as usize] = keys.push_key(e.shown());
+                    let span = keys.push_key(e.shown());
+                    match &mut keys.spans {
+                        Spans::Dense(v) => v[i as usize] = span,
+                        Spans::Sparse(v) => v.push((i, span)),
+                    }
                 }
+            }
+            if let Spans::Sparse(v) = &mut keys.spans {
+                v.sort_unstable_by_key(|&(k, _)| k);
             }
             return keys;
         }
@@ -368,7 +391,7 @@ impl NameKeys {
             .map(|chunk| {
                 let mut piece = NameKeys {
                     weights: Vec::with_capacity(chunk.len().saturating_mul(20)),
-                    spans: Vec::new(),
+                    spans: Spans::Sparse(Vec::new()),
                     others: Vec::new(),
                     collate,
                     turkish,
@@ -393,8 +416,14 @@ impl NameKeys {
             }
             keys.weights.extend_from_slice(&piece.weights);
             for (i, start, len) in spans {
-                keys.spans[i as usize] = (base as u32 + start, len);
+                match &mut keys.spans {
+                    Spans::Dense(v) => v[i as usize] = (base as u32 + start, len),
+                    Spans::Sparse(v) => v.push((i, (base as u32 + start, len))),
+                }
             }
+        }
+        if let Spans::Sparse(v) = &mut keys.spans {
+            v.sort_unstable_by_key(|&(k, _)| k);
         }
         keys
     }
@@ -456,7 +485,7 @@ impl NameKeys {
     }
 
     fn key(&self, i: u32) -> Option<(usize, &[u32])> {
-        let &(start, len) = self.spans.get(i as usize)?;
+        let (start, len) = self.spans.get(i)?;
         let start = start as usize;
         Some((start, self.weights.get(start..start + len as usize)?))
     }
@@ -483,6 +512,43 @@ impl NameKeys {
         let (ca, cb) = (*self.others.get(at_a)?, *self.others.get(at_b)?);
         locale_order(self.collate, ca, cb)
     }
+}
+
+/// Sorts `idx` by the names at those places in `names`, in [`natural_cmp`]'s order, with each
+/// name's key made once instead of comparing the names afresh at every step of the sort.
+pub(crate) fn sort_by_names(names: &[&str], idx: &mut [u32]) {
+    if idx.len() < 32 {
+        idx.sort_by(|&a, &b| natural_cmp(names[a as usize], names[b as usize]));
+        return;
+    }
+    let mut keys = NameKeys {
+        weights: Vec::with_capacity(idx.len().saturating_mul(20)),
+        spans: Spans::Sparse(Vec::new()),
+        others: Vec::new(),
+        collate: COLLATOR.get().copied(),
+        turkish: turkish(),
+    };
+    let mut spans = vec![NO_KEY; names.len()];
+    for &i in idx.iter() {
+        if let Some(name) = names.get(i as usize) {
+            spans[i as usize] = keys.push_key(name);
+        }
+    }
+    keys.spans = Spans::Dense(spans);
+    idx.sort_by(|&a, &b| {
+        let (Some((sa, ka)), Some((sb, kb))) = (keys.key(a), keys.key(b)) else {
+            return natural_cmp(names[a as usize], names[b as usize]);
+        };
+        let by_weights = match ka.iter().zip(kb).position(|(p, q)| p != q) {
+            Some(i) => {
+                let (p, q) = (ka[i], kb[i]);
+                let asked = if p >= OTHER && q >= OTHER { keys.collated(sa + i, sb + i) } else { None };
+                asked.unwrap_or(p.cmp(&q))
+            }
+            None => ka.len().cmp(&kb.len()),
+        };
+        by_weights.then_with(|| names[a as usize].cmp(names[b as usize]))
+    });
 }
 
 /// How many keys come after the first one in a sort by several columns (so four columns at most).
@@ -852,50 +918,62 @@ fn is_turkish_word(w: &str) -> bool {
     w.chars().any(|c| matches!(c, 'ç' | 'ğ' | 'ı' | 'ö' | 'ş' | 'ü' | 'Ç' | 'Ğ' | 'İ' | 'Ö' | 'Ş' | 'Ü'))
 }
 
-/// Applies `f(word, turkish_rules)` to each alphanumeric run, keeping separators as they are.
-fn map_words(s: &str, turkish: bool, f: impl Fn(&str, bool) -> String) -> String {
+/// Applies `f(word, turkish_rules, out)` to each alphanumeric run, keeping separators as they
+/// are. The word is a slice of the input and `f` writes straight into the output: building a
+/// string for the word and another for every character in it was most of a case change.
+fn map_words(s: &str, turkish: bool, mut f: impl FnMut(&str, bool, &mut String)) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if !word.is_empty() {
-            out.push_str(&f(word, turkish && is_turkish_word(word)));
-            word.clear();
-        }
-    };
-    for c in s.chars() {
+    let mut start = None;
+    for (i, c) in s.char_indices() {
         if c.is_alphanumeric() {
-            word.push(c);
+            start.get_or_insert(i);
         } else {
-            flush(&mut word, &mut out);
+            if let Some(from) = start.take() {
+                let word = &s[from..i];
+                f(word, turkish && is_turkish_word(word), &mut out);
+            }
             out.push(c);
         }
     }
-    flush(&mut word, &mut out);
+    if let Some(from) = start {
+        let word = &s[from..];
+        f(word, turkish && is_turkish_word(word), &mut out);
+    }
     out
 }
 
-fn upper_char(c: char, tr: bool) -> String {
+fn push_upper(out: &mut String, c: char, tr: bool) {
     match c {
-        'i' if tr => "İ".into(),
-        'ı' => "I".into(),
-        _ => c.to_uppercase().collect(),
+        'i' if tr => out.push('İ'),
+        'ı' => out.push('I'),
+        _ if c.is_ascii() => out.push(c.to_ascii_uppercase()),
+        _ => out.extend(c.to_uppercase()),
     }
 }
 
-fn lower_char(c: char, tr: bool) -> String {
+fn push_lower(out: &mut String, c: char, tr: bool) {
     match c {
-        'I' if tr => "ı".into(),
-        'İ' => "i".into(),
-        _ => c.to_lowercase().collect(),
+        'I' if tr => out.push('ı'),
+        'İ' => out.push('i'),
+        _ if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+        _ => out.extend(c.to_lowercase()),
     }
 }
 
 fn upper_with(s: &str, turkish: bool) -> String {
-    map_words(s, turkish, |w, tr| w.chars().map(|c| upper_char(c, tr)).collect())
+    map_words(s, turkish, |w, tr, out| {
+        for c in w.chars() {
+            push_upper(out, c, tr);
+        }
+    })
 }
 
 fn lower_with(s: &str, turkish: bool) -> String {
-    map_words(s, turkish, |w, tr| w.chars().map(|c| lower_char(c, tr)).collect())
+    map_words(s, turkish, |w, tr, out| {
+        for c in w.chars() {
+            push_lower(out, c, tr);
+        }
+    })
 }
 
 /// "hELLO wORLD-foo" → "Hello World-Foo", with the same per-word Turkish rule.
@@ -935,16 +1013,33 @@ fn title_word(w: &str, turkish: bool) -> String {
         // (a capital I in an ending may be either i: the vowel before it says which, "ANKARA'NIN" is "Ankara'nın" and "AYŞE'NIN" "Ayşe'nin")
         let ending = |before: &str| {
             let back = before.chars().rev().find(|c| "aeıioöuüAEIİOÖUÜ".contains(*c)).is_some_and(|c| "aıouAIOU".contains(c));
-            [back, !back].map(|dotless| part.chars().map(|c| lower_char(c, dotless)).collect::<String>()).into_iter().find(|e| TURKISH_ENDINGS.contains(&e.as_str()))
+            // the ending as it would be written, compared without building it first
+            [back, !back].into_iter().find_map(|dotless| {
+                TURKISH_ENDINGS.iter().copied().find(|e| {
+                    let mut want = e.chars();
+                    part.chars().all(|c| {
+                        let c = match c {
+                            'I' if dotless => 'ı',
+                            'İ' => 'i',
+                            _ => c,
+                        };
+                        c.to_lowercase().all(|l| want.next() == Some(l))
+                    }) && want.next().is_none()
+                })
+            })
         };
         let mut cs = part.chars();
         if joined {
-            out.extend(cs.map(|c| lower_char(c, tr)));
+            for c in cs {
+                push_lower(&mut out, c, tr);
+            }
         } else if let Some(ending) = (!first && turkish).then(|| ending(&w[..w.len() - rest.len()])).flatten() {
-            out.push_str(&ending);
+            out.push_str(ending);
         } else if let Some(f) = cs.next() {
-            out.push_str(&upper_char(f, tr));
-            out.extend(cs.map(|c| lower_char(c, tr)));
+            push_upper(&mut out, f, tr);
+            for c in cs {
+                push_lower(&mut out, c, tr);
+            }
         }
         let Some(apos) = tail.chars().next() else { break };
         out.push(apos);
@@ -957,29 +1052,29 @@ fn title_word(w: &str, turkish: bool) -> String {
 fn title_with(s: &str, turkish: bool) -> String {
     use unicode_normalization::char::is_combining_mark;
     let mut out = String::with_capacity(s.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if !word.is_empty() {
-            out.push_str(&title_word(word, turkish));
-            word.clear();
-        }
-    };
-    // an apostrophe between two letters belongs to the word, so the part after it can be judged
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_alphanumeric() {
-            word.push(c);
-        } else if is_combining_mark(c) && word.ends_with(|p: char| p.is_alphabetic() || is_combining_mark(p)) {
-            // a Mac writes é as e and an accent, and the accent does not end the word (not after a digit: "1️⃣photo" is "1️⃣Photo")
-            word.push(c);
-        } else if is_apostrophe(c) && !word.is_empty() && chars.peek().is_some_and(|n| n.is_alphanumeric()) {
-            word.push(c);
+    // the word being gathered, as a slice of the input; its last character is kept beside it
+    let mut start = None;
+    let mut last = None;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        // an apostrophe between two letters belongs to the word, so the part after it can be judged
+        let in_word = c.is_alphanumeric()
+            || (is_combining_mark(c) && last.is_some_and(|p: char| p.is_alphabetic() || is_combining_mark(p)))
+            || (is_apostrophe(c) && start.is_some() && chars.peek().is_some_and(|(_, n)| n.is_alphanumeric()));
+        if in_word {
+            start.get_or_insert(i);
+            last = Some(c);
         } else {
-            flush(&mut word, &mut out);
+            if let Some(from) = start.take() {
+                out.push_str(&title_word(&s[from..i], turkish));
+            }
+            last = None;
             out.push(c);
         }
     }
-    flush(&mut word, &mut out);
+    if let Some(from) = start {
+        out.push_str(&title_word(&s[from..], turkish));
+    }
     out
 }
 

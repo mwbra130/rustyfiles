@@ -30,11 +30,15 @@ pub struct Info {
     pub type_name: Option<String>,
 }
 
+/// Milliseconds since 1970 (negative before it), 0 for a time that is not kept: Windows gives the beginning of 1601 then.
 fn ms(t: std::io::Result<std::time::SystemTime>) -> i64 {
-    t.ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    const NOT_KEPT: i64 = -11_644_473_600_000;
+    let ms = match t.map(|t| t.duration_since(std::time::UNIX_EPOCH)) {
+        Ok(Ok(after)) => after.as_millis() as i64,
+        Ok(Err(before)) => -(before.duration().as_millis() as i64),
+        Err(_) => 0,
+    };
+    if ms == NOT_KEPT { 0 } else { ms }
 }
 
 /// Whether a name in `path` ends in a space or a dot, as in `C:\Windows \System32`. Explorer can't make such a folder. They are
@@ -260,6 +264,35 @@ pub fn set_attrs(path: &Path, set: u32, clear: u32) -> std::io::Result<()> {
     set_attrs_changed(path, set, clear).map(|_| ())
 }
 
+/// The two dates Properties can change (issue 1301). `None`: that one is left as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dates {
+    pub created: Option<std::time::SystemTime>,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Sets the file's or the folder's created and modified dates (of a link's target, whose dates [`info`] reads) and gives back what the
+/// changed ones were. The file is opened for its attributes only: a read-only one takes the dates too, one in use is not disturbed, and
+/// what is in a cloud file is not downloaded.
+pub fn set_dates(path: &Path, dates: Dates) -> std::io::Result<Dates> {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    // FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, and backup semantics so that a folder opens too
+    let file = std::fs::OpenOptions::new().access_mode(0x80 | 0x100).share_mode(7).custom_flags(0x0200_0000).open(exact(path))?;
+    let now = file.metadata()?;
+    let mut was = Dates::default();
+    let mut times = std::fs::FileTimes::new();
+    if let Some(t) = dates.created {
+        was.created = Some(now.created()?);
+        times = times.set_created(t);
+    }
+    if let Some(t) = dates.modified {
+        was.modified = Some(now.modified()?);
+        times = times.set_modified(t);
+    }
+    file.set_times(times)?;
+    Ok(was)
+}
+
 /// Like `set_attrs`; true when the attributes actually changed.
 fn set_attrs_changed(path: &Path, set: u32, clear: u32) -> std::io::Result<bool> {
     let path = &*exact(path);
@@ -381,6 +414,35 @@ pub fn share_of(dir: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_dates_asked_for_change_also_on_a_read_only_file_and_a_folder() {
+        use super::Dates;
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!("rf-dates-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.txt");
+        std::fs::write(&file, b"x").unwrap();
+        set_attrs(&file, READONLY, 0).unwrap();
+        let (created, modified) = (UNIX_EPOCH + Duration::from_secs(1_000_000_000), UNIX_EPOCH - Duration::from_secs(100_000_000));
+        let first = info(&file).unwrap();
+        // the created date alone: the modified one and the attributes stay
+        let was = set_dates(&file, Dates { created: Some(created), modified: None }).unwrap();
+        let now = info(&file).unwrap();
+        assert_eq!((ms(Ok(was.created.unwrap())), was.modified), (first.created_ms, None));
+        assert_eq!((now.created_ms, now.modified_ms, now.attrs & READONLY), (1_000_000_000_000, first.modified_ms, READONLY));
+        // before 1970, and back again
+        let was = set_dates(&file, Dates { created: None, modified: Some(modified) }).unwrap();
+        assert_eq!(info(&file).unwrap().modified_ms, -100_000_000_000);
+        set_dates(&file, was).unwrap();
+        assert_eq!(info(&file).unwrap().modified_ms, first.modified_ms);
+        set_dates(&dir, Dates { created: Some(created), modified: Some(modified) }).unwrap();
+        let folder = info(&dir).unwrap();
+        assert_eq!((folder.created_ms, folder.modified_ms), (1_000_000_000_000, -100_000_000_000));
+        assert!(set_dates(&dir.join("gone.txt"), Dates { created: Some(created), modified: None }).is_err());
+        set_attrs(&file, 0, READONLY).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_read_that_stamps_the_access_time_is_undone() {
         let dir = std::env::temp_dir().join(format!("rf-atime-{}", std::process::id()));

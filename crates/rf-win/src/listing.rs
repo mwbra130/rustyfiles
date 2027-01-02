@@ -75,12 +75,26 @@ pub(crate) fn link_target(dir: &Path) -> Option<std::path::PathBuf> {
     Some(joined_target(dir, target))
 }
 
+/// `.` and `..` are worked out here, from the path as it is shown, the way Windows follows such a link. The listing opens its paths
+/// with `\\?\`, where Windows takes them for names, and a denied link to `..\Other` said "Invalid folder name". (Not
+/// `std::path::absolute`: it drops a dot or a space at the end of a name.)
 fn joined_target(dir: &Path, target: std::path::PathBuf) -> std::path::PathBuf {
+    use std::path::Component;
     if target.is_absolute() {
-        target
-    } else {
-        dir.parent().map_or(target.clone(), |parent| parent.join(target))
+        return target;
     }
+    let Some(parent) = dir.parent() else { return target };
+    let mut at = parent.to_path_buf();
+    for part in target.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                at.pop();
+            }
+            part => at.push(part),
+        }
+    }
+    at
 }
 
 /// While it lives, this thread is shown Cloud Files placeholders as they are. Windows hides their reparse point and its tag from a
@@ -924,7 +938,11 @@ mod tests {
     fn a_link_target_is_joined_to_the_links_parent() {
         let dir = Path::new(r"C:\ProgramData\Application Data");
         assert_eq!(joined_target(dir, r"C:\ProgramData".into()), Path::new(r"C:\ProgramData"));
-        assert_eq!(joined_target(dir, r"..\Shared".into()), Path::new(r"C:\ProgramData\..\Shared"));
+        assert_eq!(joined_target(dir, r"..\Shared".into()), Path::new(r"C:\Shared"), "the listing takes no dots in a path");
+        assert_eq!(joined_target(dir, r".\Shared\..\Other".into()), Path::new(r"C:\ProgramData\Other"));
+        assert_eq!(joined_target(dir, r"..\..\..\Shared".into()), Path::new(r"C:\Shared"), "there is nothing above the drive");
+        assert_eq!(joined_target(dir, r"\Shared".into()), Path::new(r"C:\Shared"));
+        assert_eq!(joined_target(dir, r"..\Studio Inc.".into()).as_os_str(), r"C:\Studio Inc.", "a dot at the end belongs to the name");
     }
 
     /// Issue 2047: listing a junction whose own listing is denied still shows the target.

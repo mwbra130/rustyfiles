@@ -178,8 +178,10 @@ impl DnxVideo {
         let (cw, _) = p.chroma_size();
         let cw = cw as usize;
         let rows = if c444 { 3 * h } else { 2 * h };
-        self.packed.clear();
-        self.packed.resize(tw * rows, 0);
+        if self.packed.len() != tw * rows {
+            self.packed.clear();
+            self.packed.resize(tw * rows, 0);
+        }
         // 10 / 12 bit samples go to the top bits (the converter scales them like P010); 8 bit ones
         // fill the 16 bits as v * 257, which is exactly v / 255 once read as normalised
         let sh = 16 - p.bits as u32;

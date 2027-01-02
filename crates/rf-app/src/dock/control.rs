@@ -11,6 +11,7 @@
 //!   it again (exit code 77, which the guard does not count as a crash); beside Explorer it starts a new dock itself
 //! * `size <stamp> <permille> <0|1>` - the Dock page's slider moved (1: it was let go): follow it now, without waiting for the file
 //!   (`rf_win::dock::size_live`)
+//! * `--start` - open Start, or close it when it is open (`rustyfiles --start`, [`hand_over_start`], issue 8438)
 //! * `pin-path <path>` - pin this shortcut file in the dock's Start ([`pin_path`], issue 4730)
 //!
 //! The dock KEEPS RUNNING when rustyfiles' window closes or rustyfiles quits: it is the user's taskbar. It stops only when the
@@ -24,6 +25,9 @@ use crate::settings::Settings;
 /// The single-instance group of the dock.
 pub const APP: &str = "rustyfiles-dock";
 
+/// `rustyfiles.exe --start`: the running dock opens its Start, or closes it (issue 8438).
+pub const START_ARG: &str = "--start";
+
 /// What a message on the dock's pipe asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -33,6 +37,8 @@ pub enum Command {
     Reload,
     /// `rustyfiles --snip` was started while this dock runs: the snip is taken here (issue 2810).
     Snip,
+    /// `rustyfiles --start` was started while this dock runs: open Start, or close it (issue 8438).
+    Start,
     /// The size slider moved or was let go.
     Size(rf_win::dock::size_live::Msg),
     /// A test run only (a dock started with `RUSTYFILES_TOASTS_FAKE`, whose notifications are made up): open or close the bell's
@@ -52,11 +58,21 @@ pub fn parse_command(line: &str) -> Command {
         "restart" => Command::Restart,
         "reload" => Command::Reload,
         crate::snip::ARG => Command::Snip,
+        START_ARG => Command::Start,
         "notifications" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleNotifications,
         "calendar" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleCalendar,
         "start" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleStart,
         other => rf_win::dock::size_live::parse_message(other).map_or(Command::Nothing, Command::Size),
     }
+}
+
+/// `--start`: asks the running dock for its Start and says whether one answered. A Windows key sent by another program (remote desktop,
+/// the on-screen keyboard) is left to Windows on purpose, so those need a command of their own to reach our Start (issue 8438).
+pub fn hand_over_start() -> bool {
+    // (this process was started by the user's key, so it may come to the front; the dock may not unless it is given that right, and
+    // Start needs the keyboard)
+    rf_win::look::win::allow_any_foreground();
+    rf_win::single_instance::send_to(APP, START_ARG)
 }
 
 const PIN_PATH: &str = "pin-path ";
@@ -170,6 +186,7 @@ pub struct Keys {
     pub left_width: u32,
     pub switcher_hover_selects: bool,
     pub switcher_leave_grave: bool,
+    pub switcher_this_monitor: bool,
     pub leave_win_shift_s: bool,
     pub leave_win_v: bool,
     pub leave_digits: bool,
@@ -187,9 +204,11 @@ pub struct Keys {
     pub win_search: bool,
     pub scroll_volume: bool,
     pub scroll_volume_overall: bool,
+    pub scroll_volume_anywhere: bool,
     pub scroll_volume_step: u8,
     pub hyperisland_lock_keys: bool,
     pub hyperisland_hide_music_fullscreen: bool,
+    pub shell_volume_indicator: bool,
     pub preview_middle_close: bool,
     pub middle_click_end_task: bool,
     pub open_on_clicked_monitor: bool,
@@ -242,6 +261,7 @@ pub struct Keys {
     pub other_size: u8,
     /// The compact tray: the running dock lays its tray strip out again.
     pub tray_compact: bool,
+    pub tray_wide: bool,
     /// The tray in two rows: the same.
     pub tray_two_rows: bool,
     pub tray_chevron_left: bool,
@@ -255,6 +275,8 @@ pub struct Keys {
     pub start_logo_round: bool,
     /// The clock without its date line: the island's width and the clock's lines follow it.
     pub clock_hide_date: bool,
+    /// Hide the notification bell on the Dock (issue 8332).
+    pub hide_bell: bool,
     /// The battery's percentage and colour: the right island is drawn again.
     pub battery_level: bool,
     pub battery_block: bool,
@@ -278,6 +300,8 @@ pub struct Keys {
     pub app_menu: bool,
     /// The rows hidden from that menu.
     pub app_menu_hidden: Vec<String>,
+    /// The rows hidden from the empty glass's menu.
+    pub menu_hidden: Vec<String>,
     /// A middle click on a running app's icon closes it instead of starting another instance: read from the file when the click
     /// comes.
     pub middle_click_close: bool,
@@ -401,6 +425,7 @@ impl Keys {
             left_width: s.dock_left_width.to_bits(),
             switcher_hover_selects: s.dock_switcher_hover_selects,
             switcher_leave_grave: s.dock_switcher_leave_grave,
+            switcher_this_monitor: s.dock_switcher_this_monitor,
             leave_win_shift_s: s.dock_leave_win_shift_s,
             leave_win_v: s.dock_leave_win_v,
             leave_digits: s.dock_leave_digits,
@@ -418,9 +443,11 @@ impl Keys {
             win_search: s.dock_win_search,
             scroll_volume: s.dock_scroll_volume,
             scroll_volume_overall: s.dock_scroll_volume_overall,
+            scroll_volume_anywhere: s.dock_scroll_volume_anywhere,
             scroll_volume_step: s.dock_scroll_volume_step,
             hyperisland_lock_keys: s.dock_hyperisland_lock_keys,
             hyperisland_hide_music_fullscreen: s.dock_hyperisland_hide_music_fullscreen,
+            shell_volume_indicator: s.shell_volume_indicator,
             preview_middle_close: s.dock_preview_middle_close,
             middle_click_end_task: s.dock_middle_click_end_task,
             open_on_clicked_monitor: s.dock_open_on_clicked_monitor,
@@ -460,6 +487,7 @@ impl Keys {
             other_same: s.dock_other_same,
             other_size: s.dock_other_size,
             tray_compact: s.dock_tray_compact,
+            tray_wide: s.dock_tray_wide,
             tray_two_rows: s.dock_tray_two_rows,
             tray_chevron_left: s.dock_tray_chevron_left,
             tray_all_icons: s.dock_tray_all_icons,
@@ -467,6 +495,7 @@ impl Keys {
             clock_seconds: s.dock_clock_seconds,
             start_logo_round: s.dock_start_logo_round,
             clock_hide_date: s.dock_clock_hide_date,
+            hide_bell: s.dock_hide_bell,
             battery_level: s.dock_battery_level,
             battery_block: s.dock_battery_block,
             network_speed: s.dock_network_speed,
@@ -485,6 +514,7 @@ impl Keys {
             hyperisland: s.dock_hyperisland,
             app_menu: s.dock_app_menu,
             app_menu_hidden: s.dock_app_menu_hidden.clone(),
+            menu_hidden: s.dock_menu_hidden.clone(),
             middle_click_close: s.dock_middle_click_close,
             click_next_window: s.dock_click_next_window,
             gap_menu: s.dock_gap_menu,
@@ -889,6 +919,8 @@ mod tests {
         assert_eq!(parse_command("stop\r"), Command::Stop);
         assert_eq!(parse_command("  reload "), Command::Reload);
         assert_eq!(parse_command("--snip"), Command::Snip);
+        assert_eq!(parse_command("--start\r"), Command::Start);
+        assert_eq!(parse_command("--start-x"), Command::Nothing);
         assert_eq!(parse_command("ping"), Command::Nothing);
         assert_eq!(parse_command("hello"), Command::Nothing);
         assert_eq!(parse_command(""), Command::Nothing);
@@ -971,6 +1003,7 @@ mod tests {
             |s| s.dock_middle_click_close = true,
             |s| s.dock_click_next_window = true,
             |s| s.dock_gap_menu = true,
+            |s| s.dock_menu_hidden = vec!["lock".into()],
             |s| s.dock_gap_click_at_once = true,
             |s| s.dock_hide_volume_popup = true,
             |s| s.dock_preview_controls = true,
@@ -984,6 +1017,9 @@ mod tests {
             |s| s.dock_panel_radius = 0,
             |s| s.dock_search_radius = 4,
             |s| s.dock_clock_hide_date = true,
+            |s| s.dock_tray_wide = true,
+            |s| s.dock_hide_bell = true,
+            |s| s.dock_scroll_volume_anywhere = true,
             |s| s.dock_text_color = "#FFFFFF".into(),
             |s| s.dock_active_accent = true,
             |s| s.font = Some("Inter".into()),

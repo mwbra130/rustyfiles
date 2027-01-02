@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::fastcopy::{Conflict, Resolve, Verify};
@@ -19,31 +19,52 @@ use crate::fileops::{Tracker, Transfer};
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// What the walk found: files (and links) to count, bytes to show.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Totals {
     items: u32,
     bytes: u64,
 }
 
-fn measure(p: &Path, t: &mut Totals) {
+/// (a cancelled operation does not count a big tree to its end first: issue 9435)
+fn measure(p: &Path, t: &mut Totals, cancel: &AtomicBool) {
     let Ok(md) = std::fs::symlink_metadata(p) else { return };
     if md.is_dir() {
         t.items += 1;
-        if let Ok(rd) = std::fs::read_dir(p) {
-            for e in rd.flatten() {
-                measure(&e.path(), t);
-            }
-        }
+        measure_dir(p, t, cancel);
     } else {
         t.items += 1;
         t.bytes += md.len();
     }
 }
 
+/// The entries of one folder, counted from the directory entries themselves: only a
+/// subfolder needs its path built, to read it in turn. A link counts as a file with
+/// the link's own size, as before.
+fn measure_dir(p: &Path, t: &mut Totals, cancel: &AtomicBool) {
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                t.items += 1;
+                measure_dir(&e.path(), t, cancel);
+            } else {
+                t.items += 1;
+                if let Ok(md) = e.metadata() {
+                    t.bytes += md.len();
+                }
+            }
+        }
+    }
+}
+
 /// Whether `dir` is `folder` or somewhere in it, also when a link on the way hides that. (A link is no folder: it can go anywhere.)
-fn is_inside(dir: &Path, folder: &Path) -> bool {
-    let real = |p: &Path| std::fs::canonicalize(p).ok();
-    dir.starts_with(folder) || (!folder.is_symlink() && real(dir).zip(real(folder)).is_some_and(|(d, f)| d.starts_with(f)))
+fn is_inside(dir: &Path, real_dir: Option<&Path>, folder: &Path) -> bool {
+    dir.starts_with(folder)
+        || (!folder.is_symlink()
+            && real_dir.zip(std::fs::canonicalize(folder).ok()).is_some_and(|(d, f)| d.starts_with(&f)))
 }
 
 struct Run<'a> {
@@ -72,9 +93,14 @@ impl Run<'_> {
     }
     fn step(&mut self, name: &Path) {
         self.done_items = (self.done_items + 1).min(self.total_items.max(1));
-        self.last_report = Some(std::time::Instant::now());
-        let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
-        (self.tracker.on_progress)(self.total_items.max(1), self.done_items, label);
+        // Item progress is throttled like chunk progress: a many-small-files copy
+        // otherwise allocates a label and calls back for every single item. The
+        // last item always reports, so completion is never hidden.
+        if self.done_items >= self.total_items || self.last_report.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)) {
+            self.last_report = Some(std::time::Instant::now());
+            let label = name.file_name().map(|n| n.to_string_lossy().into_owned());
+            (self.tracker.on_progress)(self.total_items.max(1), self.done_items, label);
+        }
     }
     fn add_bytes(&mut self, n: u64) {
         self.done_bytes += n;
@@ -106,14 +132,22 @@ impl Run<'_> {
 
 /// `name (2).ext`, `name (3).ext`… the first one free in `dir`.
 fn keep_both_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
-    free_name(dir, name, is_dir, &HashSet::new())
+    free_name(dir, name, is_dir, &HashSet::<PathBuf>::new(), &mut 2)
 }
 
 /// The same, also skipping the names `taken` already has: a plan can send several sources of one
-/// name to one folder before any of them is on disk (issue 2536).
-fn free_name(dir: &Path, name: &str, is_dir: bool, taken: &HashSet<&Path>) -> PathBuf {
+/// name to one folder before any of them is on disk (issue 2536). `next` remembers where the
+/// numbering got to within one operation, so the hundredth copy does not stat `name (2)` through
+/// `name (100)` again; a name freed meanwhile is skipped, which only changes the number chosen.
+fn free_name<T: std::borrow::Borrow<Path> + std::hash::Hash + Eq>(
+    dir: &Path,
+    name: &str,
+    is_dir: bool,
+    taken: &HashSet<T>,
+    next: &mut u32,
+) -> PathBuf {
     let (stem, ext) = if is_dir { (name, "") } else { split_ext(name) };
-    for n in 2..100_000 {
+    for n in (*next).max(2)..100_000 {
         let end = if ext.is_empty() { format!(" ({n})") } else { format!(" ({n}).{ext}") };
         // (a name takes 255 bytes at most: one that leaves no room for the number is made shorter)
         let mut cut = stem.len().min(255usize.saturating_sub(end.len()));
@@ -122,9 +156,11 @@ fn free_name(dir: &Path, name: &str, is_dir: bool, taken: &HashSet<&Path>) -> Pa
         }
         let p = dir.join(format!("{}{end}", &stem[..cut]));
         if std::fs::symlink_metadata(&p).is_err() && !taken.contains(p.as_path()) {
+            *next = n + 1;
             return p;
         }
     }
+    *next = 100_000;
     dir.join(name)
 }
 
@@ -240,6 +276,40 @@ impl WriteBehind {
     }
 }
 
+/// What is at `dst` when its copy begins: another program may save there while a big file is on its way.
+#[derive(PartialEq)]
+struct Target(Option<(u64, u64, u64, i64, i64)>);
+
+impl Target {
+    fn of(dst: &Path) -> Self {
+        Target(std::fs::symlink_metadata(dst).ok().map(|m| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())))
+    }
+
+    /// Gives the finished part its name, over the file that was there at the start and over no other.
+    fn take(&self, part: &Path, dst: &Path) -> std::io::Result<()> {
+        if self.0.is_none() {
+            return rename_new(part, dst);
+        }
+        if *self != Self::of(dst) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the file to replace changed during the copy"));
+        }
+        std::fs::rename(part, dst)
+    }
+}
+
+/// A rename that replaces nothing. A file system without such a call (some network and FUSE ones) is asked first instead.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    match crate::fileops::rename_no_replace(from, to) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {
+            if exists(to) {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(from, to)
+        }
+        other => other,
+    }
+}
+
 /// Copies one file's bytes, permissions and times; a link as a link.
 fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     let md = std::fs::symlink_metadata(src)?;
@@ -263,10 +333,11 @@ fn copy_file(src: &Path, dst: &Path, run: &mut Run) -> std::io::Result<bool> {
     }
     let from = std::fs::File::open(src)?;
     let verify = run.tracker.verify_mode();
+    let target = Target::of(dst);
     let (tmp, to) = create_part(dst, verify)?;
     let result = write_part(src, from, to, &md, run, verify).and_then(|finished| {
         if finished {
-            std::fs::rename(&tmp, dst)?;
+            target.take(&tmp, dst)?;
         }
         Ok(finished)
     });
@@ -537,7 +608,7 @@ fn copy_tree(src: &Path, dst: &Path, run: &mut Run, mut copied: Option<&mut Vec<
             // (by each file's own date, not by the folders': issue 8997)
             if run.newer_only && old.is_some() && !merges && !is_newer(&child, &target) {
                 let mut left = Totals::default();
-                measure(&child, &mut left);
+                measure(&child, &mut left, &run.tracker.cancel);
                 run.drop_bytes(left.bytes);
                 run.step(&child);
                 run.stayed += 1;
@@ -654,6 +725,11 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     let mut conflict_indices = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
     let mut newer_only: HashSet<PathBuf> = HashSet::new();
+    // resolved once for the whole plan, not once per source
+    let real_dest = std::fs::canonicalize(dest_dir).ok();
+    // where keep-both numbering got to per name, and the names it already handed out
+    let mut numbering: std::collections::HashMap<(String, bool), u32> = std::collections::HashMap::new();
+    let mut kept_names: HashSet<PathBuf> = HashSet::new();
     for src in sources {
         let Some(name) = tracker.arriving_name(src) else { continue };
         let dst = dest_dir.join(&name);
@@ -663,10 +739,15 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 continue;
             }
             let is_dir = src.is_dir();
-            plan.push((src.clone(), keep_both_name(dest_dir, &name.to_string_lossy(), is_dir)));
+            let name = name.to_string_lossy().into_owned();
+            let next = numbering.entry((name.clone(), is_dir)).or_insert(2);
+            let dst = free_name(dest_dir, &name, is_dir, &kept_names, next);
+            kept_names.insert(dst.clone());
+            plan.push((src.clone(), dst));
             continue;
         }
-        if is_inside(dest_dir, src) {
+        // a plain file cannot contain the destination, so only folder sources are checked
+        if src.is_dir() && is_inside(dest_dir, real_dest.as_deref(), src) {
             anyhow::bail!("cannot put a folder inside itself: {}", src.display());
         }
         if exists(&dst) {
@@ -717,7 +798,9 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
                 Resolve::KeepBoth => {
                     replacements.remove(&plan[i]);
                     let name = c.dst.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    plan[i].1 = keep_both_name(dest_dir, &name, c.src_dir);
+                    let next = numbering.entry((name.clone(), c.src_dir)).or_insert(2);
+                    plan[i].1 = free_name(dest_dir, &name, c.src_dir, &kept_names, next);
+                    kept_names.insert(plan[i].1.clone());
                 }
                 Resolve::As(name) => {
                     replacements.remove(&plan[i]);
@@ -738,21 +821,32 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
     for (src, dst) in plan.iter_mut() {
         if taken.contains(dst.as_path()) {
             let name = dst.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            *dst = free_name(dest_dir, &name, src.is_dir(), &taken);
+            let is_dir = src.is_dir();
+            let next = numbering.entry((name.clone(), is_dir)).or_insert(2);
+            *dst = free_name(dest_dir, &name, is_dir, &taken, next);
         }
         taken.insert(dst.as_path());
     }
     drop(taken);
 
+    // each item counted once, before the move: a rename changes nothing about the tree, so
+    // the numbers are kept beside the plan instead of walking the destination again
     let mut totals = Totals::default();
-    for (src, _) in &plan {
-        measure(src, &mut totals);
-    }
+    let measured: Vec<Totals> = plan
+        .iter()
+        .map(|(src, _)| {
+            let mut one = Totals::default();
+            measure(src, &mut one, &tracker.cancel);
+            totals.items += one.items;
+            totals.bytes += one.bytes;
+            one
+        })
+        .collect();
     let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new(), newer_only: false, stayed: 0 };
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
 
-    'items: for item in &mut plan {
+    'items: for (item, counted) in plan.iter_mut().zip(&measured) {
         if run.cancelled() {
             return Ok(false);
         }
@@ -767,12 +861,11 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &
             if !dst.is_dir() || !src.is_dir() {
                 // A file renamed over a file replaces it in one step on Linux, so a rename that
                 // fails leaves the old file as it was.
-                match std::fs::rename(src, dst) {
+                let moved = if replace.is_some() && exists(dst) { std::fs::rename(src, dst) } else { rename_new(src, dst) };
+                match moved {
                     Ok(()) => {
-                        let mut t = Totals::default();
-                        measure(dst, &mut t);
-                        run.drop_bytes(t.bytes);
-                        run.done_items = run.done_items.saturating_add(t.items.saturating_sub(1));
+                        run.drop_bytes(counted.bytes);
+                        run.done_items = run.done_items.saturating_add(counted.items.saturating_sub(1));
                         run.step(dst);
                         tracker.results.lock().unwrap().push((src.clone(), dst.clone()));
                         continue;
@@ -894,11 +987,14 @@ fn delete_all(paths: &[PathBuf], mounts: &[crate::devices::Mount], tracker: &Tra
     let mut totals = Totals::default();
     for p in paths {
         if mounted_in(p, mounts).is_none() {
-            measure(p, &mut totals);
+            measure(p, &mut totals, &tracker.cancel);
         }
     }
     let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new(), newer_only: false, stayed: 0 };
     for p in paths {
+        if run.cancelled() {
+            return Ok(false);
+        }
         // Nothing of such a folder is deleted: the walk went on into the other drive and emptied that too (issue 9017).
         if let Some(place) = mounted_in(p, mounts) {
             run.fail(p, &std::io::Error::other(format!("another drive is mounted at {}; eject it first", place.display())));
@@ -917,19 +1013,25 @@ fn delete_all(paths: &[PathBuf], mounts: &[crate::devices::Mount], tracker: &Tra
 /// Moves `paths` into `trash` (rf-core's freedesktop implementation), reporting each one like
 /// [`delete_permanent`] does and remembering where each went in `tracker.results` (the undo record).
 fn trash_into(trash: &rf_core::freedesktop_trash::Trash, paths: &[PathBuf], tracker: &Tracker) -> anyhow::Result<bool> {
+    // each path counted once: the per-path numbers are kept for the progress steps below
     let mut totals = Totals::default();
-    for p in paths {
-        measure(p, &mut totals);
-    }
+    let measured: Vec<Totals> = paths
+        .iter()
+        .map(|p| {
+            let mut one = Totals::default();
+            measure(p, &mut one, &tracker.cancel);
+            totals.items += one.items;
+            totals.bytes += one.bytes;
+            one
+        })
+        .collect();
     let mut run = Run { tracker, done_items: 0, total_items: totals.items, done_bytes: 0, total_bytes: totals.bytes, last_report: None, errors: Vec::new(), arrived: Vec::new(), newer_only: false, stayed: 0 };
     tracker.bytes.set(0, totals.bytes);
     (tracker.on_progress)(totals.items.max(1), 0, None);
-    for p in paths {
+    for (p, one) in paths.iter().zip(&measured) {
         if run.cancelled() {
             return Ok(false);
         }
-        let mut one = Totals::default();
-        measure(p, &mut one);
         // one path at a time: the operation can be cancelled between two of them
         match trash.trash(std::slice::from_ref(p)).pop() {
             Some((_, Ok(dest))) => {
@@ -1635,6 +1737,21 @@ mod tests {
     }
 
     #[test]
+    fn keep_both_numbering_resumes_where_it_left_off() {
+        let d = scratch("numbering");
+        std::fs::write(d.join("report.txt"), b"x").unwrap();
+        std::fs::write(d.join("report (2).txt"), b"x").unwrap();
+        let mut next = 2;
+        let mut taken: HashSet<PathBuf> = HashSet::new();
+        let first = free_name(&d, "report.txt", false, &taken, &mut next);
+        assert_eq!(first, d.join("report (3).txt"));
+        taken.insert(first);
+        let second = free_name(&d, "report.txt", false, &taken, &mut next);
+        assert_eq!(second, d.join("report (4).txt"), "two same-name conflicts get different names");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn both_are_kept_when_the_name_has_no_room_for_a_number() {
         let d = scratch("long-both");
         for (name, second) in [("a".repeat(240) + ".txt", "a".repeat(240) + " (2).txt"), ("ğ".repeat(125) + ".txt", "ğ".repeat(123) + " (2).txt")] {
@@ -1650,6 +1767,26 @@ mod tests {
 
     /// Simulate a name becoming occupied after planning, even on a case-sensitive
     /// test filesystem. The real exFAT lookup returns the earlier file via either spelling.
+    /// Saved at the target while the copy is being written: neither a new file nor a newer version of the old one is lost.
+    #[test]
+    fn a_file_saved_at_the_target_during_the_copy_stays() {
+        let dir = std::env::temp_dir().join(format!("rf-ops-late-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (part, dst) = (dir.join("part"), dir.join("a.txt"));
+        std::fs::write(&part, b"copied").unwrap();
+        let free = Target::of(&dst);
+        std::fs::write(&dst, b"saved").unwrap();
+        assert_eq!(free.take(&part, &dst).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        let old = Target::of(&dst);
+        std::fs::write(&dst, b"saved again").unwrap();
+        assert!(old.take(&part, &dst).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"saved again");
+        Target::of(&dst).take(&part, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"copied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_late_arrival_is_kept_and_undo_records_the_actual_name() {
         let d = scratch("late-arrival");

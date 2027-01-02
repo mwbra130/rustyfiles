@@ -27,6 +27,8 @@ pub(crate) struct SavedWindow {
     pub session: NamedSession,
     pub bounds: Option<[f32; 5]>,
     pub display: Option<(String, [f32; 2])>,
+    /// It was opened for an archive, and its size is not the folder windows' (issue 8608).
+    pub archive: bool,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -170,6 +172,7 @@ mod tests {
             session: NamedSession { tabs: tabs.iter().map(|t| t.to_string()).collect(), active: tabs.len().saturating_sub(1), ..Default::default() },
             bounds: Some([-1200., 40.5, 900., 600., 1.]),
             display: Some(("a-display".into(), [80., 40.5])),
+            archive: true,
         }
     }
 

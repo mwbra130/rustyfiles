@@ -3,7 +3,7 @@
 //! WHY: a pane learns what changed in its folder from the system's change notices. A WSL distribution's folder sends none, and many
 //! network drives don't either: after Cut and Paste the moved files stayed in the pane they were cut from, and deleted files stayed too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::navtree::norm;
@@ -49,6 +49,9 @@ pub struct Touched {
     /// Folders everything in and under which may have changed: the items moved away or deleted, and what moved ones became in the destination (a
     /// folder of that name there may have been merged into).
     trees: HashMap<String, bool>,
+    /// Every folder at or above a changed one, so [`Self::inside`] is a lookup: it is asked once for each folder size the panes
+    /// remember, and after a big deletion the changed folders are as many as the items deleted.
+    above: HashSet<String>,
     /// The letters as they were connected when the operation began.
     mapped: Mapped,
 }
@@ -91,6 +94,7 @@ impl Touched {
             }
         }
         t.dirs.insert(to, to_remote);
+        t.finish();
         t
     }
 
@@ -103,6 +107,7 @@ impl Touched {
             let remote = *t.dirs.entry(dir).or_insert_with(|| remote(p));
             t.trees.insert(item, remote);
         }
+        t.finish();
         t
     }
 
@@ -121,7 +126,31 @@ impl Touched {
             t.dirs.insert(key.clone(), remote);
             t.trees.insert(key, remote);
         }
+        t.finish();
         t
+    }
+
+    /// Fills `above`: every folder over a changed one, read off the keys at their separators (a drive's root keeps its
+    /// separator, and a share's or a Linux disk's root is the empty key `norm` makes of it).
+    fn finish(&mut self) {
+        self.above.reserve(self.dirs.len() + 16);
+        for key in self.dirs.keys().chain(self.trees.keys()) {
+            for (i, b) in key.bytes().enumerate() {
+                if b != b'\\' {
+                    continue;
+                }
+                let over = &key[..i];
+                if !self.above.contains(over) {
+                    self.above.insert(over.to_string());
+                }
+                if over.ends_with(':') {
+                    let root = format!("{over}\\");
+                    if !self.above.contains(&root) {
+                        self.above.insert(root);
+                    }
+                }
+            }
+        }
     }
 
     /// Whether the list of `dir` may have changed: `Some(true)` on a drive whose change notices can't be relied on, `Some(false)` on
@@ -145,8 +174,7 @@ impl Touched {
     /// the parent's change notices say nothing of what happens inside a subfolder).
     pub fn inside(&self, dir: &Path) -> bool {
         let at = self.mapped.key(dir);
-        let below = format!("{}\\", at.trim_end_matches('\\'));
-        self.dirs.keys().chain(self.trees.keys()).any(|k| *k == at || k.starts_with(&below))
+        self.dirs.contains_key(&at) || self.trees.contains_key(&at) || self.above.contains(&at)
     }
 
     /// The folders with a changed list that are on a drive whose change notices can't be relied on, in every spelling they may be
@@ -210,6 +238,21 @@ mod tests {
         let m = Touched::by_transfer(false, &paths(&[r"D:\a.txt"]), Path::new(r"C:\top\in"), Mapped::default(), unc);
         assert!(m.inside(Path::new(r"C:\top")), "a paste into a folder inside it");
         assert!(!m.inside(Path::new(r"D:\")), "a copy changes nothing where it takes from");
+    }
+
+    #[test]
+    fn a_change_inside_is_found_through_a_connected_letter_and_at_the_roots() {
+        let mapped = Mapped::new([('Z', r"\\NAS\Media".to_string())]);
+        let t = Touched::by_delete(&paths(&[r"Z:\deep\sub\a.txt", r"C:\top\b.txt"]), mapped, unc);
+        assert!(t.inside(Path::new(r"\\nas\media")), "the share the letter is connected to");
+        assert!(t.inside(Path::new(r"Z:\")), "the letter's root");
+        assert!(t.inside(Path::new(r"C:\")), "the drive's root");
+        assert!(!t.inside(Path::new(r"\\nas\media2")), "a share whose name only begins the same");
+        assert!(!t.inside(Path::new(r"Z:\deep\other")), "a folder beside the changed one");
+        let many: Vec<PathBuf> = (0..5_000).map(|i| PathBuf::from(format!(r"C:\top\folder{i}\file{i}.txt"))).collect();
+        let t = Touched::by_delete(&many, Mapped::default(), unc);
+        assert!(t.inside(Path::new(r"C:\top\folder4999")));
+        assert!(!t.inside(Path::new(r"C:\top\folder5000")));
     }
 
     #[test]

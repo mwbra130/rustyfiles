@@ -85,7 +85,8 @@ pub struct NotifView {
     _tasks: Vec<Task<()>>,
     /// What the last reading found (the user's texts: dropped when the panel is hidden).
     snapshot: Option<Snapshot>,
-    groups: Vec<Group>,
+    /// Shared, so a frame of the list borrows the groups by reference instead of cloning them all.
+    groups: std::rc::Rc<Vec<Group>>,
     /// The ids in the order they are drawn.
     order: Vec<u32>,
     /// The notification the keyboard is on.
@@ -132,7 +133,7 @@ impl NotifView {
             live: None,
             _tasks: Vec::new(),
             snapshot: None,
-            groups: Vec::new(),
+            groups: std::rc::Rc::new(Vec::new()),
             order: Vec::new(),
             cursor: None,
             scroll: ScrollHandle::new(),
@@ -194,7 +195,7 @@ impl NotifView {
         self.closing = false;
         self.anim = Some((Instant::now(), true));
         self.snapshot = None;
-        self.groups.clear();
+        self.groups = std::rc::Rc::new(Vec::new());
         self.order.clear();
         self.cursor = None;
         self.mute_busy = false;
@@ -264,7 +265,7 @@ impl NotifView {
         self.live = None;
         self._tasks.clear();
         self.snapshot = None;
-        self.groups = Vec::new();
+        self.groups = std::rc::Rc::new(Vec::new());
         self.order = Vec::new();
         self.cursor = None;
         self.leaving.clear();
@@ -323,7 +324,7 @@ impl NotifView {
         notif_state::told_by_panel(snap.access, snap.toasts.len(), cx);
         // (a notification that left and is no longer listed is done with)
         self.leaving.retain(|(id, _, _)| snap.toasts.iter().any(|t| t.id == *id));
-        self.groups = groups;
+        self.groups = std::rc::Rc::new(groups);
         self.order = order;
         self.snapshot = Some(snap);
         self.refit(cx);

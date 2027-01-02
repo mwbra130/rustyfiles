@@ -559,6 +559,8 @@ pub struct HintTimer {
     self_writes: bool,
     /// Folder changes arriving before this instant are our own read's echo and are dropped.
     ignore_until: Option<Instant>,
+    /// A change was dropped as an echo: when the window ends, the count is looked at once (see [`HintTimer::late_look`]).
+    missed: Option<Instant>,
     /// Hard stop when a self-writing folder still kept waking up past the echo window.
     stopped: bool,
 }
@@ -566,7 +568,10 @@ pub struct HintTimer {
 impl HintTimer {
     /// The folder changed.
     pub fn hint(&mut self, now: Instant) {
-        if self.ignore_until.is_some_and(|until| now < until) {
+        if let Some(until) = self.ignore_until.filter(|until| now < *until) {
+            if !self.paused && !self.stopped {
+                self.missed = Some(until);
+            }
             return;
         }
         self.queue_read(now);
@@ -608,6 +613,7 @@ impl HintTimer {
             return;
         }
         self.paused = paused;
+        self.missed = None;
         if paused {
             self.burst = None;
             self.told_while_paused = false;
@@ -624,6 +630,18 @@ impl HintTimer {
     /// When to read, or `None` when nothing is waiting.
     pub fn due(&self, last_read: Option<Instant>) -> Option<Instant> {
         self.burst.map(|(first, last)| read_after_gap(self.gap(), last_read, first, last))
+    }
+
+    /// When to look at the count once more because a change inside the echo window was dropped. Such a change is not always an echo: a
+    /// notification read in its own program a few seconds after it came was dropped as one, and the bell kept its number with an
+    /// empty list (Discord, 2027-01-02). The look must not write to the folder, or it would bring the loop of issue 824 back.
+    pub fn late_look(&self) -> Option<Instant> {
+        self.missed
+    }
+
+    /// The late look is made (or a read has answered it).
+    pub fn late_look_done(&mut self) {
+        self.missed = None;
     }
 
     /// The shortest time between two reads now: [`HINT_MIN_GAP`], doubled for each read in a row that found nothing new, up to
@@ -654,6 +672,7 @@ impl HintTimer {
     /// still loops past the adaptive echo window, hint reads stop altogether until the panel is opened.
     pub fn read_done(&mut self, changed: bool, finished: Instant, wrote_self: bool) -> HintNotice {
         self.burst = None;
+        self.missed = None;
         let first_self_write = wrote_self && !self.self_writes;
         if wrote_self {
             self.self_writes = true;
@@ -1051,6 +1070,29 @@ mod tests {
         assert_eq!(t.read_done(true, at(b, 10_000), false), HintNotice::None);
         t.hint(at(b, 10_400));
         assert_eq!(t.due(Some(at(b, 10_000))), Some(at(b, 13_000)), "non-writing read keeps immediate responsiveness");
+    }
+
+    /// A notification read in its own program while our read's echo is ignored: the change is not read at once, and not lost either.
+    #[test]
+    fn a_change_inside_the_echo_window_is_looked_at_when_the_window_ends() {
+        let b = Instant::now();
+        let mut t = HintTimer::default();
+        t.read_done(true, b, true);
+        assert_eq!(t.late_look(), None, "nothing was dropped yet");
+        t.hint(at(b, 1_500));
+        assert_eq!(t.due(Some(b)), None, "no full read: it would write again");
+        assert_eq!(t.late_look(), Some(at(b, 2_000)));
+        t.late_look_done();
+        assert_eq!(t.late_look(), None, "one look, not a loop");
+        // a full read answers it, and the open panel reads the list itself
+        t.hint(at(b, 1_600));
+        t.read_done(true, at(b, 1_700), false);
+        assert_eq!(t.late_look(), None);
+        t.read_done(true, at(b, 3_000), true);
+        t.hint(at(b, 3_500));
+        t.set_paused(true, at(b, 3_600));
+        t.hint(at(b, 3_700));
+        assert_eq!(t.late_look(), None);
     }
 
     /// Issue 824: if a self-writing build flushes later than 2 s, the echo window doubles up to 30 s and stops hint reads altogether

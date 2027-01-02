@@ -196,8 +196,7 @@ pub fn convert_all(
 
 
 /// The targets of the "Dönüştür" menu for a selection; empty unless every item is a video (told by the names alone).
-pub fn targets(items: &[PathBuf]) -> Vec<VideoTarget> {
-    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+pub fn targets(exts: &[String]) -> Vec<VideoTarget> {
     // (asked only when a video is there: the question starts a thread the first time)
     if !exts.is_empty() && exts.iter().all(|e| rf_convert::is_video(e)) {
         video::video_targets(exts.iter().map(String::as_str), rf_win::convert_video::encoders_cached())
@@ -391,10 +390,10 @@ mod tests {
 
     #[test]
     fn only_a_selection_of_videos_gets_the_menu() {
-        let p = |s: &str| PathBuf::from(s);
-        assert!(!targets(&[p("a.mp4"), p("b.MKV")]).is_empty());
-        assert!(targets(&[p("a.mp4"), p("notes.txt")]).is_empty());
+        let e = |s: &str| s.to_string();
+        assert!(!targets(&[e("mp4"), e("mkv")]).is_empty());
+        assert!(targets(&[e("mp4"), e("txt")]).is_empty());
         assert!(targets(&[]).is_empty());
-        assert!(targets(&[p("a.png")]).is_empty());
+        assert!(targets(&[e("png")]).is_empty());
     }
 }
